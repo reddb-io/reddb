@@ -1794,7 +1794,7 @@ impl RuntimeBtreeIndex {
         let inner = self
             .runtime
             .upgrade()
-            .ok_or_else(|| crate::RedDBError::Internal("BTREE runtime closed".into()))?;
+            .ok_or_else(|| crate::RedDBError::internal("BTREE runtime closed"))?;
         let runtime = RedDBRuntime {
             inner,
             background_tasks: None,
@@ -1926,12 +1926,13 @@ impl RuntimeBtreeIndex {
                     };
                     let required_bytes =
                         crate::storage::unified::memory_size::entity_bytes(&entity);
-                    if required_bytes > read_bytes_max {
-                        return Err(StoreError::ReadLimitExceeded {
+                    crate::bail_if!(
+                        required_bytes > read_bytes_max,
+                        StoreError::ReadLimitExceeded {
                             required_bytes,
                             limit_bytes: read_bytes_max,
-                        });
-                    }
+                        }
+                    );
                     let current = self.projection.project(&entity, &mut key)?;
                     if (matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0)
                         || current.map(|length| &key[..length]) != Some(posting)
@@ -1939,13 +1940,14 @@ impl RuntimeBtreeIndex {
                         refused = true;
                         return Ok(false);
                     }
-                    if ids.len() == ids_max {
-                        return Err(StoreError::ReadLimitExceeded {
+                    crate::bail_if!(
+                        ids.len() == ids_max,
+                        StoreError::ReadLimitExceeded {
                             required_bytes: read_bytes_max
                                 .saturating_add(std::mem::size_of::<EntityId>()),
                             limit_bytes: read_bytes_max,
-                        });
-                    }
+                        }
+                    );
                     ids.push(entity_id);
                     Ok(ids.len() - before < DISTINCT_ROWS_PER_GROUP)
                 },
@@ -2056,12 +2058,13 @@ impl RuntimeBtreeIndex {
         let cumulative = budget
             .as_ref()
             .map_or(candidates.len(), |b| b.spent.saturating_add(counted));
-        if cumulative > ids_max {
-            return Err(StoreError::ReadLimitExceeded {
+        crate::bail_if!(
+            cumulative > ids_max,
+            StoreError::ReadLimitExceeded {
                 required_bytes: cumulative.saturating_mul(std::mem::size_of::<EntityId>()),
                 limit_bytes: read_bytes_max,
-            });
-        }
+            }
+        );
         candidates.sort_unstable();
         let expected = candidates.len();
         let mut ids = Vec::new();
@@ -2119,12 +2122,13 @@ impl RuntimeBtreeIndex {
                     return Ok(false);
                 };
                 let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
-                if required_bytes > read_bytes_max {
-                    return Err(StoreError::ReadLimitExceeded {
+                crate::bail_if!(
+                    required_bytes > read_bytes_max,
+                    StoreError::ReadLimitExceeded {
                         required_bytes,
                         limit_bytes: read_bytes_max,
-                    });
-                }
+                    }
+                );
                 if matches!(entity.kind, EntityKind::TableRow { .. })
                     && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
                 {
@@ -2151,13 +2155,14 @@ impl RuntimeBtreeIndex {
                 if outside || !range.contains(&key[..length]) {
                     return Ok(true);
                 }
-                if ids.len() == ids_max {
-                    return Err(StoreError::ReadLimitExceeded {
+                crate::bail_if!(
+                    ids.len() == ids_max,
+                    StoreError::ReadLimitExceeded {
                         required_bytes: read_bytes_max
                             .saturating_add(std::mem::size_of::<EntityId>()),
                         limit_bytes: read_bytes_max,
-                    });
-                }
+                    }
+                );
                 ids.push(entity.id);
                 let mut drop_staged = false;
                 if let Some(batch) = staged.as_mut() {
@@ -2392,14 +2397,15 @@ impl RuntimeBtreeIndex {
             } else {
                 live.next().expect("live candidate is present").1
             };
-            if ordered_candidates.len() == ids_max {
-                return Err(StoreError::ReadLimitExceeded {
+            crate::bail_if!(
+                ordered_candidates.len() == ids_max,
+                StoreError::ReadLimitExceeded {
                     required_bytes: counted
                         .max(ids_max.saturating_add(1))
                         .saturating_mul(std::mem::size_of::<EntityId>()),
                     limit_bytes: read_bytes_max,
-                });
-            }
+                }
+            );
             ordered_candidates.push(entity_id);
         }
         if ordered_candidates.is_empty() {
@@ -2446,12 +2452,13 @@ impl RuntimeBtreeIndex {
                     return Ok(false);
                 };
                 let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
-                if required_bytes > read_bytes_max {
-                    return Err(StoreError::ReadLimitExceeded {
+                crate::bail_if!(
+                    required_bytes > read_bytes_max,
+                    StoreError::ReadLimitExceeded {
                         required_bytes,
                         limit_bytes: read_bytes_max,
-                    });
-                }
+                    }
+                );
                 if matches!(entity.kind, EntityKind::TableRow { .. })
                     && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
                 {
@@ -2484,13 +2491,14 @@ impl RuntimeBtreeIndex {
             for entity_id in ordered_candidates {
                 if let Ok(pos) = sorted_ids.binary_search(&entity_id) {
                     if accepted[pos] {
-                        if ids.len() == ids_max {
-                            return Err(StoreError::ReadLimitExceeded {
+                        crate::bail_if!(
+                            ids.len() == ids_max,
+                            StoreError::ReadLimitExceeded {
                                 required_bytes: read_bytes_max
                                     .saturating_add(std::mem::size_of::<EntityId>()),
                                 limit_bytes: read_bytes_max,
-                            });
-                        }
+                            }
+                        );
                         ids.push(entity_id);
                     }
                 }
@@ -2498,13 +2506,14 @@ impl RuntimeBtreeIndex {
         } else {
             for (entity_id, keep) in sorted_ids.into_iter().zip(accepted) {
                 if keep {
-                    if ids.len() == ids_max {
-                        return Err(StoreError::ReadLimitExceeded {
+                    crate::bail_if!(
+                        ids.len() == ids_max,
+                        StoreError::ReadLimitExceeded {
                             required_bytes: read_bytes_max
                                 .saturating_add(std::mem::size_of::<EntityId>()),
                             limit_bytes: read_bytes_max,
-                        });
-                    }
+                        }
+                    );
                     ids.push(entity_id);
                 }
             }
@@ -2531,7 +2540,7 @@ impl RuntimeBtreeIndex {
         let inner = self
             .runtime
             .upgrade()
-            .ok_or_else(|| crate::RedDBError::Internal("BTREE runtime closed".into()))?;
+            .ok_or_else(|| crate::RedDBError::internal("BTREE runtime closed"))?;
         let runtime = RedDBRuntime {
             inner,
             background_tasks: None,
@@ -2668,12 +2677,13 @@ impl RuntimeBtreeIndex {
                             };
                             let required_bytes =
                                 crate::storage::unified::memory_size::entity_bytes(&entity);
-                            if required_bytes > read_bytes_max {
-                                return Err(StoreError::ReadLimitExceeded {
+                            crate::bail_if!(
+                                required_bytes > read_bytes_max,
+                                StoreError::ReadLimitExceeded {
                                     required_bytes,
                                     limit_bytes: read_bytes_max,
-                                });
-                            }
+                                }
+                            );
                             let current = self.projection.project(&entity, &mut key)?;
                             if (matches!(entity.kind, EntityKind::TableRow { .. })
                                 && entity.xmax != 0)
@@ -2682,13 +2692,14 @@ impl RuntimeBtreeIndex {
                                 refused = true;
                                 return Ok(false);
                             }
-                            if ids.len() == ids_max {
-                                return Err(StoreError::ReadLimitExceeded {
+                            crate::bail_if!(
+                                ids.len() == ids_max,
+                                StoreError::ReadLimitExceeded {
                                     required_bytes: read_bytes_max
                                         .saturating_add(std::mem::size_of::<EntityId>()),
                                     limit_bytes: read_bytes_max,
-                                });
-                            }
+                                }
+                            );
                             ids.push(entity_id);
                             Ok(true)
                         },
@@ -7524,9 +7535,7 @@ mod tests {
                 .expect("")
                 .map(|candidates| candidates.len())
         };
-        runtime
-            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
-            .expect("");
+        runtime.exec("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE");
         assert!(runtime
             .db()
             .store()
@@ -10396,14 +10405,10 @@ mod tests {
 
         for phase in ["without_analyze", "with_analyze"] {
             let runtime = open(&options);
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("");
+            runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
             if phase == "with_analyze" {
-                runtime.execute_query("ANALYZE turn_items").expect("");
-                runtime
-                    .execute_query("ANALYZE orchestration_events")
-                    .expect("");
+                runtime.exec("ANALYZE turn_items");
+                runtime.exec("ANALYZE orchestration_events");
                 use crate::storage::query::planner::stats_provider::CatalogStatsProvider;
                 use crate::storage::query::planner::StatsProvider;
                 let db = runtime.db();
@@ -10431,44 +10436,36 @@ mod tests {
                 .paged_btree_choices("turn_items", &pk_filter);
             assert_eq!(choices.first().expect("").0.name, "idx_z_turn_item_id");
             POINT_FETCHES.set(0);
-            let p1 = runtime
-                .execute_query(
-                    "SELECT turn_item_id FROM turn_items
+            let p1 = runtime.exec(
+                "SELECT turn_item_id FROM turn_items
                      WHERE thread_id = 'thread-hot'
                        AND type = 'run_interrupt_request'
                        AND status <> 'cancelled'",
-                )
-                .expect("");
+            );
             assert_eq!(p1.result.records.len(), 3);
             assert!(POINT_FETCHES.get() <= 20);
             POINT_FETCHES.set(0);
-            let p2 = runtime
-                .execute_query(
-                    "SELECT turn_item_id FROM turn_items
+            let p2 = runtime.exec(
+                "SELECT turn_item_id FROM turn_items
                      WHERE run_id IN ('run-2', 'run-3', 'run-4', 'run-5', 'run-6')
                        AND thread_id = 'thread-hot'
                        AND type = 'user_message'",
-                )
-                .expect("");
+            );
             assert!(!p2.result.records.is_empty());
             assert!(POINT_FETCHES.get() <= 60);
             POINT_FETCHES.set(0);
-            let p3 = runtime
-                .execute_query(
-                    "SELECT turn_item_id FROM turn_items
+            let p3 = runtime.exec(
+                "SELECT turn_item_id FROM turn_items
                      WHERE node_id IN ('node-42') AND thread_id = 'thread-hot'",
-                )
-                .expect("");
+            );
             assert_eq!(p3.result.records.len(), 1);
             assert!(POINT_FETCHES.get() <= 4);
             POINT_FETCHES.set(0);
-            let p4 = runtime
-                .execute_query(
-                    "SELECT event_id, stream_version FROM orchestration_events
+            let p4 = runtime.exec(
+                "SELECT event_id, stream_version FROM orchestration_events
                      WHERE aggregate_kind = 'thread' AND stream_id = 'stream-4'
                      ORDER BY stream_version DESC LIMIT 1",
-                )
-                .expect("");
+            );
             assert_eq!(p4.result.records.len(), 1);
             assert_eq!(
                 p4.result.records[0].get("stream_version"),
@@ -10476,13 +10473,11 @@ mod tests {
             );
             assert!(POINT_FETCHES.get() <= 20);
             POINT_FETCHES.set(0);
-            let p5 = runtime
-                .execute_query(
-                    "SELECT turn_item_id FROM turn_items
+            let p5 = runtime.exec(
+                "SELECT turn_item_id FROM turn_items
                      WHERE thread_id = 'thread-hot' AND turn_item_id = 'item-42'
                      LIMIT 1",
-                )
-                .expect("");
+            );
             assert_eq!(p5.result.records.len(), 1);
             assert!(POINT_FETCHES.get() <= 4);
         }

@@ -72,9 +72,7 @@ where
             Err(err) => {
                 let retryable = err.is_retryable();
                 prior.push(((*provider).to_string(), err));
-                if !retryable {
-                    return Err(FailoverExhausted { attempts: prior });
-                }
+                crate::bail_if!(!retryable, FailoverExhausted { attempts: prior });
             }
         }
     }

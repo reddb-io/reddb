@@ -206,12 +206,8 @@ impl StorageProfileSelection {
     }
 
     pub fn validate(self) -> Result<Self, String> {
-        if self.deploy_profile == DeployProfile::Cluster && !self.packaging.is_operational() {
-            return Err(
-                "storage deploy profile `cluster` requires storage packaging `operational-directory`; embedded single-file packaging is not allowed"
-                    .to_string(),
-            );
-        }
+        crate::bail_if!(self.deploy_profile == DeployProfile::Cluster && !self.packaging.is_operational(), "storage deploy profile `cluster` requires storage packaging `operational-directory`; embedded single-file packaging is not allowed"
+                    .to_string());
 
         if self.deploy_profile == DeployProfile::PrimaryReplica
             && !self.packaging.is_operational()
@@ -229,13 +225,14 @@ impl StorageProfileSelection {
             ));
         }
 
-        if self.deploy_profile == DeployProfile::Serverless && self.replica_count > 0 {
-            return Err(format!(
+        crate::bail_if!(
+            self.deploy_profile == DeployProfile::Serverless && self.replica_count > 0,
+            format!(
                 "storage deploy profile `{}` does not accept replica_count={}",
                 self.deploy_profile.as_str(),
                 self.replica_count
-            ));
-        }
+            )
+        );
 
         Ok(self)
     }

@@ -202,10 +202,7 @@ impl AskPipeline {
                 question_len = question.len(),
                 "refused: empty token set"
             );
-            return Err(RedDBError::Query(
-                "ASK question yielded no usable tokens (heuristic NER produced empty keyword + literal set)"
-                    .to_string(),
-            ));
+            return Err(RedDBError::query("ASK question yielded no usable tokens (heuristic NER produced empty keyword + literal set)"));
         }
         let stage2 = Instant::now();
         let candidates = match_schema(runtime, scope, &tokens)?;
@@ -514,8 +511,8 @@ fn apply_fallback(fallback: HeuristicFallback, question: &str) -> RedDBResult<To
     match fallback {
         HeuristicFallback::UseHeuristic => Ok(extract_tokens(question)),
         HeuristicFallback::EmptyOnFail => Ok(TokenSet::default()),
-        HeuristicFallback::Propagate => Err(RedDBError::Query(
-            "ai.ner.backend=llm: extract failed and ai.ner.fallback=propagate".to_string(),
+        HeuristicFallback::Propagate => Err(RedDBError::query(
+            "ai.ner.backend=llm: extract failed and ai.ner.fallback=propagate",
         )),
     }
 }
@@ -1141,7 +1138,7 @@ mod tests {
     fn make_scope(rt: &RedDBRuntime, visible: HashSet<String>) -> EffectiveScope {
         EffectiveScope {
             captured_snapshot: None,
-            tenant: Some("acme".to_string()),
+            tenant: Some("acme".into()),
             identity: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice".to_string())),
             snapshot: rt.current_snapshot(),
@@ -1150,7 +1147,7 @@ mod tests {
     }
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]
@@ -1204,8 +1201,8 @@ mod tests {
                     ..Default::default()
                 }),
             ),
-            matched_literal: "FDD-1".to_string(),
-            matched_column: Some("body".to_string()),
+            matched_literal: "FDD-1".into(),
+            matched_column: Some("body".into()),
         }
     }
 
@@ -1257,12 +1254,12 @@ mod tests {
             filtered_rows: vec![test_row("incidents", 2), test_row("incidents", 1)],
             vector_hits: vec![
                 VectorHit {
-                    collection: "incidents".to_string(),
+                    collection: "incidents".into(),
                     entity_id: 1,
                     score: 0.91,
                 },
                 VectorHit {
-                    collection: "docs".to_string(),
+                    collection: "docs".into(),
                     entity_id: 9,
                     score: 0.88,
                 },
@@ -1289,12 +1286,12 @@ mod tests {
             text_hits: vec![test_text_hit("articles", 5, 1.2)],
             vector_hits: vec![
                 VectorHit {
-                    collection: "incidents".to_string(),
+                    collection: "incidents".into(),
                     entity_id: 1,
                     score: 0.91,
                 },
                 VectorHit {
-                    collection: "docs".to_string(),
+                    collection: "docs".into(),
                     entity_id: 9,
                     score: 0.88,
                 },
@@ -1385,7 +1382,7 @@ mod tests {
         );
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: "docs".to_string(),
+                collection: "docs".into(),
                 columns: vec!["body".into()],
                 type_tags: Vec::new(),
                 description: None,
@@ -1436,8 +1433,7 @@ mod tests {
     fn filter_values_limits_matches_across_batches_and_collections() {
         let rt = fresh_runtime();
         for name in ["first_docs", "other_docs"] {
-            rt.execute_query(&format!("CREATE TABLE {name} (id INT, body TEXT)"))
-                .expect("");
+            rt.exec(&format!("CREATE TABLE {name} (id INT, body TEXT)"));
             let rows = (0..600)
                 .map(|id| {
                     let text = if id == 301 || id == 599 {
@@ -1449,8 +1445,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO {name} (id, body) VALUES {rows}"))
-                .expect("");
+            rt.exec(&format!("INSERT INTO {name} (id, body) VALUES {rows}"));
         }
         let candidates = CandidateCollections {
             collections: vec!["first_docs".into(), "other_docs".into()],
@@ -1523,7 +1518,7 @@ mod tests {
         let rt = fresh_runtime();
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: "travel".to_string(),
+                collection: "travel".into(),
                 columns: vec!["id".into(), "passport".into()],
                 type_tags: Vec::new(),
                 description: None,
@@ -1531,7 +1526,7 @@ mod tests {
         );
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: "secrets".to_string(),
+                collection: "secrets".into(),
                 columns: vec!["passport".into()],
                 type_tags: Vec::new(),
                 description: None,

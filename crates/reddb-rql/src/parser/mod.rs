@@ -138,13 +138,14 @@ impl<'a> Parser<'a> {
     }
 
     pub fn with_limits(input: &'a str, limits: ParserLimits) -> Result<Self, ParseError> {
-        if input.len() > limits.max_input_bytes {
-            return Err(ParseError::input_too_large(
+        crate::bail_if!(
+            input.len() > limits.max_input_bytes,
+            ParseError::input_too_large(
                 "max_input_bytes",
                 limits.max_input_bytes,
                 Position::new(1, 1, 0),
-            ));
-        }
+            )
+        );
         let mut lexer = Lexer::with_limits(input, limits);
         let current = lexer.next_token()?;
         Ok(Self {
@@ -170,13 +171,10 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn enter_depth(&mut self) -> Result<(), ParseError> {
         self.depth.depth += 1;
-        if self.depth.depth > self.depth.max_depth {
-            return Err(ParseError::depth_limit(
-                "max_depth",
-                self.depth.max_depth,
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            self.depth.depth > self.depth.max_depth,
+            ParseError::depth_limit("max_depth", self.depth.max_depth, self.position(),)
+        );
         Ok(())
     }
 
@@ -204,37 +202,28 @@ impl<'a> Parser<'a> {
 
     fn count_token(&mut self) -> Result<(), ParseError> {
         self.tokens_consumed += 1;
-        if self.tokens_consumed > self.max_tokens {
-            return Err(ParseError::token_limit(
-                "max_tokens",
-                self.max_tokens,
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            self.tokens_consumed > self.max_tokens,
+            ParseError::token_limit("max_tokens", self.max_tokens, self.position(),)
+        );
         Ok(())
     }
 
     fn count_values_row(&mut self, width: usize) -> Result<(), ParseError> {
         self.values_cells += width;
-        if self.values_cells > MAX_VALUES_CELLS {
-            return Err(ParseError::token_limit(
-                "max_values_cells",
-                MAX_VALUES_CELLS,
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            self.values_cells > MAX_VALUES_CELLS,
+            ParseError::token_limit("max_values_cells", MAX_VALUES_CELLS, self.position(),)
+        );
         Ok(())
     }
 
     fn next_in_item(&mut self, prefix: usize) -> Result<(), ParseError> {
         self.extra_in_tokens += self.tokens_consumed - prefix;
-        if self.extra_in_tokens > MAX_EXTRA_IN_TOKENS {
-            return Err(ParseError::token_limit(
-                "max_extra_in_tokens",
-                MAX_EXTRA_IN_TOKENS,
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            self.extra_in_tokens > MAX_EXTRA_IN_TOKENS,
+            ParseError::token_limit("max_extra_in_tokens", MAX_EXTRA_IN_TOKENS, self.position(),)
+        );
         self.tokens_consumed = prefix;
         Ok(())
     }
@@ -281,18 +270,17 @@ impl<'a> Parser<'a> {
     pub fn expect_ident(&mut self) -> Result<String, ParseError> {
         match &self.current.token {
             Token::Ident(name) | Token::QuotedIdent(name) => {
-                if name.is_empty() || name.contains('\0') {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    name.is_empty() || name.contains('\0'),
+                    ParseError::new(
                         "SQL identifiers must be nonempty and contain no NUL".to_string(),
                         self.position(),
-                    ));
-                }
-                if matches!(self.peek(), Token::QuotedIdent(_)) && name.contains('.') {
-                    return Err(ParseError::new(
+                    )
+                );
+                crate::bail_if!(matches!(self.peek(), Token::QuotedIdent(_)) && name.contains('.'), ParseError::new(
                         "literal dots in quoted identifiers are not supported; quote each path segment separately".to_string(),
                         self.position(),
                     ));
-                }
                 self.advance_ident()
             }
             other => Err(ParseError::expected(
@@ -320,29 +308,27 @@ impl<'a> Parser<'a> {
         allow_keyword: bool,
     ) -> Result<String, ParseError> {
         if let Token::QuotedIdent(name) = self.peek() {
-            if name.contains('\0') || name.split('.').any(|part| part.is_empty() || part == "*") {
-                return Err(ParseError::new(
+            crate::bail_if!(name.contains('\0') || name.split('.').any(|part| part.is_empty() || part == "*"), ParseError::new(
                     "collection names require nonempty dot-separated segments without NUL or wildcard segments".to_string(),
                     self.position(),
                 ));
-            }
             self.advance_ident()
         } else if matches!(self.peek(), Token::Ident(_)) || !allow_keyword {
             self.expect_ident()
         } else {
             let spelling = self.peek().to_string();
-            if !spelling.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                || !spelling
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                || matches!(self.peek(), Token::String(_) | Token::JsonLiteral(_))
-            {
-                return Err(ParseError::expected(
+            crate::bail_if!(
+                !spelling.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                    || !spelling
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    || matches!(self.peek(), Token::String(_) | Token::JsonLiteral(_)),
+                ParseError::expected(
                     vec!["collection name segment"],
                     self.peek(),
                     self.position(),
-                ));
-            }
+                )
+            );
             self.expect_ident_or_keyword()
                 .map(|name| name.to_ascii_lowercase())
         }
@@ -426,13 +412,14 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_)) {
             return self.expect_ident();
         }
-        if Self::is_non_ident_token(&self.current.token) {
-            return Err(ParseError::expected(
+        crate::bail_if!(
+            Self::is_non_ident_token(&self.current.token),
+            ParseError::expected(
                 vec!["identifier or type name"],
                 &self.current.token,
                 self.position(),
-            ));
-        }
+            )
+        );
         let name = match &self.current.token {
             Token::Count => "count".to_string(),
             Token::Sum => "sum".to_string(),
@@ -476,15 +463,16 @@ impl<'a> Parser<'a> {
 
     pub fn parse(&mut self) -> Result<QueryExpr, ParseError> {
         let query = self.parse_frontend_statement()?.into_query_expr();
-        if !self.check(&Token::Eof) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.check(&Token::Eof),
+            ParseError::new(
                 format!(
                     "Unexpected token after query: {}",
                     error::SafeTokenDisplay(&self.current.token)
                 ),
                 self.position(),
-            ));
-        }
+            )
+        );
 
         Ok(query)
     }
@@ -525,12 +513,13 @@ impl<'a> Parser<'a> {
                         ));
                     }
                 };
-                if self.placeholder_mode == PlaceholderMode::Question {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    self.placeholder_mode == PlaceholderMode::Question,
+                    ParseError::new(
                         "cannot mix `?` and `$N` placeholders in one statement".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 self.placeholder_mode = PlaceholderMode::Dollar;
                 Ok(n - 1)
             }
@@ -561,22 +550,24 @@ impl<'a> Parser<'a> {
         let start = self.position();
         let question_end = self.current.end;
         self.expect(Token::Question)?;
-        if self.placeholder_mode == PlaceholderMode::Dollar {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            self.placeholder_mode == PlaceholderMode::Dollar,
+            ParseError::new(
                 "cannot mix `?` and `$N` placeholders in one statement".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         self.placeholder_mode = PlaceholderMode::Question;
 
         if let Token::Integer(n) = *self.peek() {
             if self.current.start.offset == question_end.offset {
-                if n < 1 {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    n < 1,
+                    ParseError::new(
                         "placeholder index must be >= 1".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let end = self.current.end;
                 self.advance()?;
                 let index = n as usize - 1;
@@ -591,21 +582,15 @@ impl<'a> Parser<'a> {
 
     pub fn parse_positive_integer(&mut self, field: &'static str) -> Result<i64, ParseError> {
         let pos = self.position();
-        if matches!(self.current.token, Token::Minus | Token::Dash) {
-            return Err(ParseError::value_out_of_range(
-                field,
-                "must be a positive integer",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            matches!(self.current.token, Token::Minus | Token::Dash),
+            ParseError::value_out_of_range(field, "must be a positive integer", pos,)
+        );
         let raw = self.parse_integer()?;
-        if raw <= 0 {
-            return Err(ParseError::value_out_of_range(
-                field,
-                "must be a positive integer",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            raw <= 0,
+            ParseError::value_out_of_range(field, "must be a positive integer", pos,)
+        );
         Ok(raw)
     }
 

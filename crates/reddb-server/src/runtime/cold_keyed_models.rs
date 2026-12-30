@@ -50,7 +50,7 @@ fn mutable_retention_ties_are_bounded_and_resume_after_reopen() {
         for _ in 0..10 {
             rt.sweep_retention_tick(2);
             rt.exec("ALTER COLLECTION events UNSET RETENTION");
-            let remaining = rt.exec("SELECT id FROM events").result.records.len();
+            let remaining = rt.rows("SELECT id FROM events").len();
             assert!(remaining <= previous && previous - remaining <= 2);
             previous = remaining;
             if remaining <= 1 {
@@ -68,49 +68,39 @@ fn mutable_retention_ties_are_bounded_and_resume_after_reopen() {
             rt.sweep_retention_tick(2);
         }
         rt.exec("ALTER COLLECTION events UNSET RETENTION");
-        assert!(rt.exec("SELECT id FROM events").result.records.is_empty());
+        assert!(rt.rows("SELECT id FROM events").is_empty());
     }
 }
 
 #[test]
 fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
-    let rt = RedDBRuntime::in_memory().unwrap();
+    let rt = RedDBRuntime::mem();
     rt.background_tasks.as_ref().unwrap().shutdown();
     for name in ["events", "logs"] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "CREATE TABLE {name} (id INTEGER) WITH timestamps = true"
-        ))
-        .unwrap();
-        rt.execute_query(&format!("INSERT INTO {name} (id) VALUES (1), (2)"))
-            .unwrap();
+        ));
+        rt.exec(&format!("INSERT INTO {name} (id) VALUES (1), (2)"));
         expire_rows(&rt, name);
-        rt.execute_query(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"))
-            .unwrap();
+        rt.exec(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"));
     }
     for expected in [[1, 2], [1, 1]] {
         rt.sweep_retention_tick(1);
         for name in ["events", "logs"] {
-            rt.execute_query(&format!("ALTER COLLECTION {name} UNSET RETENTION"))
-                .unwrap();
+            rt.exec(&format!("ALTER COLLECTION {name} UNSET RETENTION"));
         }
-        let counts = ["events", "logs"].map(|name| {
-            rt.execute_query(&format!("SELECT id FROM {name}"))
-                .unwrap()
-                .result
-                .records
-                .len()
-        });
+        let counts =
+            ["events", "logs"].map(|name| rt.rows(&format!("SELECT id FROM {name}")).len());
         assert_eq!(counts, expected);
         for name in ["events", "logs"] {
-            rt.execute_query(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"))
-                .unwrap();
+            rt.exec(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"));
         }
     }
 }
 
 #[test]
 fn retention_scan_advances_past_live_rows_in_bounded_ticks() {
-    let rt = RedDBRuntime::in_memory().unwrap();
+    let rt = RedDBRuntime::mem();
     rt.background_tasks.as_ref().unwrap().shutdown();
     rt.exec("SET CONFIG control_events.retention = 'off'");
     rt.exec("CREATE TABLE events (id INTEGER) WITH timestamps = true");
@@ -138,10 +128,7 @@ fn retention_scan_advances_past_live_rows_in_bounded_ticks() {
     for expected in [6, 6, 4] {
         rt.sweep_retention_tick(2);
         rt.exec("ALTER COLLECTION events UNSET RETENTION");
-        assert_eq!(
-            rt.exec("SELECT id FROM events").result.records.len(),
-            expected
-        );
+        assert_eq!(rt.rows("SELECT id FROM events").len(), expected);
         rt.exec("ALTER COLLECTION events SET RETENTION 1 d");
     }
 }
@@ -159,12 +146,10 @@ fn cold_retention_sweeps_persisted_rows_in_bounded_batches() {
         {
             let rt = RedDBRuntime::with_options(options.clone()).unwrap();
             rt.background_tasks.as_ref().unwrap().shutdown();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE TABLE events (id INTEGER) WITH timestamps = true {append_only}"
-            ))
-            .unwrap();
-            rt.execute_query("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)")
-                .unwrap();
+            ));
+            rt.exec("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)");
             let manager = rt.db().store().get_collection("events").unwrap();
             for mut row in manager.query_all(|_| true) {
                 row.created_at = 1;
@@ -197,47 +182,36 @@ fn cold_retention_sweeps_persisted_rows_in_bounded_batches() {
                 .get_collection("events")
                 .unwrap()
                 .has_backing());
-            let before = rt.execute_query("SELECT id FROM events").unwrap();
-            assert_eq!(before.result.records.len(), previous, "before sweep");
-            rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-                .unwrap();
+            let before = rt.exec("SELECT id FROM events");
+            assert_eq!(before.result.records.len(), previous);
+            rt.exec("ALTER COLLECTION events SET RETENTION 1 s");
             let mut remaining = previous;
             for _ in 0..10 {
                 rt.sweep_retention_tick(2);
-                rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
-                    .unwrap();
-                let next = rt
-                    .execute_query("SELECT id FROM events")
-                    .unwrap()
-                    .result
-                    .records
-                    .len();
+                rt.exec("ALTER COLLECTION events UNSET RETENTION");
+                let next = rt.rows("SELECT id FROM events").len();
                 assert!(next <= remaining && remaining - next <= 2);
                 remaining = next;
                 if remaining <= expected {
                     break;
                 }
-                rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-                    .unwrap();
+                rt.exec("ALTER COLLECTION events SET RETENTION 1 s");
             }
-            assert_eq!(
-                remaining, expected,
-                "cold cursor must advance past deleted versions"
-            );
+            assert_eq!(remaining, expected);
             rt.flush().unwrap();
         }
     }
 }
 
 fn runtime() -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("cold model fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
         .with_memory_budget(128 * 1024 * 1024)
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (directory, runtime)
 }
 
@@ -253,10 +227,7 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
     let rows = |runtime: &RedDBRuntime| {
         runtime.invalidate_result_cache();
         runtime
-            .execute_query("SELECT id, payload FROM cold_boot_rows ORDER BY id")
-            .expect("")
-            .result
-            .records
+            .rows("SELECT id, payload FROM cold_boot_rows ORDER BY id")
             .iter()
             .map(|row| {
                 (
@@ -300,7 +271,7 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
         "DELETE FROM cold_boot_rows WHERE id = 1",
         "INSERT INTO cold_boot_rows (id, payload) VALUES (65, 'next')",
     ] {
-        assert_eq!(cold.execute_query(sql).expect("").affected_rows, 1);
+        assert_eq!(cold.exec(sql).affected_rows, 1);
     }
     let mut changed = expected[1..].to_vec();
     changed.last_mut().expect("").1 = Value::text("changed");
@@ -315,52 +286,45 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
         .startup_xid_high_water_mark()
         .is_some());
     assert_eq!(rows(&reopened), changed);
-    let count = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM cold_boot_rows")
-        .expect("");
+    let count = reopened.exec("SELECT COUNT(*) AS n FROM cold_boot_rows");
     assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(64)));
 }
 
 #[test]
 fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
-    let directory = tempfile::tempdir().expect("cold drop fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("drop.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
-    let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-    seed.execute_query("CREATE TABLE dropped_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-        .expect("table");
-    seed.execute_query("CREATE INDEX dropped_rows_payload ON dropped_rows (payload)")
-        .expect("index");
-    seed.execute_query_with_params(
+        .expect("");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("");
+    seed.exec("CREATE TABLE dropped_rows (id INTEGER PRIMARY KEY, payload TEXT)");
+    seed.exec("CREATE INDEX dropped_rows_payload ON dropped_rows (payload)");
+    seed.exec_params(
         "INSERT INTO dropped_rows (id, payload) VALUES ($1, $2)",
         &[Value::Integer(1), Value::text("x".repeat(16 * 1024))],
-    )
-    .expect("row");
-    seed.execute_query("CREATE TABLE unrelated_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-        .expect("unrelated table");
+    );
+    seed.exec("CREATE TABLE unrelated_rows (id INTEGER PRIMARY KEY, payload TEXT)");
     for id in 1..=64 {
-        seed.execute_query_with_params(
+        seed.exec_params(
             "INSERT INTO unrelated_rows (id, payload) VALUES ($1, $2)",
             &[Value::Integer(id), Value::text("unrelated")],
-        )
-        .expect("unrelated row");
+        );
     }
-    seed.flush().expect("durable source");
+    seed.flush().expect("");
     drop(seed);
 
     let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options.clone())
     })
-    .expect("cold runtime");
+    .expect("");
     assert!(runtime
         .db()
         .store()
         .get_collection("dropped_rows")
-        .expect("cold table")
+        .expect("")
         .has_backing());
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
@@ -370,29 +334,23 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
     });
     let (drop_result, lookup_result) = done_rx
         .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("cold DROP and missing-table lookup must complete within ten seconds");
-    drop_result.expect("cold drop");
+        .expect("");
+    drop_result.expect("");
     let error = lookup_result.expect_err("dropped table must be missing");
     assert!(
         error.to_string().contains("dropped_rows")
-            && error.to_string().to_ascii_lowercase().contains("not found"),
-        "unexpected missing-table error: {error}"
+            && error.to_string().to_ascii_lowercase().contains("not found")
     );
-    worker.join().expect("cold drop worker");
+    worker.join().expect("");
 
     let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options)
     })
-    .expect("reopen after drop");
-    assert!(
-        reopened
-            .execute_query("SELECT id FROM dropped_rows LIMIT 1")
-            .is_err(),
-        "the targeted metadata publication must preserve the drop across reopen"
-    );
-    let unrelated = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM unrelated_rows")
-        .expect("unrelated collection survives drop and reopen");
+    .expect("");
+    assert!(reopened
+        .execute_query("SELECT id FROM dropped_rows LIMIT 1")
+        .is_err());
+    let unrelated = reopened.exec("SELECT COUNT(*) AS n FROM unrelated_rows");
     assert_eq!(
         unrelated.result.records[0].get("n"),
         Some(&Value::Integer(64))
@@ -478,22 +436,20 @@ fn complete_runtime_cold_reopen_restores_unique_secondary_indexes() {
         .expect("");
     assert_eq!(status.lifecycle_state, "ready");
     assert!(status.queryable);
-    let result = cold
-        .execute_query("SELECT COUNT(*) AS n FROM cold_indexed_rows")
-        .expect("");
+    let result = cold.exec("SELECT COUNT(*) AS n FROM cold_indexed_rows");
     assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(2)));
 }
 
 #[test]
 fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
-    let directory = tempfile::tempdir().expect("MVCC index restart fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("mvcc-indexes.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
-    let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        .expect("");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("");
     for sql in [
         "CREATE TABLE mvcc_indexed_rows (id TEXT, org_id TEXT, payload TEXT)",
         "CREATE UNIQUE INDEX mvcc_by_id ON mvcc_indexed_rows (id) USING HASH",
@@ -503,33 +459,31 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
         seed.execute_query(sql).expect(sql);
     }
     for version in 1..=3 {
-        seed.execute_query("BEGIN").expect("begin update");
-        seed.execute_query(&format!(
+        seed.exec("BEGIN");
+        seed.exec(&format!(
             "UPDATE mvcc_indexed_rows SET payload = 'v{version}' WHERE id = 'db-1'"
-        ))
-        .expect("versioned update");
-        seed.execute_query("COMMIT").expect("commit update");
+        ));
+        seed.exec("COMMIT");
     }
     let manager = seed
         .db()
         .store()
         .get_collection("mvcc_indexed_rows")
-        .expect("seed table");
+        .expect("");
     assert_eq!(
         manager
             .query_all(|entity| entity.logical_id() != entity.id || entity.xmax != 0)
             .len(),
-        4,
-        "fixture must retain the full physical MVCC chain"
+        4
     );
-    seed.flush().expect("MVCC checkpoint");
+    seed.flush().expect("");
     drop(seed);
 
     let open = || {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold MVCC runtime")
+        .expect("")
     };
     let assert_reads = |runtime: &RedDBRuntime, phase: &str| {
         runtime.invalidate_result_cache();
@@ -541,11 +495,10 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
             let result = runtime.execute_query(sql).unwrap_or_else(|error| {
                 panic!("{phase}: {sql}: {error}");
             });
-            assert_eq!(result.result.records.len(), 1, "{phase}: {sql}");
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
-                Some(&Value::text("v3")),
-                "{phase}: {sql}"
+                Some(&Value::text("v3"))
             );
         }
     };
@@ -565,12 +518,11 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
                 value: Value::text("org-a"),
             },
         )
-        .expect("cold BTREE probe")
+        .expect("")
         .is_some());
     assert_reads(&cold, "cold before scan");
-    cold.execute_query("VACUUM mvcc_indexed_rows")
-        .expect("vacuum history");
-    cold.flush().expect("post-vacuum checkpoint");
+    cold.exec("VACUUM mvcc_indexed_rows");
+    cold.flush().expect("");
     drop(cold);
 
     let reopened = open();
@@ -604,13 +556,11 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        runtime
-            .execute_query_with_params(
-                "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
-                &[Value::text(AFFECTED_ID)],
-            )
-            .expect("");
-        runtime.execute_query("COMMIT").expect("");
+        runtime.exec_params(
+            "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
+            &[Value::text(AFFECTED_ID)],
+        );
+        runtime.exec("COMMIT");
         let hook = std::env::var(CHILD_HOOK).expect("");
         std::env::set_var(hook, "1");
         runtime.checkpoint().expect("");
@@ -635,24 +585,20 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
                 runtime.execute_query(sql).expect(sql);
             }
             for ordinal in 0..9 {
-                runtime
-                    .execute_query_with_params(
-                        "INSERT INTO database_engine_rollouts (id,status,org_id,hash_key) \
-                         VALUES ($1,'complete','org-other',$2)",
-                        &[
-                            Value::text(format!("er_{ordinal:064x}")),
-                            Value::text(format!("hash-{ordinal}")),
-                        ],
-                    )
-                    .expect("");
-            }
-            runtime
-                .execute_query_with_params(
+                runtime.exec_params(
                     "INSERT INTO database_engine_rollouts (id,status,org_id,hash_key) \
+                         VALUES ($1,'complete','org-other',$2)",
+                    &[
+                        Value::text(format!("er_{ordinal:064x}")),
+                        Value::text(format!("hash-{ordinal}")),
+                    ],
+                );
+            }
+            runtime.exec_params(
+                "INSERT INTO database_engine_rollouts (id,status,org_id,hash_key) \
                      VALUES ($1,'running','org-a','hash-affected')",
-                    &[Value::text(AFFECTED_ID)],
-                )
-                .expect("");
+                &[Value::text(AFFECTED_ID)],
+            );
             runtime.checkpoint().expect("");
         }
         let output = std::process::Command::new(std::env::current_exe().expect(""))
@@ -668,54 +614,41 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
         assert_eq!(output.status.code(), Some(exit_code));
         for phase in ["recovery", "second reopen"] {
             let runtime = open(path.clone());
-            let range = runtime
-                .execute_query(
-                    "SELECT id,status FROM database_engine_rollouts \
+            let range = runtime.exec(
+                "SELECT id,status FROM database_engine_rollouts \
                      WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
-                )
-                .expect("");
+            );
             assert_eq!(range.result.records.len(), 10);
 
             let org_range = runtime
-                .execute_query(
-                    "SELECT id,status FROM database_engine_rollouts WHERE org_id >= 'org-a' AND org_id < 'org-b'",
-                )
-                .expect("");
+                .exec("SELECT id,status FROM database_engine_rollouts WHERE org_id >= 'org-a' AND org_id < 'org-b'",);
             assert_eq!(org_range.result.records.len(), 1);
 
-            let hash = runtime
-                .execute_query(
-                    "SELECT id,status FROM database_engine_rollouts WHERE hash_key = 'hash-affected'",
-                )
-                .expect("");
+            let hash = runtime.exec(
+                "SELECT id,status FROM database_engine_rollouts WHERE hash_key = 'hash-affected'",
+            );
             assert_eq!(hash.result.records.len(), 1);
 
-            let literal = runtime
-                .execute_query(&format!(
-                    "SELECT id,status FROM database_engine_rollouts WHERE id = '{AFFECTED_ID}'"
-                ))
-                .expect("");
+            let literal = runtime.exec(&format!(
+                "SELECT id,status FROM database_engine_rollouts WHERE id = '{AFFECTED_ID}'"
+            ));
             assert_eq!(literal.result.records.len(), 1);
             assert_eq!(
                 literal.result.records[0].get("status"),
                 Some(&Value::text("failed"))
             );
 
-            let parameterized = runtime
-                .execute_query_with_params(
-                    "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
-                    &[Value::text(AFFECTED_ID)],
-                )
-                .expect("");
+            let parameterized = runtime.exec_params(
+                "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
+                &[Value::text(AFFECTED_ID)],
+            );
             assert_eq!(parameterized.result.records.len(), 1);
             assert_eq!(
                 parameterized.result.records[0].get("status"),
                 Some(&Value::text("failed"))
             );
 
-            let scan = runtime
-                .execute_query("SELECT id,status FROM database_engine_rollouts")
-                .expect("");
+            let scan = runtime.exec("SELECT id,status FROM database_engine_rollouts");
             assert_eq!(scan.result.records.len(), 10);
             runtime.checkpoint().expect("");
         }
@@ -734,25 +667,25 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     const L2_QUERY: &str = "SELECT status,id FROM database_engine_rollouts WHERE id = \
         'er_68bcf520c3287be18076c5cd39a1572c680005faa6b290cb43c6f3db94e33dcd'";
 
-    let directory = tempfile::tempdir().expect("legacy index fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("platform.rdb");
     let options = RedDBOptions::persistent(path.clone())
         .with_memory_budget(64 * 1024 * 1024)
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
+        .expect("");
     let open = || {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("open runtime")
+        .expect("")
     };
 
     let legacy = crate::storage::unified::store::secondary_index::
         use_legacy_runtime_secondary_index_identity();
     let target_entity_id = {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE database_engine_rollouts (id TEXT, status TEXT)",
             "CREATE UNIQUE INDEX database_engine_rollouts_id ON database_engine_rollouts (id) USING BTREE",
@@ -760,24 +693,20 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             runtime.execute_query(sql).expect(sql);
         }
         for ordinal in 0..9 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'complete')",
-                    &[Value::text(format!("er_{ordinal:064x}"))],
-                )
-                .expect("insert neighboring rollout");
+            runtime.exec_params(
+                "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'complete')",
+                &[Value::text(format!("er_{ordinal:064x}"))],
+            );
         }
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'running')",
-                &[Value::text(AFFECTED_ID)],
-            )
-            .expect("insert affected rollout");
+        runtime.exec_params(
+            "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'running')",
+            &[Value::text(AFFECTED_ID)],
+        );
         let target = runtime
             .db()
             .store()
             .get_collection("database_engine_rollouts")
-            .expect("rollout collection")
+            .expect("")
             .query_all(|entity| {
                 crate::application::ports::entity_row_fields_snapshot(entity)
                     .iter()
@@ -785,8 +714,8 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             })
             .into_iter()
             .next()
-            .expect("affected rollout");
-        runtime.flush().expect("publish seed checkpoint");
+            .expect("");
+        runtime.flush().expect("");
         target.id.raw()
     };
 
@@ -799,9 +728,9 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
                 status.collection.as_deref() == Some("database_engine_rollouts")
                     && status.kind == "btree"
             })
-            .expect("legacy index status before corruption");
+            .expect("");
         assert_eq!(status.lifecycle_state, "ready");
-        assert!(status.queryable, "legacy v2 fixture must be queryable");
+        assert!(status.queryable);
         let equality = super::paged_btree_index::equality_storage_name(INDEX);
         runtime
             .db()
@@ -815,24 +744,13 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
                 "database_engine_rollouts",
                 target_entity_id,
             );
-        runtime
-            .checkpoint()
-            .expect("publish physically valid incomplete v2 indexes");
-        runtime
-            .graceful_shutdown(false)
-            .expect("close physically valid incomplete v2 fixture");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(false).expect("");
     }
 
-    let physical = scrub_paged(&path).expect("physical scrub of incomplete v2 fixture");
-    assert!(
-        physical.trees.findings.is_empty(),
-        "missing postings must retain valid tree structure and checksums: {:?}",
-        physical.trees.findings
-    );
-    assert!(
-        physical.assets_verified,
-        "missing postings must leave physical assets valid"
-    );
+    let physical = scrub_paged(&path).expect("");
+    assert!(physical.trees.findings.is_empty());
+    assert!(physical.assets_verified);
 
     {
         let mut runtime = open();
@@ -844,75 +762,40 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
                 status.collection.as_deref() == Some("database_engine_rollouts")
                     && status.kind == "btree"
             })
-            .expect("reopened legacy index status");
+            .expect("");
         assert_eq!(status.lifecycle_state, "ready");
-        assert!(
-            status.queryable,
-            "incomplete v2 artifact remained falsely queryable"
-        );
+        assert!(status.queryable);
         let findings = runtime
             .verify_persisted_indexes("database_engine_rollouts")
-            .expect("logical verification of incomplete v2 fixture");
-        assert_eq!(findings.len(), 2, "{findings:?}");
+            .expect("");
+        assert_eq!(findings.len(), 2);
         assert!(findings.iter().all(|finding| {
             finding.index == INDEX && finding.reason.contains("missing or invalid posting")
         }));
-        let literal = runtime
-            .execute_query(LITERAL_QUERY)
-            .expect("legacy literal lookup");
-        assert_eq!(
-            literal.result.records.len(),
-            0,
-            "v2 ordered candidates remained authoritative for literal equality"
+        let literal = runtime.exec(LITERAL_QUERY);
+        assert_eq!(literal.result.records.len(), 0);
+        let parameterized = runtime.exec_params(
+            "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
+            &[Value::text(AFFECTED_ID)],
         );
-        let parameterized = runtime
-            .execute_query_with_params(
-                "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
-                &[Value::text(AFFECTED_ID)],
-            )
-            .expect("legacy parameterized lookup");
-        assert_eq!(
-            parameterized.result.records.len(),
-            0,
-            "v2 ordered candidates remained authoritative for parameterized equality"
-        );
-        let range = runtime
-            .execute_query(
-                "SELECT id,status FROM database_engine_rollouts \
+        assert_eq!(parameterized.result.records.len(), 0);
+        let range = runtime.exec(
+            "SELECT id,status FROM database_engine_rollouts \
                  WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
-            )
-            .expect("legacy range lookup");
-        assert_eq!(
-            range.result.records.len(),
-            9,
-            "v2 must reproduce the missing ordered posting"
         );
-        let missed_update = runtime
-            .execute_query_with_params(
-                "UPDATE database_engine_rollouts SET status = 'missed-v2' WHERE id = $1",
-                &[Value::text(AFFECTED_ID)],
-            )
-            .expect("legacy DML lookup");
-        assert_eq!(
-            missed_update.affected_rows, 0,
-            "v2 equality candidates remained authoritative for DML"
+        assert_eq!(range.result.records.len(), 9);
+        let missed_update = runtime.exec_params(
+            "UPDATE database_engine_rollouts SET status = 'missed-v2' WHERE id = $1",
+            &[Value::text(AFFECTED_ID)],
         );
+        assert_eq!(missed_update.affected_rows, 0);
         for query in [LITERAL_QUERY, L2_QUERY] {
-            let result = runtime.execute_query(query).expect("cache legacy miss");
-            assert!(result.result.records.is_empty(), "{query}");
+            let result = runtime.exec(query);
+            assert!(result.result.records.is_empty());
         }
         let before_cached_read = runtime.result_cache_metrics();
-        assert!(runtime
-            .execute_query(LITERAL_QUERY)
-            .expect("cached legacy miss")
-            .result
-            .records
-            .is_empty());
-        assert_eq!(
-            runtime.result_cache_metrics().0,
-            before_cached_read.0 + 1,
-            "legacy miss must be cached before the lifecycle gate closes"
-        );
+        assert!(runtime.rows(LITERAL_QUERY).is_empty());
+        assert_eq!(runtime.result_cache_metrics().0, before_cached_read.0 + 1);
         runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         runtime.promote_volatile_result_cache_entry();
         runtime.promote_volatile_result_cache_entry();
@@ -922,16 +805,13 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
                 .0
                 .iter()
                 .find_map(|(key, entry)| (entry.result.query == LITERAL_QUERY).then(|| key.clone()))
-                .expect("volatile L1 fixture entry");
+                .expect("");
             let l2_key = cache
                 .0
                 .iter()
                 .find_map(|(key, entry)| (entry.result.query == L2_QUERY).then(|| key.clone()))
-                .expect("durable L2 fixture entry");
-            assert!(
-                !cache.4.contains(&l2_key),
-                "L2 fixture must be durably published"
-            );
+                .expect("");
+            assert!(!cache.4.contains(&l2_key));
             cache.4.insert(literal_key);
             assert!(cache.0.remove(&l2_key).is_some());
             cache.1.retain(|key| key != &l2_key);
@@ -942,64 +822,49 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             .mark_collection_non_queryable("database_engine_rollouts");
         let before_fallback = runtime.result_cache_metrics();
         for query in [LITERAL_QUERY, L2_QUERY] {
-            let result = runtime.execute_query(query).expect("gated source scan");
-            assert_eq!(result.result.records.len(), 1, "{query}");
+            let result = runtime.exec(query);
+            assert_eq!(result.result.records.len(), 1);
         }
         let after_fallback = runtime.result_cache_metrics();
         assert_eq!(after_fallback.0, before_fallback.0);
         assert_eq!(after_fallback.1, before_fallback.1 + 2);
-        runtime
-            .graceful_shutdown(false)
-            .expect("close incomplete v2 fixture without repair");
+        runtime.graceful_shutdown(false).expect("");
     }
     drop(legacy);
 
     let runtime = open();
     for query in [LITERAL_QUERY, L2_QUERY] {
-        let result = runtime.execute_query(query).expect("read before rebuild");
-        assert_eq!(result.result.records.len(), 1, "{query}");
+        let result = runtime.exec(query);
+        assert_eq!(result.result.records.len(), 1);
     }
-    runtime.checkpoint().expect("publish optional indexes");
+    runtime.checkpoint().expect("");
     runtime.invalidate_result_cache();
-    assert!(
-        runtime
-            .verify_persisted_indexes("database_engine_rollouts")
-            .expect("verify rebuilt indexes")
-            .is_empty(),
-        "first checkpoint must rebuild both ordered and equality artifacts"
-    );
-    let range = runtime
-        .execute_query(
-            "SELECT id,status FROM database_engine_rollouts \
+    assert!(runtime
+        .verify_persisted_indexes("database_engine_rollouts")
+        .expect("")
+        .is_empty());
+    let range = runtime.exec(
+        "SELECT id,status FROM database_engine_rollouts \
              WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
-        )
-        .expect("rebuilt range");
+    );
     assert_eq!(range.result.records.len(), 10);
     for result in [
-        runtime
-            .execute_query(&format!(
-                "SELECT id,status FROM database_engine_rollouts WHERE id = '{AFFECTED_ID}'"
-            ))
-            .expect("literal lookup"),
-        runtime
-            .execute_query_with_params(
-                "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
-                &[Value::text(AFFECTED_ID)],
-            )
-            .expect("parameterized lookup"),
+        runtime.exec(&format!(
+            "SELECT id,status FROM database_engine_rollouts WHERE id = '{AFFECTED_ID}'"
+        )),
+        runtime.exec_params(
+            "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
+            &[Value::text(AFFECTED_ID)],
+        ),
     ] {
         assert_eq!(result.result.records.len(), 1);
     }
-    let updated = runtime
-        .execute_query_with_params(
-            "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
-            &[Value::text(AFFECTED_ID)],
-        )
-        .expect("updated through rebuilt equality index");
+    let updated = runtime.exec_params(
+        "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
+        &[Value::text(AFFECTED_ID)],
+    );
     assert_eq!(updated.affected_rows, 1);
-    runtime
-        .graceful_shutdown(false)
-        .expect("publish current indexes");
+    runtime.graceful_shutdown(false).expect("");
     drop(runtime);
 
     let pager = Pager::open(
@@ -1010,18 +875,17 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             ..PagerConfig::default()
         },
     )
-    .expect("current pager");
-    let manifest = pager.read_manifest_page().expect("current manifest");
+    .expect("");
+    let manifest = pager.read_manifest_page().expect("");
     let resume = reddb_file::native_resume::decode_catalog_resume(manifest.content())
-        .expect("decode current catalog")
-        .expect("current catalog");
+        .expect("")
+        .expect("");
     let collection = &resume.collections["database_engine_rollouts"];
     let equality = super::paged_btree_index::equality_storage_name(INDEX);
     for name in [INDEX, equality.as_str()] {
         assert_eq!(
             collection.secondary_indices[name].codec_version,
-            crate::storage::unified::store::secondary_index::RUNTIME_SECONDARY_INDEX_CODEC_VERSION,
-            "{name}: current generation"
+            crate::storage::unified::store::secondary_index::RUNTIME_SECONDARY_INDEX_CODEC_VERSION
         );
     }
 }
@@ -1070,10 +934,10 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
         TABLE,
         runtime.index_store_ref()
     ));
-    let first = runtime.execute_query(QUERY).expect("");
+    let first = runtime.exec(QUERY);
     assert_eq!(first.result.records.len(), 1);
     let before_cached_read = runtime.result_cache_metrics();
-    let cached = runtime.execute_query(QUERY).expect("");
+    let cached = runtime.exec(QUERY);
     assert_eq!(cached.result.records.len(), 1);
     let after_cached_read = runtime.result_cache_metrics();
     assert_eq!(after_cached_read.0, before_cached_read.0 + 1);
@@ -1086,24 +950,20 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
         runtime.index_store_ref()
     ));
     let before_fallback = runtime.result_cache_metrics();
-    let fallback = runtime.execute_query(QUERY).expect("");
+    let fallback = runtime.exec(QUERY);
     assert_eq!(fallback.result.records.len(), 1);
     let after_fallback = runtime.result_cache_metrics();
     assert_eq!(after_fallback.0, before_fallback.0);
     assert_eq!(after_fallback.1, before_fallback.1 + 1);
-    let parameterized = runtime
-        .execute_query_with_params(
-            "SELECT id,status FROM lifecycle_gate_rows WHERE id = $1",
-            &[Value::text(TARGET)],
-        )
-        .expect("");
+    let parameterized = runtime.exec_params(
+        "SELECT id,status FROM lifecycle_gate_rows WHERE id = $1",
+        &[Value::text(TARGET)],
+    );
     assert_eq!(parameterized.result.records.len(), 1);
-    let range = runtime
-        .execute_query(
-            "SELECT id,status FROM lifecycle_gate_rows \
+    let range = runtime.exec(
+        "SELECT id,status FROM lifecycle_gate_rows \
              WHERE id >= 'row-target' AND id <= 'row-target'",
-        )
-        .expect("");
+    );
     assert_eq!(range.result.records.len(), 1);
 
     let runtime = Arc::new(runtime);
@@ -1191,12 +1051,10 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
         runtime.index_store_ref()
     ));
 
-    let updated = runtime
-        .execute_query_with_params(
-            "SELECT id,status FROM lifecycle_gate_rows WHERE id = $1",
-            &[Value::text(TARGET)],
-        )
-        .expect("");
+    let updated = runtime.exec_params(
+        "SELECT id,status FROM lifecycle_gate_rows WHERE id = $1",
+        &[Value::text(TARGET)],
+    );
     assert_eq!(updated.result.records.len(), 1);
     assert_eq!(
         updated.result.records[0].get("status"),
@@ -1209,7 +1067,7 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
         TABLE,
         runtime.index_store_ref()
     ));
-    let repaired = runtime.execute_query(QUERY).expect("");
+    let repaired = runtime.exec(QUERY);
     assert_eq!(repaired.result.records.len(), 1);
     assert_eq!(
         repaired.result.records[0].get("status"),
@@ -1228,31 +1086,26 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
             .with_bounded_disk_residency(false)
             .with_memory_budget(128 * 1024 * 1024)
     };
-    let open = |path| RedDBRuntime::with_options(options(path)).expect("open runtime");
+    let open = |path| RedDBRuntime::with_options(options(path)).expect("");
 
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let runtime = open(path.into());
-        runtime
-            .background_tasks
-            .as_ref()
-            .expect("background tasks")
-            .shutdown();
+        runtime.background_tasks.as_ref().expect("").shutdown();
         assert_eq!(
             runtime
                 .index_store_ref()
                 .list_indices("unique_rebuild_rows")
                 .len(),
-            2,
-            "fixture must rebuild two indexes"
+            2
         );
         std::env::set_var(CHILD_HOOK, "unique_rebuild_rows");
         runtime
             .rebuild_runtime_indexes_for_table("unique_rebuild_rows")
-            .expect("rebuild reaches crash hook");
+            .expect("");
         panic!("unique rebuild crash hook was not reached");
     }
 
-    let directory = tempfile::tempdir().expect("unique rebuild crash fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("unique-rebuild.rdb");
     {
         let runtime = open(path.clone());
@@ -1264,10 +1117,10 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        runtime.checkpoint().expect("baseline checkpoint");
+        runtime.checkpoint().expect("");
     }
 
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let output = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "runtime::cold_keyed_models::unique_indexes_survive_process_death_during_private_rebuild",
@@ -1275,14 +1128,8 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
         ])
         .env(CHILD_PATH, &path)
         .output()
-        .expect("run rebuild crash child");
-    assert_eq!(
-        output.status.code(),
-        Some(CRASH_EXIT),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert_eq!(output.status.code(), Some(CRASH_EXIT));
 
     for (phase, rows_before, new_id, new_email) in [
         ("recovery", 3, 4, "delta"),
@@ -1300,17 +1147,15 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
             ),
         ] {
             let result = runtime.execute_query(sql).expect(sql);
-            assert_eq!(result.result.records.len(), 1, "{phase}: {sql}");
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
-                Some(&Value::text(payload)),
-                "{phase}: {sql}"
+                Some(&Value::text(payload))
             );
         }
         if phase == "second reopen" {
-            let result = runtime
-                .execute_query("SELECT payload FROM unique_rebuild_rows WHERE email = 'delta'")
-                .expect("read post-recovery insert through UNIQUE index");
+            let result =
+                runtime.exec("SELECT payload FROM unique_rebuild_rows WHERE email = 'delta'");
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
@@ -1325,40 +1170,27 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
             new_id + 100
         );
         for duplicate in [duplicate_id, duplicate_email] {
-            let error = runtime
-                .execute_query(&duplicate)
-                .err()
-                .expect("UNIQUE must reject duplicate after crash");
-            assert!(
-                error.to_string().to_lowercase().contains("unique"),
-                "{phase}: {error}"
-            );
+            let error = runtime.execute_query(&duplicate).err().expect("");
+            assert!(error.to_string().to_lowercase().contains("unique"));
         }
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM unique_rebuild_rows")
-            .expect("count authoritative rows");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM unique_rebuild_rows");
         assert_eq!(
             count.result.records[0].get("n"),
-            Some(&Value::Integer(rows_before)),
-            "{phase}"
+            Some(&Value::Integer(rows_before))
         );
         runtime
-            .execute_query(&format!(
+            .exec(&format!(
                 "INSERT INTO unique_rebuild_rows (id,email,payload) VALUES ({new_id},'{new_email}','after-recovery')"
-            ))
-            .expect("non-conflicting write after rebuild crash");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM unique_rebuild_rows")
-            .expect("count accepted row");
+            ));
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM unique_rebuild_rows");
         assert_eq!(
             count.result.records[0].get("n"),
-            Some(&Value::Integer(rows_before + 1)),
-            "{phase}"
+            Some(&Value::Integer(rows_before + 1))
         );
         runtime
             .rebuild_runtime_indexes_for_table("unique_rebuild_rows")
-            .expect("rebuild remains retryable");
-        runtime.checkpoint().expect("checkpoint recovered indexes");
+            .expect("");
+        runtime.checkpoint().expect("");
     }
 }
 
@@ -1398,11 +1230,9 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
             "org_id >= 'org-a' AND org_id < 'org-b'",
             "payload = 'committed'",
         ] {
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT id,payload FROM disk_full_rows WHERE {predicate}"
-                ))
-                .expect("");
+            let result = runtime.exec(&format!(
+                "SELECT id,payload FROM disk_full_rows WHERE {predicate}"
+            ));
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
@@ -1410,11 +1240,9 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
             );
         }
         for predicate in ["id = 2", "org_id >= 'org-b'"] {
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT id,payload FROM disk_full_rows WHERE {predicate}"
-                ))
-                .expect("");
+            let result = runtime.exec(&format!(
+                "SELECT id,payload FROM disk_full_rows WHERE {predicate}"
+            ));
             assert_eq!(result.result.records.len(), usize::from(retried));
             if retried {
                 assert_eq!(
@@ -1423,13 +1251,9 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 );
             }
         }
-        let rejected = runtime
-            .execute_query("SELECT payload FROM disk_full_rows WHERE id = 3")
-            .expect("");
+        let rejected = runtime.exec("SELECT payload FROM disk_full_rows WHERE id = 3");
         assert!(rejected.result.records.is_empty());
-        let result = runtime
-            .execute_query("SELECT id FROM disk_full_rows")
-            .expect("");
+        let result = runtime.exec("SELECT id FROM disk_full_rows");
         assert_eq!(result.result.records.len(), if retried { 2 } else { 1 });
     };
     if let Some(path) = std::env::var_os(CHILD_PATH) {
@@ -1515,11 +1339,9 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
             {
                 let runtime = open(path.clone(), mode, bounded);
                 assert_rows(&runtime, false);
-                runtime
-                    .execute_query(
-                        "INSERT INTO disk_full_rows (id,org_id,payload) VALUES (2,'org-b','retry')",
-                    )
-                    .expect("");
+                runtime.exec(
+                    "INSERT INTO disk_full_rows (id,org_id,payload) VALUES (2,'org-b','retry')",
+                );
                 assert_rows(&runtime, true);
                 runtime.checkpoint().expect("");
                 if bounded {
@@ -1548,21 +1370,15 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
                     .with_storage_profile(
                         crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
                     )
-                    .expect("profile"),
+                    .expect(""),
             )
         })
-        .expect("open runtime");
-        runtime
-            .background_tasks
-            .as_ref()
-            .expect("workers")
-            .shutdown();
+        .expect("");
+        runtime.background_tasks.as_ref().expect("").shutdown();
         runtime
     };
     let assert_rows = |runtime: &RedDBRuntime| {
-        let by_id = runtime
-            .execute_query("SELECT payload FROM checkpoint_full_rows WHERE id = 1")
-            .expect("HASH read");
+        let by_id = runtime.exec("SELECT payload FROM checkpoint_full_rows WHERE id = 1");
         assert_eq!(by_id.result.records.len(), 1);
         assert_eq!(
             by_id.result.records[0].get("payload"),
@@ -1573,21 +1389,14 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         );
         if std::env::var(CHILD_TARGET).as_deref() == Ok("seal") {
             let error = by_org.expect_err("must not read through a failed proof seal");
-            assert!(
-                error.to_string().contains("proof mutation failed"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("proof mutation failed"));
             return;
         }
-        let by_org = by_org.expect("BTREE read");
+        let by_org = by_org.expect("");
         assert_eq!(by_org.result.records.len(), 3);
-        let rejected = runtime
-            .execute_query("SELECT id FROM checkpoint_full_rows WHERE id = 4")
-            .expect("rejected row read");
+        let rejected = runtime.exec("SELECT id FROM checkpoint_full_rows WHERE id = 4");
         assert!(rejected.result.records.is_empty());
-        let scan = runtime
-            .execute_query("SELECT id FROM checkpoint_full_rows")
-            .expect("authoritative scan");
+        let scan = runtime.exec("SELECT id FROM checkpoint_full_rows");
         assert_eq!(scan.result.records.len(), 3);
     };
 
@@ -1601,44 +1410,39 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        let prefix = std::env::var(CHILD_PREFIX).expect("prefix");
-        let faults = runtime.db().store().pager().expect("pager").faults.clone();
-        match std::env::var(CHILD_TARGET).expect("target").as_str() {
+        let prefix = std::env::var(CHILD_PREFIX).expect("");
+        let faults = runtime.db().store().pager().expect("").faults.clone();
+        match std::env::var(CHILD_TARGET).expect("").as_str() {
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
             "page" => {
                 let leaf = runtime
                     .db()
                     .store()
                     .get_collection("checkpoint_full_rows")
-                    .expect("collection")
+                    .expect("")
                     .backing_root_page()
-                    .expect("leaf");
+                    .expect("");
                 faults.fail_next_write(
                     Some(u64::from(leaf) * crate::storage::engine::PAGE_SIZE as u64),
-                    prefix.parse().expect("prefix bytes"),
+                    prefix.parse().expect(""),
                 );
             }
-            "seal" => faults.fail_next_write(None, prefix.parse().expect("prefix bytes")),
+            "seal" => faults.fail_next_write(None, prefix.parse().expect("")),
             target => panic!("unknown checkpoint target {target}"),
         }
         let error = runtime
             .checkpoint()
             .expect_err("disk full must fail checkpoint");
-        assert!(
-            error.to_string().contains("injected pager disk full"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("injected pager disk full"));
         std::env::remove_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX");
         let fenced = runtime
             .checkpoint()
             .expect_err("failed writeback requires reopen");
-        assert!(fenced.to_string().contains("reopen"), "{fenced}");
-        let rejected = runtime
-            .execute_query(
-                "INSERT INTO checkpoint_full_rows (id,org_id,payload) VALUES (4,'org-d','rejected')",
-            )
-            .expect_err("writes must remain fenced after failed checkpoint");
-        assert!(rejected.to_string().contains("reopen"), "{rejected}");
+        assert!(fenced.to_string().contains("reopen"));
+        let rejected = runtime.exec_err(
+            "INSERT INTO checkpoint_full_rows (id,org_id,payload) VALUES (4,'org-d','rejected')",
+        );
+        assert!(rejected.to_string().contains("reopen"));
         assert_rows(&runtime);
         drop(runtime);
         std::process::exit(198);
@@ -1646,7 +1450,7 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
 
     for target in ["page", "catalog", "seal"] {
         for prefix_bytes in [0, 17] {
-            let directory = tempfile::tempdir().expect("checkpoint full fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("checkpoint-full.rdb");
             {
                 let runtime = open(path.clone());
@@ -1659,31 +1463,23 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
                 ] {
                     runtime.execute_query(sql).expect(sql);
                 }
-                runtime.checkpoint().expect("baseline checkpoint");
+                runtime.checkpoint().expect("");
             }
-            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let output = std::process::Command::new(std::env::current_exe().expect(""))
                 .args(["--exact", "runtime::cold_keyed_models::disk_full_checkpoint_recovers_pages_catalog_and_indexes", "--nocapture"])
                 .env(CHILD_PATH, &path)
                 .env(CHILD_TARGET, target)
                 .env(CHILD_PREFIX, prefix_bytes.to_string())
                 .output()
-                .expect("checkpoint full child");
-            assert_eq!(
-                output.status.code(),
-                Some(198),
-                "target={target} prefix={prefix_bytes}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+                .expect("");
+            assert_eq!(output.status.code(), Some(198));
             {
                 let runtime = open(path.clone());
                 assert_rows(&runtime);
-                runtime
-                    .checkpoint()
-                    .expect("checkpoint after space returns");
+                runtime.checkpoint().expect("");
                 assert!(runtime
                     .verify_persisted_indexes("checkpoint_full_rows")
-                    .expect("index integrity")
+                    .expect("")
                     .is_empty());
             }
             let runtime = open(path.clone());
@@ -1714,15 +1510,11 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
     let payloads = |runtime: &RedDBRuntime| -> Vec<String> {
         let mut found = Vec::new();
         for id in 1..=3 {
-            let rows = runtime
-                .execute_query(&format!("SELECT payload FROM torn_rows WHERE id = {id}"))
-                .expect("")
-                .result
-                .records;
+            let rows = runtime.rows(&format!("SELECT payload FROM torn_rows WHERE id = {id}"));
             assert_eq!(rows.len(), 1);
             found.push(rows[0].get("payload").expect("").display_string());
         }
-        let scan = runtime.execute_query("SELECT id FROM torn_rows").expect("");
+        let scan = runtime.exec("SELECT id FROM torn_rows");
         assert_eq!(scan.result.records.len(), 3);
         found
     };
@@ -1806,32 +1598,27 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
 
 #[test]
 fn repeated_cold_boot_reuses_published_index_pages() {
-    let directory = tempfile::tempdir().expect("cold growth fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cold-growth.rdb");
     let options = RedDBOptions::persistent(path.clone())
         .with_memory_budget(64 * 1024 * 1024)
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
-    let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-    seed.execute_query("CREATE TABLE cold_growth_rows (id INTEGER, email TEXT)")
-        .expect("table");
-    seed.execute_query(
-        "CREATE UNIQUE INDEX cold_growth_email ON cold_growth_rows (email) USING HASH",
-    )
-    .expect("index");
+        .expect("");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("");
+    seed.exec("CREATE TABLE cold_growth_rows (id INTEGER, email TEXT)");
+    seed.exec("CREATE UNIQUE INDEX cold_growth_email ON cold_growth_rows (email) USING HASH");
     for id in 0..512 {
-        seed.execute_query_with_params(
+        seed.exec_params(
             "INSERT INTO cold_growth_rows (id, email) VALUES ($1, $2)",
             &[
                 Value::Integer(id),
                 Value::text(format!("cold-growth-{id:04}@example.test")),
             ],
-        )
-        .expect("source row");
+        );
     }
-    seed.flush().expect("seed checkpoint");
+    seed.flush().expect("");
     drop(seed);
 
     let mut warmed_pages = 0;
@@ -1840,32 +1627,24 @@ fn repeated_cold_boot_reuses_published_index_pages() {
         let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold runtime");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM cold_growth_rows")
-            .expect("indexed source survives boot");
+        .expect("");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM cold_growth_rows");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(512)));
-        runtime.flush().expect("cold checkpoint");
+        runtime.flush().expect("");
         let pages = runtime
             .db()
             .store()
             .pager()
-            .expect("paged store")
+            .expect("")
             .page_count()
-            .expect("page count");
-        let bytes = std::fs::metadata(&path).expect("database file").len();
+            .expect("");
+        let bytes = std::fs::metadata(&path).expect("").len();
         if boot == 2 {
             warmed_pages = pages;
             warmed_bytes = bytes;
         } else if boot > 2 {
-            assert!(
-                pages <= warmed_pages + 32,
-                "unchanged cold boot grew from {warmed_pages} to {pages} pages at boot {boot}"
-            );
-            assert!(
-                bytes <= warmed_bytes + 32 * crate::storage::engine::PAGE_SIZE as u64,
-                "unchanged cold boot grew from {warmed_bytes} to {bytes} bytes at boot {boot}"
-            );
+            assert!(pages <= warmed_pages + 32);
+            assert!(bytes <= warmed_bytes + 32 * crate::storage::engine::PAGE_SIZE as u64);
         }
         drop(runtime);
     }
@@ -1902,12 +1681,10 @@ fn cold_hash_indexes_do_not_retain_a_posting_map_on_reopen() {
         let bytes = runtime.index_store_ref().hash.memory_bytes();
         eprintln!("cold HASH metadata bytes: {bytes}");
         assert!(bytes < 8192);
-        let result = runtime
-            .execute_query_with_params(
-                "SELECT id FROM paged_hash_rows WHERE email = $1",
-                &[Value::text(format!("128-{}", "x".repeat(256)))],
-            )
-            .expect("");
+        let result = runtime.exec_params(
+            "SELECT id FROM paged_hash_rows WHERE email = $1",
+            &[Value::text(format!("128-{}", "x".repeat(256)))],
+        );
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),
@@ -1920,14 +1697,14 @@ fn cold_hash_indexes_do_not_retain_a_posting_map_on_reopen() {
 #[test]
 fn cold_secondary_index_history_and_null_keys_survive_reopen() {
     for method in ["HASH", "BTREE"] {
-        let directory = tempfile::tempdir().expect("cold index history");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("history.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE cold_index_history (id INTEGER, tenant_id INTEGER, email TEXT)",
             "CREATE INDEX reused_index ON cold_index_history (tenant_id) USING HASH",
@@ -1939,19 +1716,18 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
         ] {
             seed.execute_query(sql).expect(sql);
         }
-        seed.execute_query(&format!("CREATE UNIQUE INDEX reused_index ON cold_index_history (tenant_id, email) USING {method}"))
-            .expect("composite unique source with NULLs");
-        seed.flush().expect("checkpoint");
+        seed.exec(&format!("CREATE UNIQUE INDEX reused_index ON cold_index_history (tenant_id, email) USING {method}"));
+        seed.flush().expect("");
         drop(seed);
         let cold = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("restore composite index with NULLs");
+        .expect("");
         let registered = cold.index_store_ref().list_indices("cold_index_history");
         let index = registered
             .iter()
             .find(|index| index.name == "reused_index")
-            .expect("latest descriptor");
+            .expect("");
         assert_eq!(index.columns, ["tenant_id", "email"]);
         assert!(index.unique);
         assert!(cold
@@ -1959,14 +1735,8 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
                 "INSERT INTO cold_index_history (id, tenant_id, email) VALUES (5, 10, 'one')"
             )
             .is_err());
-        cold.execute_query(
-            "INSERT INTO cold_index_history (id, tenant_id, email) VALUES (6, 10, NULL)",
-        )
-        .expect("NULL is distinct in a composite unique key");
-        cold.execute_query(
-            "INSERT INTO cold_index_history (id, tenant_id, email) VALUES (7, 30, 'one')",
-        )
-        .expect("different complete tuple");
+        cold.exec("INSERT INTO cold_index_history (id, tenant_id, email) VALUES (6, 10, NULL)");
+        cold.exec("INSERT INTO cold_index_history (id, tenant_id, email) VALUES (7, 30, 'one')");
         for sql in [
             "BEGIN",
             "UPDATE cold_index_history SET email = 'pending' WHERE id = 7",
@@ -1978,27 +1748,18 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
         ] {
             cold.execute_query(sql).expect(sql);
         }
-        cold.flush()
-            .expect("checkpoint committed updates and rollback");
+        cold.flush().expect("");
         drop(cold);
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("restore historical unique keys after update, delete and rollback");
+        .expect("");
         for (tenant, email) in [(10, "one"), (20, "one"), (30, "one"), (10, "changed")] {
             let duplicate = format!("INSERT INTO cold_index_history (id, tenant_id, email) VALUES (100, {tenant}, '{email}')");
-            let error = reopened
-                .execute_query(&duplicate)
-                .err()
-                .expect("restored UNIQUE must reject a live duplicate");
-            assert!(
-                error.to_string().to_lowercase().contains("unique"),
-                "{method}: {error}"
-            );
+            let error = reopened.execute_query(&duplicate).err().expect("");
+            assert!(error.to_string().to_lowercase().contains("unique"));
         }
-        let count = reopened
-            .execute_query("SELECT COUNT(*) AS n FROM cold_index_history")
-            .expect("visible count");
+        let count = reopened.exec("SELECT COUNT(*) AS n FROM cold_index_history");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(7)));
     }
 }
@@ -2020,11 +1781,12 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
             self.source.get_record(id, limit)
         }
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
-            if self.opened.fetch_add(1, Ordering::SeqCst) == 1 {
-                return Err(crate::storage::StoreError::Io(std::io::Error::other(
+            crate::bail_if!(
+                self.opened.fetch_add(1, Ordering::SeqCst) == 1,
+                crate::storage::StoreError::Io(std::io::Error::other(
                     "injected index backfill failure",
-                )));
-            }
+                ))
+            );
             self.source.cursor()
         }
         fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, crate::storage::StoreError> {
@@ -2040,11 +1802,9 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX retry_index ON cold_index_retry (score) USING {method}"
-            ))
-            .expect("");
+        runtime.exec(&format!(
+            "CREATE INDEX retry_index ON cold_index_retry (score) USING {method}"
+        ));
         runtime.flush().expect("");
         let store = runtime.db().store();
         let root = store.collection_root_page("cold_index_retry").expect("");
@@ -2073,9 +1833,7 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
         runtime
             .rebuild_runtime_indexes_for_table("cold_index_retry")
             .expect("");
-        let result = runtime
-            .execute_query("SELECT id FROM cold_index_retry WHERE score = 20")
-            .expect("");
+        let result = runtime.exec("SELECT id FROM cold_index_retry WHERE score = 20");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
         runtime.refresh_memory_accounting();
@@ -2105,11 +1863,9 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
 
 fn install_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max: usize) {
     let store = runtime.db().store();
-    let manager = store.get_collection(collection).expect("collection");
-    let root = store
-        .collection_root_page(collection)
-        .expect("published root");
-    let tree = BTree::with_root(Arc::clone(store.pager().expect("pager")), root);
+    let manager = store.get_collection(collection).expect("");
+    let root = store.collection_root_page(collection).expect("");
+    let tree = BTree::with_root(Arc::clone(store.pager().expect("")), root);
     manager.install_backing(
         Arc::new(PagedCollection::new(Arc::new(tree))),
         root,
@@ -2121,19 +1877,15 @@ fn install_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max: usize)
 
 fn install_indexed_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max: usize) {
     let store = runtime.db().store();
-    let manager = store.get_collection(collection).expect("collection");
-    let pager = Arc::clone(store.pager().expect("pager"));
+    let manager = store.get_collection(collection).expect("");
+    let pager = Arc::clone(store.pager().expect(""));
     let keys = Arc::new(BTree::new(Arc::clone(&pager)));
     let data = Arc::new(BTree::new(Arc::clone(&pager)));
-    let root = store
-        .collection_root_page(collection)
-        .expect("published root");
+    let root = store.collection_root_page(collection).expect("");
     let published = PagedCollection::new(Arc::new(BTree::with_root(pager, root)));
-    let mut cursor = published.scan().expect("published cursor");
-    while let Some(record) = cursor.next_record(usize::MAX).expect("published record") {
-        let (entity, _) = record
-            .decode(store.format_version())
-            .expect("native record");
+    let mut cursor = published.scan().expect("");
+    while let Some(record) = cursor.next_record(usize::MAX).expect("") {
+        let (entity, _) = record.decode(store.format_version()).expect("");
         if let Some(key) = reddb_engine::storage::segment_key_lookup::SegmentKeyLookup::key(&entity)
         {
             let fingerprint = reddb_file::native_key_index::fingerprint(key);
@@ -2141,10 +1893,10 @@ fn install_indexed_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max
                 &reddb_file::native_key_index::encode_candidate(&fingerprint, entity.id.raw()),
                 &[],
             )
-            .expect("key candidate");
+            .expect("");
         }
         data.insert(&record.id.raw().to_be_bytes(), &record.bytes)
-            .expect("private base");
+            .expect("");
     }
     let root = data.root_page_id();
     manager.install_backing(
@@ -2169,7 +1921,7 @@ fn insert_unrelated_overlay(runtime: &RedDBRuntime, collection: &str) {
         .db()
         .store()
         .insert_auto(collection, entity)
-        .expect("dirty unrelated row");
+        .expect("");
 }
 
 #[test]
@@ -2183,7 +1935,7 @@ fn cold_indexed_config_history_skips_unrelated_base_and_dirty_payloads() {
         "PUT CONFIG settings wanted = 'first'".into(),
         "ROTATE CONFIG settings wanted = 'second'".into(),
     ] {
-        runtime.execute_query(&sql).expect("");
+        runtime.exec(&sql);
     }
     let expected = observe(&runtime, "HISTORY CONFIG settings wanted");
     assert_eq!(expected.len(), 2);
@@ -2194,9 +1946,7 @@ fn cold_indexed_config_history_skips_unrelated_base_and_dirty_payloads() {
         observe(&runtime, "HISTORY CONFIG settings wanted"),
         expected
     );
-    runtime
-        .execute_query("PUT CONFIG settings wanted = 'third'")
-        .expect("");
+    runtime.exec("PUT CONFIG settings wanted = 'third'");
     assert_eq!(observe(&runtime, "HISTORY CONFIG settings wanted").len(), 3);
     runtime.invalidate_result_cache();
     assert!(runtime
@@ -2215,27 +1965,20 @@ fn cold_indexed_store_config_reads_and_replaces_only_the_target_key() {
                 "unrelated": "x".repeat(32 * 1024), "wanted": "first"
             }),
         )
-        .expect("seed store config");
-    store.persist().expect("publish store config");
+        .expect("");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 4096);
     insert_unrelated_overlay(&runtime, "red.config");
     assert_eq!(
-        store
-            .try_get_config("fixture.wanted")
-            .expect("small config"),
+        store.try_get_config("fixture.wanted").expect(""),
         Some(Value::text("first"))
     );
-    assert_eq!(
-        store
-            .try_get_config("fixture.absent")
-            .expect("absent config"),
-        None
-    );
+    assert_eq!(store.try_get_config("fixture.absent").expect(""), None);
     store
         .try_set_config_tree("fixture.wanted", &crate::serde_json::json!("second"))
-        .expect("keyed replacement");
+        .expect("");
     assert_eq!(
-        store.try_get_config("fixture.wanted").expect("new config"),
+        store.try_get_config("fixture.wanted").expect(""),
         Some(Value::text("second"))
     );
     assert!(store.try_get_config("fixture.unrelated").is_err());
@@ -2270,7 +2013,7 @@ fn cold_indexed_vault_history_retains_metadata_and_tenant_scope() {
         "ROTATE VAULT secrets.wanted = 'second' TAGS [scope:prod]".into(),
         "WITHIN TENANT 'another' VAULT PUT secrets.wanted = 'tenant-only'".into(),
     ] {
-        runtime.execute_query(&sql).expect("");
+        runtime.exec(&sql);
     }
     let queries = [
         "VAULT HISTORY secrets.wanted",
@@ -2297,9 +2040,7 @@ fn cold_indexed_vault_history_retains_metadata_and_tenant_scope() {
     for (query, expected) in queries.into_iter().zip(expected) {
         assert_eq!(observe(&runtime, query), expected);
     }
-    runtime
-        .execute_query("ROTATE VAULT secrets.wanted = 'third' TAGS [scope:prod]")
-        .expect("");
+    runtime.exec("ROTATE VAULT secrets.wanted = 'third' TAGS [scope:prod]");
     assert_eq!(observe(&runtime, "VAULT HISTORY secrets.wanted").len(), 3);
     runtime.invalidate_result_cache();
     assert!(manager.has_backing());
@@ -2315,35 +2056,31 @@ fn cold_vault_compressed_plaintext_must_fit_the_read_allowance() {
     runtime.set_auth_store(Arc::new(
         crate::auth::AuthStore::with_vault_certificate(
             crate::auth::AuthConfig::default(),
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault certificate"),
+        .expect(""),
     ));
-    runtime
-        .execute_query("CREATE VAULT packed WITH OWN MASTER KEY")
-        .expect("vault");
-    runtime
-        .execute_query(&format!(
-            "VAULT PUT packed.large = '{}'",
-            "x".repeat(32 * 1024)
-        ))
-        .expect("compressed value");
+    runtime.exec("CREATE VAULT packed WITH OWN MASTER KEY");
+    runtime.exec(&format!(
+        "VAULT PUT packed.large = '{}'",
+        "x".repeat(32 * 1024)
+    ));
     let expected = observe(&runtime, "VAULT REVEAL packed.large");
     assert_eq!(
         expected[0].get("value"),
         Some(&Value::text("x".repeat(32 * 1024)))
     );
-    store.persist().expect("publish sealed value");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "packed", 4096);
-    let manager = store.get_collection("packed").expect("packed");
+    let manager = store.get_collection("packed").expect("");
     let record = manager
         .try_paged_key_physical_cursor("large")
-        .expect("key cursor")
-        .expect("cold")
+        .expect("")
+        .expect("")
         .next()
-        .expect("sealed record")
-        .expect("encrypted row fits 4 KiB");
+        .expect("")
+        .expect("");
     assert!(
         matches!(record.0.data.as_row().and_then(|row| row.get_field("value")), Some(Value::Secret(bytes)) if bytes.len() < 512)
     );
@@ -2354,7 +2091,7 @@ fn cold_vault_compressed_plaintext_must_fit_the_read_allowance() {
             panic!("a tiny sealed record must not expand to 32 KiB within a 4 KiB read allowance")
         }
     };
-    assert!(error.to_string().contains("read memory limit"), "{error}");
+    assert!(error.to_string().contains("read memory limit"));
     install_indexed_cold(&runtime, "packed", 128 * 1024);
     assert_eq!(observe(&runtime, "VAULT REVEAL packed.large"), expected);
 }
@@ -2428,10 +2165,10 @@ fn cold_vault_reads_preserve_encrypted_history_and_export() {
     let auth = Arc::new(
         crate::auth::AuthStore::with_vault_certificate(
             crate::auth::AuthConfig::default(),
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("test vault"),
+        .expect(""),
     );
     runtime.set_auth_store(auth);
     for sql in [
@@ -2454,26 +2191,23 @@ fn cold_vault_reads_preserve_encrypted_history_and_export() {
     assert_eq!(expected[1].len(), 2);
     let encrypted = runtime
         .export_vault_collection_records("cold_secrets")
-        .expect("resident export");
+        .expect("");
     assert_eq!(encrypted.len(), 4);
-    store.persist().expect("publish vault history");
+    store.persist().expect("");
     install_cold(&runtime, "cold_secrets", 128 * 1024);
     for (query, expected) in queries.into_iter().zip(expected) {
-        assert_eq!(observe(&runtime, query), expected, "{query}");
+        assert_eq!(observe(&runtime, query), expected);
     }
     assert_eq!(
         runtime
             .export_vault_collection_records("cold_secrets")
-            .expect("cold export"),
+            .expect(""),
         encrypted
     );
     install_cold(&runtime, "cold_secrets", 1);
     for sql in queries {
         runtime.invalidate_result_cache();
-        assert!(
-            runtime.execute_query(sql).is_err(),
-            "{sql}: failed reads must not return absent secrets"
-        );
+        assert!(runtime.execute_query(sql).is_err());
     }
     assert!(runtime
         .export_vault_collection_records("cold_secrets")
@@ -2481,13 +2215,7 @@ fn cold_vault_reads_preserve_encrypted_history_and_export() {
     assert!(runtime
         .execute_query("VAULT PUT cold_secrets.api_key = 'lost-history'")
         .is_err());
-    assert_eq!(
-        store
-            .get_collection("cold_secrets")
-            .expect("secrets")
-            .count(),
-        4
-    );
+    assert_eq!(store.get_collection("cold_secrets").expect("").count(), 4);
 }
 
 #[test]
@@ -2528,66 +2256,38 @@ fn cold_store_config_reads_and_idempotent_boot_reseed() {
 fn cold_vcs_settings_keep_listing_opt_out_and_idempotent_reenable() {
     let (_directory, runtime) = runtime();
     for collection in ["first_history", "second_history"] {
-        runtime.vcs_set_versioned(collection, true).expect("opt in");
+        runtime.vcs_set_versioned(collection, true).expect("");
     }
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish VCS settings");
+    runtime.db().store().persist().expect("");
     let collection = crate::application::vcs_collections::SETTINGS;
     install_cold(&runtime, collection, 128 * 1024);
     assert_eq!(
-        runtime
-            .vcs_list_versioned()
-            .expect("cold versioning inventory"),
+        runtime.vcs_list_versioned().expect(""),
         vec!["first_history", "second_history"]
     );
-    runtime
-        .vcs_set_versioned("first_history", false)
-        .expect("explicit opt out");
-    assert!(!runtime
-        .vcs_is_versioned("first_history")
-        .expect("cold opt out"));
-    runtime
-        .vcs_set_versioned("first_history", true)
-        .expect("reenable");
-    runtime
-        .vcs_set_versioned("first_history", true)
-        .expect("idempotent opt in");
+    runtime.vcs_set_versioned("first_history", false).expect("");
+    assert!(!runtime.vcs_is_versioned("first_history").expect(""));
+    runtime.vcs_set_versioned("first_history", true).expect("");
+    runtime.vcs_set_versioned("first_history", true).expect("");
     let store = runtime.db().store();
-    assert_eq!(
-        store.get_collection(collection).expect("settings").count(),
-        2
-    );
-    store.persist().expect("publish changed settings");
+    assert_eq!(store.get_collection(collection).expect("").count(), 2);
+    store.persist().expect("");
     install_cold(&runtime, collection, 1);
     assert!(runtime.vcs_list_versioned().is_err());
     assert!(runtime.vcs_set_versioned("first_history", false).is_err());
-    assert_eq!(
-        store.get_collection(collection).expect("settings").count(),
-        2
-    );
+    assert_eq!(store.get_collection(collection).expect("").count(), 2);
 }
 
 #[test]
 fn cold_counter_mutations_keep_ttl_and_tags() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("KV PUT cold_counters.item = 1 EXPIRE 10m TAGS [scope:prod]")
-        .expect("");
+    runtime.exec("KV PUT cold_counters.item = 1 EXPIRE 10m TAGS [scope:prod]");
     runtime.db().store().persist().expect("");
     install_cold(&runtime, "cold_counters", 128 * 1024);
-    runtime
-        .execute_query("KV INCR cold_counters.item BY 1")
-        .expect("");
-    let cas = runtime
-        .execute_query("KV CAS cold_counters.item EXPECT 2 SET 3")
-        .expect("");
+    runtime.exec("KV INCR cold_counters.item BY 1");
+    let cas = runtime.exec("KV CAS cold_counters.item EXPECT 2 SET 3");
     assert_eq!(cas.result.records[0].get("ok"), Some(&Value::Boolean(true)));
-    let result = runtime
-        .execute_query("KV GET cold_counters.item")
-        .expect("");
+    let result = runtime.exec("KV GET cold_counters.item");
     let id = match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => crate::storage::EntityId::new(*id),
         other => panic!("{other:?}"),
@@ -2623,20 +2323,17 @@ fn cold_counter_mutations_keep_ttl_and_tags() {
 fn cold_signed_write_registry_preserves_allowed_signers() {
     let (_directory, runtime) = runtime();
     let store = runtime.db().store();
-    runtime
-        .execute_query("CREATE TABLE signed_events (id INTEGER)")
-        .expect("table");
+    runtime.exec("CREATE TABLE signed_events (id INTEGER)");
     super::signed_writes_kind::install(&store, "signed_events", &[[7; 32]], "fixture");
     assert_eq!(
         super::signed_writes_kind::registry(&store, "signed_events").allowed_len(),
         1
     );
-    store.persist().expect("publish signer registry");
+    store.persist().expect("");
     install_cold(&runtime, "red.config", 128 * 1024);
     assert_eq!(
         super::signed_writes_kind::registry(&store, "signed_events").allowed_len(),
-        1,
-        "paging config must not turn an existing signer registry into an empty registry"
+        1
     );
 }
 
@@ -2644,18 +2341,14 @@ fn cold_signed_write_registry_preserves_allowed_signers() {
 fn cold_unreadable_signature_policy_blocks_an_unsigned_insert() {
     let (_directory, runtime) = runtime();
     let store = runtime.db().store();
-    runtime
-        .execute_query("CREATE TABLE signed_events (id INTEGER)")
-        .expect("");
+    runtime.exec("CREATE TABLE signed_events (id INTEGER)");
     super::signed_writes_kind::install(&store, "signed_events", &[[7; 32]], "fixture");
     assert!(runtime
         .execute_query("INSERT INTO signed_events (id) VALUES (1)")
         .is_err());
     store.persist().expect("");
     install_cold(&runtime, "red.config", 1);
-    let error = runtime
-        .execute_query("INSERT INTO signed_events (id) VALUES (2)")
-        .expect_err("unreadable policy must not become an unsigned collection");
+    let error = runtime.exec_err("INSERT INTO signed_events (id) VALUES (2)");
     assert!(error.to_string().contains("read memory limit"));
     assert!(super::signed_writes_kind::try_is_signed(&store, "signed_events").is_err());
     assert!(super::signed_writes_kind::try_registry(&store, "signed_events").is_err());
@@ -2681,33 +2374,21 @@ fn cold_vault_listing_keeps_own_pending_version_over_newer_committed_versions() 
     runtime.set_auth_store(Arc::new(
         crate::auth::AuthStore::with_vault_certificate(
             crate::auth::AuthConfig::default(),
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault certificate"),
+        .expect(""),
     ));
-    runtime
-        .execute_query("CREATE VAULT shadow WITH OWN MASTER KEY")
-        .expect("vault");
-    runtime
-        .execute_query("VAULT PUT shadow.token = 'initial'")
-        .expect("initial version");
-    store.persist().expect("publish initial version");
+    runtime.exec("CREATE VAULT shadow WITH OWN MASTER KEY");
+    runtime.exec("VAULT PUT shadow.token = 'initial'");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "shadow", 128 * 1024);
     set_current_connection_id(6001);
-    runtime
-        .execute_query("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .expect("transaction");
-    runtime
-        .execute_query("ROTATE VAULT shadow.token = 'pending'")
-        .expect("own pending version");
+    runtime.exec("BEGIN ISOLATION LEVEL READ COMMITTED");
+    runtime.exec("ROTATE VAULT shadow.token = 'pending'");
     set_current_connection_id(6002);
-    runtime
-        .execute_query("ROTATE VAULT shadow.token = 'committed'")
-        .expect("concurrent version");
-    runtime
-        .execute_query("ROTATE VAULT shadow.token = 'committed-newer'")
-        .expect("higher committed version");
+    runtime.exec("ROTATE VAULT shadow.token = 'committed'");
+    runtime.exec("ROTATE VAULT shadow.token = 'committed-newer'");
     set_current_connection_id(6001);
     assert_eq!(
         observe(&runtime, "VAULT REVEAL shadow.token VERSION 3")[0].get("value"),
@@ -2721,9 +2402,7 @@ fn cold_vault_listing_keeps_own_pending_version_over_newer_committed_versions() 
         observe(&runtime, "VAULT REVEAL shadow.token")[0].get("value"),
         Some(&Value::text("pending"))
     );
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("discard pending version");
+    runtime.exec("ROLLBACK");
     assert_eq!(
         observe(&runtime, "LIST VAULT shadow")[0].get("version"),
         Some(&Value::Integer(3))
@@ -2733,15 +2412,9 @@ fn cold_vault_listing_keeps_own_pending_version_over_newer_committed_versions() 
 #[test]
 fn cold_integrity_tombstones_filter_persisted_rows() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE TABLE cold_ingest (value INT)")
-        .expect("");
-    runtime
-        .execute_query("INSERT INTO cold_ingest (value) VALUES (1), (2), (3)")
-        .expect("");
-    let rows = runtime
-        .execute_query("SELECT * FROM cold_ingest ORDER BY value")
-        .expect("");
+    runtime.exec("CREATE TABLE cold_ingest (value INT)");
+    runtime.exec("INSERT INTO cold_ingest (value) VALUES (1), (2), (3)");
+    let rows = runtime.exec("SELECT * FROM cold_ingest ORDER BY value");
     let hidden = super::integrity_tombstone::record_rid(&rows.result.records[1]).expect("");
     let store = runtime.db().store();
     let ranges = vec![super::integrity_tombstone::TombstoneRange::new(
@@ -2764,9 +2437,7 @@ fn cold_integrity_tombstones_filter_persisted_rows() {
         .integrity_tombstones_state
         .store(0, std::sync::atomic::Ordering::Relaxed);
     runtime.invalidate_result_cache();
-    let visible = runtime
-        .execute_query("SELECT * FROM cold_ingest ORDER BY value")
-        .expect("");
+    let visible = runtime.exec("SELECT * FROM cold_ingest ORDER BY value");
     assert_eq!(visible.result.records.len(), 2);
     assert_eq!(
         visible.result.records[0].get("value"),
@@ -2781,20 +2452,16 @@ fn cold_integrity_tombstones_filter_persisted_rows() {
 #[test]
 fn cold_integrity_read_failure_is_not_cached_as_an_empty_list() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE TABLE cold_ingest (value INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO cold_ingest (value) VALUES (1)")
-        .expect("rows");
+    runtime.exec("CREATE TABLE cold_ingest (value INT)");
+    runtime.exec("INSERT INTO cold_ingest (value) VALUES (1)");
     let store = runtime.db().store();
     store
         .try_set_config_tree(
             super::integrity_tombstone::TOMBSTONE_KEY,
             &crate::serde_json::Value::String("[]".into()),
         )
-        .expect("tombstones");
-    store.persist().expect("publish tombstones");
+        .expect("");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     runtime
         .inner
@@ -2802,30 +2469,18 @@ fn cold_integrity_read_failure_is_not_cached_as_an_empty_list() {
         .store(0, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..2 {
         runtime.invalidate_result_cache();
-        assert!(
-            runtime.execute_query("SELECT * FROM cold_ingest").is_err(),
-            "integrity state unavailable must fail the read"
-        );
+        assert!(runtime.execute_query("SELECT * FROM cold_ingest").is_err());
         assert_eq!(
             runtime
                 .inner
                 .integrity_tombstones_state
                 .load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "failed hydration must remain retryable"
+            0
         );
     }
     install_indexed_cold(&runtime, "red.config", 128 * 1024);
     runtime.invalidate_result_cache();
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("read after recovery")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert_eq!(runtime.rows("SELECT * FROM cold_ingest").len(), 1);
 }
 
 #[test]
@@ -2836,9 +2491,7 @@ fn cold_integrity_malformed_persisted_list_refuses_reads() {
         crate::serde_json::Value::Bool(false),
     ] {
         let (_directory, runtime) = runtime();
-        runtime
-            .execute_query("CREATE TABLE cold_ingest (value INT)")
-            .expect("");
+        runtime.exec("CREATE TABLE cold_ingest (value INT)");
         let store = runtime.db().store();
         store
             .try_set_config_tree(super::integrity_tombstone::TOMBSTONE_KEY, &invalid)
@@ -2856,38 +2509,27 @@ fn cold_integrity_malformed_persisted_list_refuses_reads() {
 #[test]
 fn cold_integrity_persist_failure_is_reported_and_keeps_local_quarantine() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE TABLE cold_ingest (value INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO cold_ingest (value) VALUES (1)")
-        .expect("rows");
-    let rows = runtime
-        .execute_query("SELECT * FROM cold_ingest")
-        .expect("empty integrity cache loaded");
-    let id = super::integrity_tombstone::record_rid(&rows.result.records[0]).expect("id");
+    runtime.exec("CREATE TABLE cold_ingest (value INT)");
+    runtime.exec("INSERT INTO cold_ingest (value) VALUES (1)");
+    let rows = runtime.exec("SELECT * FROM cold_ingest");
+    let id = super::integrity_tombstone::record_rid(&rows.result.records[0]).expect("");
     let store = runtime.db().store();
     store
         .try_set_config_tree(
             super::integrity_tombstone::TOMBSTONE_KEY,
             &crate::serde_json::Value::String("[]".into()),
         )
-        .expect("seed config");
-    store.persist().expect("publish config");
+        .expect("");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
-    assert!(
-        runtime
-            .record_integrity_tombstone("cold_ingest", id, id)
-            .is_err(),
-        "must report failed durable quarantine"
-    );
+    assert!(runtime
+        .record_integrity_tombstone("cold_ingest", id, id)
+        .is_err());
     runtime.invalidate_result_cache();
-    let visible = runtime
-        .execute_query("SELECT * FROM cold_ingest")
-        .expect("local quarantine remains applied");
+    let visible = runtime.exec("SELECT * FROM cold_ingest");
     assert!(visible.result.records.is_empty());
     assert_eq!(
-        runtime.integrity_tombstone_ranges().expect("local ranges"),
+        runtime.integrity_tombstone_ranges().expect(""),
         vec![super::integrity_tombstone::TombstoneRange::new(
             "cold_ingest",
             id,
@@ -2954,14 +2596,14 @@ fn cold_stream_config_read_failure_remains_retryable() {
             "stream.integrity.default_verify",
             &crate::serde_json::Value::String("sha256".into()),
         )
-        .expect("verification setting");
-    store.persist().expect("publish setting");
+        .expect("");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(crate::server::output_stream::StreamConfig::load(&runtime).is_err());
     install_indexed_cold(&runtime, "red.config", 128 * 1024);
     assert_eq!(
         crate::server::output_stream::StreamConfig::load(&runtime)
-            .expect("recovered config")
+            .expect("")
             .default_verify,
         super::integrity_tombstone::VerifyMode::Sha256
     );
@@ -3009,8 +2651,8 @@ async fn cold_stream_config_redwire_refuses_before_open_ack() {
             "stream.integrity.default_verify",
             &crate::serde_json::Value::String("sha256".into()),
         )
-        .expect("verification setting");
-    store.persist().expect("publish setting");
+        .expect("");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     let (send, mut receive) = tokio::sync::mpsc::channel(8);
     let (_cancel, cancel) = tokio::sync::oneshot::channel();
@@ -3019,7 +2661,7 @@ async fn cold_stream_config_redwire_refuses_before_open_ack() {
         Arc::clone(&runtime),
         37,
         11,
-        parse_open_stream(br#"{"sql":"SELECT 1"}"#).expect("open request"),
+        parse_open_stream(br#"{"sql":"SELECT 1"}"#).expect(""),
         false,
         cancel,
         FrameTx::new(send, runtime),
@@ -3027,29 +2669,21 @@ async fn cold_stream_config_redwire_refuses_before_open_ack() {
         crate::auth::Role::Read,
     )
     .await;
-    let bytes = receive.recv().await.expect("configuration error frame");
-    let (frame, consumed) =
-        reddb_wire::redwire::decode_frame(&bytes).expect("encoded RedWire response");
+    let bytes = receive.recv().await.expect("");
+    let (frame, consumed) = reddb_wire::redwire::decode_frame(&bytes).expect("");
     assert_eq!(consumed, bytes.len());
     assert_eq!(frame.kind, reddb_wire::redwire::MessageKind::StreamError);
     assert_eq!(frame.correlation_id, 37);
     assert_eq!(frame.stream_id, 11);
     assert!(String::from_utf8_lossy(&frame.payload).contains("stream_config_unavailable"));
-    assert!(
-        receive.recv().await.is_none(),
-        "unavailable config must not accept a lease or execute a query"
-    );
+    assert!(receive.recv().await.is_none());
 }
 
 #[test]
 fn cold_chain_tip_does_not_disappear_with_persisted_rows() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("");
-    runtime
-        .execute_query("INSERT INTO cold_chain (actor) VALUES ('first')")
-        .expect("");
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
+    runtime.exec("INSERT INTO cold_chain (actor) VALUES ('first')");
     let expected = runtime.chain_tip_for_collection("cold_chain").expect("");
     runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_chain", 128 * 1024);
@@ -3063,17 +2697,11 @@ fn cold_chain_tip_does_not_disappear_with_persisted_rows() {
 #[test]
 fn cold_chain_verification_cannot_verify_an_empty_resident_subset() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("chain");
-    runtime
-        .execute_query("INSERT INTO cold_chain (actor) VALUES ('first')")
-        .expect("block");
-    let expected = runtime
-        .verify_chain_for_collection("cold_chain")
-        .expect("resident verification");
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
+    runtime.exec("INSERT INTO cold_chain (actor) VALUES ('first')");
+    let expected = runtime.verify_chain_for_collection("cold_chain").expect("");
     assert_eq!(expected.checked, 2);
-    runtime.db().store().persist().expect("publish chain");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_chain", 128 * 1024);
     assert_eq!(
         runtime.verify_chain_for_collection("cold_chain"),
@@ -3084,17 +2712,13 @@ fn cold_chain_verification_cannot_verify_an_empty_resident_subset() {
 #[test]
 fn cold_chain_broken_integrity_flag_must_keep_blocking_appends() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("");
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
     let store = runtime.db().store();
     super::blockchain_kind::persist_integrity_flag(&store, "cold_chain", true);
     runtime.inner.chain_integrity_broken.lock().clear();
     store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 128 * 1024);
-    let error = runtime
-        .execute_query("INSERT INTO cold_chain (actor) VALUES ('must-remain-blocked')")
-        .expect_err("persisted broken chain must remain locked");
+    let error = runtime.exec_err("INSERT INTO cold_chain (actor) VALUES ('must-remain-blocked')");
     assert!(error.to_string().contains("ChainIntegrityBroken"));
 }
 
@@ -3103,8 +2727,8 @@ fn install_chain_native_rows(
     mut transform: impl FnMut(&mut UnifiedEntity),
 ) {
     let store = runtime.db().store();
-    let manager = store.get_collection("cold_chain").expect("chain");
-    let data = Arc::new(BTree::new(Arc::clone(store.pager().expect("pager"))));
+    let manager = store.get_collection("cold_chain").expect("");
+    let data = Arc::new(BTree::new(Arc::clone(store.pager().expect(""))));
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             let mut entity = entity.clone();
@@ -3117,10 +2741,10 @@ fn install_chain_native_rows(
                     store.format_version(),
                 ),
             )
-            .expect("private native chain");
+            .expect("");
             true
         })
-        .expect("copy physical chain");
+        .expect("");
     let root = data.root_page_id();
     manager.install_backing(
         Arc::new(PagedCollection::new(data)),
@@ -3135,14 +2759,9 @@ fn install_chain_native_rows(
 #[test]
 fn cold_chain_positional_rows_preserve_nullable_payload_hashes() {
     let (_directory, runtime) = runtime();
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
     runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("");
-    runtime
-        .execute_query(
-            "INSERT INTO cold_chain (actor, note) VALUES ('first', NULL), ('second', 'present')",
-        )
-        .expect("");
+        .exec("INSERT INTO cold_chain (actor, note) VALUES ('first', NULL), ('second', 'present')");
     let expected = runtime
         .try_verify_chain_for_collection("cold_chain")
         .expect("")
@@ -3183,11 +2802,9 @@ fn cold_chain_positional_rows_preserve_nullable_payload_hashes() {
 #[test]
 fn cold_chain_failed_reads_leave_tip_and_integrity_caches_retryable() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("chain");
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
     let store = runtime.db().store();
-    store.persist().expect("publish chain");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "cold_chain", 1);
     runtime.inner.chain_tip_cache.lock().clear();
     assert!(runtime.try_chain_tip_for_collection("cold_chain").is_err());
@@ -3202,16 +2819,15 @@ fn cold_chain_failed_reads_leave_tip_and_integrity_caches_retryable() {
     install_indexed_cold(&runtime, "cold_chain", 128 * 1024);
     assert!(runtime
         .try_chain_tip_for_collection("cold_chain")
-        .expect("recovered tip")
+        .expect("")
         .is_some());
-    super::blockchain_kind::try_persist_integrity_flag(&store, "cold_chain", true)
-        .expect("broken flag");
+    super::blockchain_kind::try_persist_integrity_flag(&store, "cold_chain", true).expect("");
     runtime
         .inner
         .chain_integrity_broken
         .lock()
         .insert("cold_chain".into(), true);
-    store.persist().expect("publish flag");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(runtime
         .try_clear_chain_integrity_flag("cold_chain")
@@ -3226,8 +2842,7 @@ fn cold_chain_failed_reads_leave_tip_and_integrity_caches_retryable() {
     );
     install_indexed_cold(&runtime, "red.config", 128 * 1024);
     assert_eq!(
-        super::blockchain_kind::try_is_integrity_broken_persisted(&store, "cold_chain")
-            .expect("recover flag"),
+        super::blockchain_kind::try_is_integrity_broken_persisted(&store, "cold_chain").expect(""),
         Some(true)
     );
 }
@@ -3236,9 +2851,7 @@ fn cold_chain_failed_reads_leave_tip_and_integrity_caches_retryable() {
 fn cold_chain_malformed_blocks_are_errors_instead_of_skipped_rows() {
     for field in ["hash", "prev_hash", "block_height", "timestamp"] {
         let (_directory, runtime) = runtime();
-        runtime
-            .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-            .expect("");
+        runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
         install_chain_native_rows(&runtime, |entity| {
             let EntityData::Row(row) = &mut entity.data else {
                 panic!();
@@ -3262,44 +2875,34 @@ fn cold_chain_malformed_blocks_are_errors_instead_of_skipped_rows() {
 #[test]
 fn cold_chain_verification_obeys_work_budget_and_recovers_after_cancellation() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE COLLECTION cold_chain KIND blockchain")
-        .expect("chain");
-    runtime
-        .execute_query("INSERT INTO cold_chain (actor) VALUES ('first')")
-        .expect("block");
-    runtime.db().store().persist().expect("publish blocks");
+    runtime.exec("CREATE COLLECTION cold_chain KIND blockchain");
+    runtime.exec("INSERT INTO cold_chain (actor) VALUES ('first')");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_chain", 128 * 1024);
-    let scope = super::function_budget::Scope::enter(1, 60_000).expect("bounded work");
+    let scope = super::function_budget::Scope::enter(1, 60_000).expect("");
     let error = runtime
         .try_verify_chain_for_collection("cold_chain")
         .expect_err("two blocks exceed one unit of work");
-    assert!(error.to_string().contains("work_max"), "{error}");
+    assert!(error.to_string().contains("work_max"));
     drop(scope);
     let outcome = runtime
         .try_verify_chain_for_collection("cold_chain")
-        .expect("retry after cancellation")
-        .expect("chain outcome");
+        .expect("")
+        .expect("");
     assert!(outcome.ok);
     assert_eq!(outcome.checked, 2);
 }
 
 fn seed_expression_config(runtime: &RedDBRuntime) {
-    runtime
-        .execute_query("CREATE TABLE expression_probe (id INTEGER)")
-        .expect("probe table");
-    runtime
-        .execute_query("INSERT INTO expression_probe (id) VALUES (1)")
-        .expect("probe row");
-    runtime
-        .execute_query("SET CONFIG fixture.flag = 'ready'")
-        .expect("expression config");
+    runtime.exec("CREATE TABLE expression_probe (id INTEGER)");
+    runtime.exec("INSERT INTO expression_probe (id) VALUES (1)");
+    runtime.exec("SET CONFIG fixture.flag = 'ready'");
 }
 
 fn expression_probe_ids(runtime: &RedDBRuntime) -> Vec<Value> {
     let mut ids: Vec<_> = observe(runtime, "SELECT id FROM expression_probe")
         .into_iter()
-        .map(|row| row.get("id").cloned().expect("candidate id"))
+        .map(|row| row.get("id").cloned().expect(""))
         .collect();
     ids.sort_by_key(|value| match value {
         Value::Integer(id) => *id,
@@ -3329,18 +2932,12 @@ fn unreadable_config_expressions_return_errors_instead_of_defaults() {
     let (_directory, runtime) = runtime();
     seed_expression_config(&runtime);
     let query = "SELECT CONFIG('fixture.flag', 'fallback') AS v FROM expression_probe";
-    runtime.execute_query(query).expect("resident value");
-    runtime.db().store().persist().expect("publish config");
+    runtime.exec(query);
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     runtime.invalidate_result_cache();
-    assert!(
-        runtime.db().store().try_get_config("fixture.flag").is_err(),
-        "the published config is genuinely unreadable at this allowance"
-    );
-    assert!(
-        runtime.execute_query(query).is_err(),
-        "an operating read failure must not become a successful fallback value"
-    );
+    assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
+    assert!(runtime.execute_query(query).is_err());
 }
 
 #[test]
@@ -3382,26 +2979,15 @@ fn unreadable_config_expressions_propagate_nested_and_predicate_errors_and_retry
         .iter()
         .map(|query| observe(&runtime, query))
         .collect();
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish expression config");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     for query in queries {
         runtime.invalidate_result_cache();
-        assert!(
-            runtime.execute_query(query).is_err(),
-            "read failure became successful NULL/default/empty result: {query}"
-        );
+        assert!(runtime.execute_query(query).is_err());
     }
     install_indexed_cold(&runtime, "red.config", 4096);
     for (query, expected) in queries.into_iter().zip(expected) {
-        assert_eq!(
-            observe(&runtime, query),
-            expected,
-            "read errors must not poison later retries: {query}"
-        );
+        assert_eq!(observe(&runtime, query), expected);
     }
 }
 
@@ -3428,10 +3014,10 @@ fn unreadable_vault_expressions_propagate_errors_and_remain_retryable() {
     let auth = Arc::new(
         crate::auth::AuthStore::with_vault_certificate(
             crate::auth::AuthConfig::default(),
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("test vault"),
+        .expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
@@ -3448,21 +3034,18 @@ fn unreadable_vault_expressions_propagate_errors_and_remain_retryable() {
         "SELECT LENGTH($secrets.expression_secrets.token) AS v FROM expression_probe",
         "SELECT id FROM expression_probe WHERE $secrets.expression_secrets.token = 'synthetic-value'",
     ];
-    store.persist().expect("publish vault");
+    store.persist().expect("");
     install_indexed_cold(&runtime, "expression_secrets", 1);
     for query in queries {
         runtime.invalidate_result_cache();
-        assert!(
-            runtime.execute_query(query).is_err(),
-            "an unreadable authorized secret must not become NULL: {query}"
-        );
+        assert!(runtime.execute_query(query).is_err());
     }
     install_indexed_cold(&runtime, "expression_secrets", 8192);
     for query in queries {
         let rows = observe(&runtime, query);
-        assert_eq!(rows.len(), 1, "failed reads must remain retryable: {query}");
+        assert_eq!(rows.len(), 1);
         if let Some(value) = rows[0].get("v") {
-            assert!(matches!(value, Value::Secret(_)), "{query}: {value:?}");
+            assert!(matches!(value, Value::Secret(_)));
             assert_eq!(value.display_string(), "***");
         } else {
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
@@ -3489,8 +3072,7 @@ fn unreadable_config_update_expressions_do_not_publish_fallback_values() {
         let (_directory, runtime) = runtime();
         seed_expression_config(&runtime);
         runtime
-            .execute_query("INSERT INTO expression_probe (id) VALUES (2)")
-            .expect("");
+            .exec("INSERT INTO expression_probe (id) VALUES (2)");
         runtime.db().store().persist().expect("");
         install_indexed_cold(&runtime, "red.config", 1);
         runtime.invalidate_result_cache();
@@ -3502,7 +3084,7 @@ fn unreadable_config_update_expressions_do_not_publish_fallback_values() {
             vec![Value::Integer(1), Value::Integer(2)]
         );
         install_indexed_cold(&runtime, "red.config", 4096);
-        runtime.execute_query(query).expect("");
+        runtime.exec(query);
         assert_eq!(expression_probe_ids(&runtime), expected.map(Value::Integer));
     }
 }
@@ -3510,27 +3092,22 @@ fn unreadable_config_update_expressions_do_not_publish_fallback_values() {
 fn verify_config_expression_read_failure_and_retry(queries: &[&str]) {
     let (_directory, runtime) = runtime();
     seed_expression_config(&runtime);
-    runtime
-        .execute_query("INSERT INTO expression_probe (id) VALUES (2), (3), (4), (5)")
-        .expect("ordered query inputs");
+    runtime.exec("INSERT INTO expression_probe (id) VALUES (2), (3), (4), (5)");
     let expected: Vec<_> = queries
         .iter()
         .map(|query| observe(&runtime, query))
         .collect();
-    runtime.db().store().persist().expect("publish config");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
     for query in queries {
         runtime.invalidate_result_cache();
-        assert!(
-            runtime.execute_query(query).is_err(),
-            "an operating read failure became a successful ordered result: {query}"
-        );
+        assert!(runtime.execute_query(query).is_err());
     }
     install_indexed_cold(&runtime, "red.config", 4096);
     for (query, expected) in queries.iter().zip(expected) {
         runtime.invalidate_result_cache();
-        assert_eq!(observe(&runtime, query), expected, "retry: {query}");
+        assert_eq!(observe(&runtime, query), expected);
     }
 }
 
@@ -3559,9 +3136,7 @@ fn unreadable_config_window_expressions_propagate_errors_and_retry() {
 fn unreadable_config_blocks_materialization_even_with_unvisited_expression_branches() {
     let (_directory, runtime) = runtime();
     seed_expression_config(&runtime);
-    runtime
-        .execute_query("INSERT INTO expression_probe (id) VALUES (2), (3)")
-        .expect("");
+    runtime.exec("INSERT INTO expression_probe (id) VALUES (2), (3)");
     let queries = [
         "SELECT id FROM expression_probe ORDER BY CASE WHEN id > 0 THEN id ELSE LENGTH(CONFIG('fixture.flag')) END",
         "SELECT id, ROW_NUMBER() OVER (ORDER BY CASE WHEN id > 0 THEN id ELSE LENGTH(CONFIG('fixture.flag')) END) AS n FROM expression_probe ORDER BY id",
@@ -3571,9 +3146,7 @@ fn unreadable_config_blocks_materialization_even_with_unvisited_expression_branc
         .iter()
         .map(|query| observe(&runtime, query))
         .collect();
-    runtime
-        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1000")
-        .expect("");
+    runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 1000");
     runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
@@ -3594,9 +3167,7 @@ fn unreadable_config_blocks_materialization_even_with_unvisited_expression_branc
     );
     for query in queries {
         runtime.invalidate_result_cache();
-        let error = runtime
-            .execute_query(query)
-            .expect_err("unreadable materialization ceiling must reject admission");
+        let error = runtime.exec_err(query);
         assert!(error.to_string().contains("read memory limit"));
     }
     install_indexed_cold(&runtime, "red.config", 4096);
@@ -3635,15 +3206,11 @@ fn unreadable_config_dml_predicates_fail_before_publication_and_retry() {
         ] {
             let (_directory, runtime) = runtime();
             seed_expression_config(&runtime);
-            runtime
-                .execute_query("INSERT INTO expression_probe (id) VALUES (2), (3)")
-                .expect("DML candidates");
+            runtime.exec("INSERT INTO expression_probe (id) VALUES (2), (3)");
             if let Some(kind) = index {
-                runtime
-                    .execute_query(&format!(
-                        "CREATE INDEX expression_id ON expression_probe (id) USING {kind}"
-                    ))
-                    .expect("DML candidate index");
+                runtime.exec(&format!(
+                    "CREATE INDEX expression_id ON expression_probe (id) USING {kind}"
+                ));
             }
             let eligible = Filter::Compare {
                 field: FieldRef::TableColumn {
@@ -3660,33 +3227,24 @@ fn unreadable_config_dml_predicates_fail_before_publication_and_retry() {
                 None,
             )
             .find_target_ids()
-            .expect("candidate traversal order");
+            .expect("");
             assert_eq!(candidates.len(), 3);
             let predicate = predicate.replace("{first}", &candidates[0].raw().to_string());
-            runtime
-                .db()
-                .store()
-                .persist()
-                .expect("publish predicate config");
+            runtime.db().store().persist().expect("");
             install_indexed_cold(&runtime, "red.config", 1);
             assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
             let query = format!("{statement} WHERE {predicate}");
             runtime.invalidate_result_cache();
-            assert!(
-                runtime.execute_query(&query).is_err(),
-                "unreadable DML predicate succeeded ({index:?}): {query}"
-            );
+            assert!(runtime.execute_query(&query).is_err());
             assert_eq!(
                 expression_probe_ids(&runtime),
-                vec![Value::Integer(1), Value::Integer(2), Value::Integer(3)],
-                "failed predicate published a mutation: {query}"
+                vec![Value::Integer(1), Value::Integer(2), Value::Integer(3)]
             );
             install_indexed_cold(&runtime, "red.config", 4096);
-            runtime.execute_query(&query).expect("retry DML predicate");
+            runtime.exec(&query);
             assert_eq!(
                 expression_probe_ids(&runtime),
-                expected.into_iter().map(Value::Integer).collect::<Vec<_>>(),
-                "predicate retry: {query}"
+                expected.into_iter().map(Value::Integer).collect::<Vec<_>>()
             );
         }
     }
@@ -3703,7 +3261,7 @@ fn dml_identity_candidates_recheck_the_entire_predicate() {
         let row = observe(&runtime, "SELECT rid FROM expression_probe");
         let rid = row[0].get("rid").expect("").display_string();
         let query = format!("{statement} WHERE rid = {rid} AND id = 999");
-        let result = runtime.execute_query(&query).expect("");
+        let result = runtime.exec(&query);
         assert_eq!(result.affected_rows, 0);
         assert_eq!(
             observe(&runtime, "SELECT id FROM expression_probe")[0].get("id"),
@@ -3718,7 +3276,7 @@ fn dml_identity_candidates_recheck_the_entire_predicate() {
             Some(&Value::Integer(1))
         );
         install_indexed_cold(&runtime, "red.config", 4096);
-        let retried = runtime.execute_query(&query).expect("");
+        let retried = runtime.exec(&query);
         assert_eq!(retried.affected_rows, 1);
         let remaining = observe(&runtime, "SELECT id FROM expression_probe");
         if statement.starts_with("UPDATE") {
@@ -3733,47 +3291,33 @@ fn dml_identity_candidates_recheck_the_entire_predicate() {
 fn unreadable_config_dml_predicates_preserve_lazy_branches_and_limit() {
     let (_directory, runtime) = runtime();
     seed_expression_config(&runtime);
-    runtime
-        .execute_query("INSERT INTO expression_probe (id) VALUES (2), (3)")
-        .expect("lazy DML candidates");
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish lazy DML config");
+    runtime.exec("INSERT INTO expression_probe (id) VALUES (2), (3)");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "red.config", 1);
     for query in [
         "UPDATE expression_probe SET id = 99 WHERE id < 0 AND CONFIG('fixture.flag') = 'ready'",
         "DELETE FROM expression_probe WHERE id < 0 AND CONFIG('fixture.flag') = 'ready'",
     ] {
-        assert_eq!(
-            runtime
-                .execute_query(query)
-                .expect("unvisited predicate")
-                .affected_rows,
-            0
-        );
+        assert_eq!(runtime.exec(query).affected_rows, 0);
     }
     let candidates =
         super::dml_target_scan::DmlTargetScan::new(&runtime, "expression_probe", None, Some(1))
             .find_target_ids()
-            .expect("first unordered candidate");
+            .expect("");
     let first = runtime
         .db()
         .store()
         .get("expression_probe", candidates[0])
-        .expect("candidate row");
+        .expect("");
     let previous = first
         .data
         .as_row()
-        .expect("table row")
+        .expect("")
         .get_field("id")
         .cloned()
-        .expect("candidate value");
+        .expect("");
     let query = format!("UPDATE expression_probe SET id = 11 WHERE rid = {} OR CONFIG('fixture.flag') = 'ready' LIMIT 1", first.logical_id().raw());
-    let updated = runtime
-        .execute_query(&query)
-        .expect("LIMIT stops before an unreadable later row");
+    let updated = runtime.exec(&query);
     assert_eq!(updated.affected_rows, 1);
     let ids = expression_probe_ids(&runtime);
     let mut expected: Vec<_> = (1..=3)
@@ -3793,11 +3337,9 @@ fn cold_dml_fixture(index: Option<&str>) -> (tempfile::TempDir, RedDBRuntime) {
         runtime.execute_query(sql).expect(sql);
     }
     if let Some(kind) = index {
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX cold_dml_id ON cold_dml_probe (id) USING {kind}"
-            ))
-            .expect("DML source index");
+        runtime.exec(&format!(
+            "CREATE INDEX cold_dml_id ON cold_dml_probe (id) USING {kind}"
+        ));
     }
     (directory, runtime)
 }
@@ -3850,49 +3392,39 @@ fn cold_dml_delete_event_snapshots_follow_actual_ids_and_keep_admission() {
 fn cold_dml_deletes_base_rows_and_preserves_transaction_rollback() {
     for index in [None, Some("HASH"), Some("BTREE")] {
         let (_directory, runtime) = cold_dml_fixture(index);
-        runtime
-            .db()
-            .store()
-            .persist()
-            .expect("publish delete source");
+        runtime.db().store().persist().expect("");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM cold_dml_probe WHERE id = 2")
-                .expect("cold delete")
+                .exec("DELETE FROM cold_dml_probe WHERE id = 2")
                 .affected_rows,
-            1,
-            "cold delete missed the published row: {index:?}"
+            1
         );
         let remaining = || {
             observe(&runtime, "SELECT id FROM cold_dml_probe ORDER BY id")
                 .into_iter()
-                .map(|row| row.get("id").cloned().expect("id"))
+                .map(|row| row.get("id").cloned().expect(""))
                 .collect::<Vec<_>>()
         };
         assert_eq!(remaining(), [Value::Integer(1), Value::Integer(3)]);
-        runtime.execute_query("BEGIN").expect("begin delete");
+        runtime.exec("BEGIN");
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM cold_dml_probe WHERE id = 1")
-                .expect("transactional cold delete")
+                .exec("DELETE FROM cold_dml_probe WHERE id = 1")
                 .affected_rows,
             1
         );
         assert_eq!(remaining(), [Value::Integer(3)]);
-        runtime.execute_query("ROLLBACK").expect("rollback delete");
+        runtime.exec("ROLLBACK");
         assert_eq!(remaining(), [Value::Integer(1), Value::Integer(3)]);
-        runtime
-            .execute_query("BEGIN")
-            .expect("begin committed delete");
+        runtime.exec("BEGIN");
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM cold_dml_probe WHERE id = 3")
-                .expect("committed cold delete")
+                .exec("DELETE FROM cold_dml_probe WHERE id = 3")
                 .affected_rows,
             1
         );
-        runtime.execute_query("COMMIT").expect("commit delete");
+        runtime.exec("COMMIT");
         assert_eq!(remaining(), [Value::Integer(1)]);
     }
 }
@@ -3913,11 +3445,12 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
             limit: usize,
         ) -> Result<Option<EncodedRecord>, crate::storage::StoreError> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            if read == self.fail_at.load(Ordering::SeqCst) {
-                return Err(crate::storage::StoreError::Io(std::io::Error::other(
+            crate::bail_if!(
+                read == self.fail_at.load(Ordering::SeqCst),
+                crate::storage::StoreError::Io(std::io::Error::other(
                     "injected delete point failure",
-                )));
-            }
+                ))
+            );
             self.source.get_record(id, limit)
         }
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
@@ -3991,16 +3524,8 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
 fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
     for index in [None, Some("HASH"), Some("BTREE")] {
         let (directory, runtime) = cold_dml_fixture(index);
-        runtime
-            .background_tasks
-            .as_ref()
-            .expect("foreground workers")
-            .shutdown();
-        runtime
-            .db()
-            .store()
-            .persist()
-            .expect("publish captured delete");
+        runtime.background_tasks.as_ref().expect("").shutdown();
+        runtime.db().store().persist().expect("");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
         let visible = || -> Vec<_> {
             observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2")
@@ -4013,24 +3538,16 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
         UnifiedStore::begin_deferred_store_wal_capture();
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM cold_dml_probe WHERE id = 2")
-                .expect("prepare captured delete")
+                .exec("DELETE FROM cold_dml_probe WHERE id = 2")
                 .affected_rows,
             1
         );
         assert!(runtime.snapshot_manager().oldest_active_xid().is_some());
         {
             let reservations = runtime.inner.memory_reservations.lock();
-            assert!(
-                reservations.reserved_bytes > reservations.completed_bytes,
-                "the rollback owner must stay charged beyond the DML callback"
-            );
+            assert!(reservations.reserved_bytes > reservations.completed_bytes);
         }
-        assert_eq!(
-            visible(),
-            expected,
-            "unpublished delete must remain visible to a new reader"
-        );
+        assert_eq!(visible(), expected);
         let captured = UnifiedStore::take_deferred_store_wal_capture();
         assert!(!captured.is_empty());
         drop(captured);
@@ -4038,11 +3555,7 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
         assert_eq!(runtime.snapshot_manager().oldest_required_xid(), None);
         runtime.invalidate_result_cache();
-        assert_eq!(
-            visible(),
-            expected,
-            "aborted capture must preserve indexed reads"
-        );
+        assert_eq!(visible(), expected);
         {
             let reservations = runtime.inner.memory_reservations.lock();
             assert_eq!(reservations.reserved_bytes, reservations.completed_bytes);
@@ -4058,22 +3571,15 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
                     runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")
                 })
                 .err()
-                .expect("captured WAL publication must fail");
-            assert!(
-                failed
-                    .to_string()
-                    .contains("injected deferred WAL append failure"),
-                "cycle {cycle}: {failed}"
-            );
+                .expect("");
+            assert!(failed
+                .to_string()
+                .contains("injected deferred WAL append failure"));
             assert!(!UnifiedStore::deferred_store_wal_capture_active());
             assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
             assert_eq!(runtime.snapshot_manager().oldest_required_xid(), None);
             runtime.invalidate_result_cache();
-            assert_eq!(
-                visible(),
-                expected,
-                "WAL failure changed indexed preimages at cycle {cycle}"
-            );
+            assert_eq!(visible(), expected);
             let reservations = runtime.inner.memory_reservations.lock();
             assert_eq!(reservations.reserved_bytes, reservations.completed_bytes);
         }
@@ -4081,26 +3587,22 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
             .with_deferred_store_wal_for_dml(true, || {
                 let result = runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")?;
                 assert!(runtime.snapshot_manager().oldest_active_xid().is_some());
-                assert_eq!(
-                    visible(),
-                    expected,
-                    "retry stays invisible until its actual WAL append"
-                );
+                assert_eq!(visible(), expected);
                 Ok(result)
             })
-            .expect("durable captured retry");
+            .expect("");
         assert_eq!(deleted.affected_rows, 1);
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
         assert!(visible().is_empty());
-        runtime.checkpoint().expect("publish cold delete");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("reopen profile");
-        let reopened = RedDBRuntime::with_options(options).expect("reopen deleted rows");
+            .expect("");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert!(observe(&reopened, "SELECT id FROM cold_dml_probe WHERE id = 2").is_empty());
         let remaining = observe(&reopened, "SELECT id FROM cold_dml_probe ORDER BY id");
         assert_eq!(remaining.len(), 2);
@@ -4155,7 +3657,7 @@ fn cold_dml_candidate_reads_include_base_rows_without_hydration() {
         let first = observe(&runtime, "SELECT rid FROM cold_dml_probe WHERE id = 1")[0]
             .get("rid")
             .cloned()
-            .expect("logical identity");
+            .expect("");
         let filters = [
             None,
             Some(Filter::Compare {
@@ -4178,7 +3680,7 @@ fn cold_dml_candidate_reads_include_base_rows_without_hydration() {
         let targets = |filter: Option<&Filter>| {
             super::dml_target_scan::DmlTargetScan::new(&runtime, "cold_dml_probe", filter, None)
                 .find_target_ids()
-                .expect("physical DML targets")
+                .expect("")
                 .into_iter()
                 .map(|id| id.raw())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -4190,26 +3692,22 @@ fn cold_dml_candidate_reads_include_base_rows_without_hydration() {
         assert_eq!(expected[0].len(), 3);
         assert_eq!(expected[1].len(), 1);
         assert_eq!(expected[2].len(), 1);
-        runtime.db().store().persist().expect("publish DML source");
+        runtime.db().store().persist().expect("");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
         for (filter, expected) in filters.iter().zip(expected) {
-            assert_eq!(
-                targets(filter.as_ref()),
-                expected,
-                "cold target scan: {index:?}"
-            );
+            assert_eq!(targets(filter.as_ref()), expected);
         }
         let manager = runtime
             .db()
             .store()
             .get_collection("cold_dml_probe")
-            .expect("source");
+            .expect("");
         let mut resident = 0;
         manager.for_each_entity(|_| {
             resident += 1;
             true
         });
-        assert_eq!(resident, 0, "target reads must not hydrate the base");
+        assert_eq!(resident, 0);
     }
 }
 
@@ -4241,21 +3739,11 @@ fn unreadable_cold_dml_source_returns_an_error_and_preserves_rows() {
 fn cold_dml_updates_read_base_preimages_and_return_exact_postimages() {
     for index in [None, Some("HASH"), Some("BTREE")] {
         let (_directory, runtime) = cold_dml_fixture(index);
-        runtime
-            .db()
-            .store()
-            .persist()
-            .expect("publish update source");
+        runtime.db().store().persist().expect("");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
         let result = runtime
-            .execute_query(
-                "UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2 RETURNING id, score",
-            )
-            .expect("cold UPDATE");
-        assert_eq!(
-            result.affected_rows, 1,
-            "cold preimage was missed: {index:?}"
-        );
+            .exec("UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2 RETURNING id, score");
+        assert_eq!(result.affected_rows, 1);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
         assert_eq!(
             result.result.records[0].get("score"),
@@ -4266,7 +3754,7 @@ fn cold_dml_updates_read_base_preimages_and_return_exact_postimages() {
         assert_eq!(rows[0].get("score"), Some(&Value::Integer(10)));
         assert_eq!(rows[1].get("score"), Some(&Value::Integer(22)));
         assert_eq!(rows[2].get("score"), Some(&Value::Integer(30)));
-        let ordered = runtime.execute_query("UPDATE cold_dml_probe SET score = score + 3 ORDER BY id DESC LIMIT 1 RETURNING id, score").expect("ordered cold UPDATE");
+        let ordered = runtime.exec("UPDATE cold_dml_probe SET score = score + 3 ORDER BY id DESC LIMIT 1 RETURNING id, score");
         assert_eq!(ordered.affected_rows, 1);
         assert_eq!(
             ordered.result.records[0].get("id"),
@@ -4277,10 +3765,7 @@ fn cold_dml_updates_read_base_preimages_and_return_exact_postimages() {
             Some(&Value::Integer(33))
         );
         let repeated = runtime
-            .execute_query(
-                "UPDATE cold_dml_probe SET score = score + 1 WHERE id = 2 RETURNING score",
-            )
-            .expect("read the latest dirty version over a cold base");
+            .exec("UPDATE cold_dml_probe SET score = score + 1 WHERE id = 2 RETURNING score");
         assert_eq!(repeated.affected_rows, 1);
         assert_eq!(
             repeated.result.records[0].get("score"),
@@ -4300,45 +3785,39 @@ fn cold_dml_updates_preserve_transaction_and_savepoint_visibility() {
             .cloned()
             .expect("")
     };
-    runtime.execute_query("BEGIN").expect("");
+    runtime.exec("BEGIN");
     assert_eq!(
         runtime
-            .execute_query("UPDATE cold_dml_probe SET score = score + 1 WHERE id = 2")
-            .expect("")
+            .exec("UPDATE cold_dml_probe SET score = score + 1 WHERE id = 2")
             .affected_rows,
         1
     );
     assert_eq!(score(), Value::Integer(21));
-    runtime.execute_query("SAVEPOINT cold_child").expect("");
+    runtime.exec("SAVEPOINT cold_child");
     assert_eq!(
         runtime
-            .execute_query("UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2")
-            .expect("")
+            .exec("UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2")
             .affected_rows,
         1
     );
     assert_eq!(score(), Value::Integer(23));
-    runtime
-        .execute_query("ROLLBACK TO SAVEPOINT cold_child")
-        .expect("");
+    runtime.exec("ROLLBACK TO SAVEPOINT cold_child");
     assert_eq!(score(), Value::Integer(21));
-    runtime.execute_query("ROLLBACK").expect("");
+    runtime.exec("ROLLBACK");
     assert_eq!(score(), Value::Integer(20));
-    runtime.execute_query("BEGIN").expect("");
+    runtime.exec("BEGIN");
     assert_eq!(
         runtime
-            .execute_query("UPDATE cold_dml_probe SET score = 25 WHERE id = 2")
-            .expect("")
+            .exec("UPDATE cold_dml_probe SET score = 25 WHERE id = 2")
             .affected_rows,
         1
     );
     assert_eq!(score(), Value::Integer(25));
-    runtime.execute_query("ROLLBACK").expect("");
+    runtime.exec("ROLLBACK");
     assert_eq!(score(), Value::Integer(20));
     assert_eq!(
         runtime
-            .execute_query("UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2")
-            .expect("")
+            .exec("UPDATE cold_dml_probe SET score = score + 2 WHERE id = 2")
             .affected_rows,
         1
     );
@@ -4362,11 +3841,12 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
             limit: usize,
         ) -> Result<Option<EncodedRecord>, crate::storage::StoreError> {
             let opened = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
-            if opened == self.fail_at.load(Ordering::SeqCst) {
-                return Err(crate::storage::StoreError::Io(std::io::Error::other(
+            crate::bail_if!(
+                opened == self.fail_at.load(Ordering::SeqCst),
+                crate::storage::StoreError::Io(std::io::Error::other(
                     "injected late DML cursor failure",
-                )));
-            }
+                ))
+            );
             self.source.get_record(id, limit)
         }
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
@@ -4377,24 +3857,20 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
         }
     }
     let (_directory, runtime) = cold_dml_fixture(None);
-    runtime
-        .execute_query("SET CONFIG control_events.retention = 'off'")
-        .expect("disable ledger retention");
+    runtime.exec("SET CONFIG control_events.retention = 'off'");
     let expected = observe(&runtime, "SELECT id, score FROM cold_dml_probe ORDER BY id");
     let store = runtime.db().store();
-    store.persist().expect("publish I/O failure source");
-    let pager = Arc::clone(store.pager().expect("pager"));
+    store.persist().expect("");
+    let pager = Arc::clone(store.pager().expect(""));
     let published = PagedCollection::new(Arc::new(BTree::with_root(
         Arc::clone(&pager),
-        store
-            .collection_root_page("cold_dml_probe")
-            .expect("published root"),
+        store.collection_root_page("cold_dml_probe").expect(""),
     )));
     let data = Arc::new(BTree::new(pager));
-    let mut cursor = published.scan().expect("source cursor");
-    while let Some(record) = cursor.next_record(usize::MAX).expect("published row") {
+    let mut cursor = published.scan().expect("");
+    while let Some(record) = cursor.next_record(usize::MAX).expect("") {
         data.insert(&record.id.raw().to_be_bytes(), &record.bytes)
-            .expect("immutable private base");
+            .expect("");
     }
     let root = data.root_page_id();
     let source = Arc::new(FailingCursor {
@@ -4402,9 +3878,7 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
         opened: AtomicUsize::new(0),
         fail_at: AtomicUsize::new(3),
     });
-    let manager = store
-        .get_collection("cold_dml_probe")
-        .expect("source collection");
+    let manager = store.get_collection("cold_dml_probe").expect("");
     manager.install_backing(
         source.clone(),
         root,
@@ -4414,59 +3888,31 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
     );
     let query = "UPDATE cold_dml_probe SET score = score + 1";
     let snapshots = runtime.snapshot_manager();
-    assert_eq!(
-        snapshots.oldest_required_xid(),
-        None,
-        "fixture has no retained reader"
-    );
+    assert_eq!(snapshots.oldest_required_xid(), None);
     for cycle in 0..100 {
         runtime.invalidate_result_cache();
         let opened = source.opened.load(Ordering::SeqCst);
         source.fail_at.store(opened + 2, Ordering::SeqCst);
-        let error = runtime
-            .execute_query(query)
-            .err()
-            .expect("a later preimage read must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("injected late DML cursor failure"),
-            "cycle {cycle}: {error}"
-        );
+        let error = runtime.execute_query(query).err().expect("");
+        assert!(error
+            .to_string()
+            .contains("injected late DML cursor failure"));
         assert_eq!(source.opened.load(Ordering::SeqCst), opened + 2);
-        assert_eq!(
-            snapshots.oldest_active_xid(),
-            None,
-            "failed planning retained a writer at cycle {cycle}"
-        );
-        assert_eq!(
-            snapshots.oldest_required_xid(),
-            None,
-            "failed planning pinned history at cycle {cycle}"
-        );
+        assert_eq!(snapshots.oldest_active_xid(), None);
+        assert_eq!(snapshots.oldest_required_xid(), None);
         let mut resident = 0;
         manager.for_each_entity(|_| {
             resident += 1;
             true
         });
-        assert_eq!(
-            resident, 0,
-            "failed planning retained decoded rows at cycle {cycle}"
-        );
+        assert_eq!(resident, 0);
     }
     source.fail_at.store(0, Ordering::SeqCst);
     assert_eq!(
         observe(&runtime, "SELECT id, score FROM cold_dml_probe ORDER BY id"),
-        expected,
-        "failed planning published an earlier prepared update"
+        expected
     );
-    assert_eq!(
-        runtime
-            .execute_query(query)
-            .expect("retry after I/O recovery")
-            .affected_rows,
-        3
-    );
+    assert_eq!(runtime.exec(query).affected_rows, 3);
     let rows = observe(&runtime, "SELECT score FROM cold_dml_probe ORDER BY id");
     for (row, expected) in rows.iter().zip([11, 21, 31]) {
         assert_eq!(row.get("score"), Some(&Value::Integer(expected)));
@@ -4512,11 +3958,7 @@ fn cold_dml_delete_row_lock_cleanup_preserves_mutual_exclusion() {
             });
         }
     });
-    assert_eq!(
-        value.load(Ordering::Relaxed),
-        2000,
-        "live owners must never split the same logical lock"
-    );
+    assert_eq!(value.load(Ordering::Relaxed), 2000);
     assert_eq!(
         table
             .shards
@@ -4630,11 +4072,7 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
 #[test]
 fn cold_dml_delete_captured_wal_holds_checkpoint_publication_fence() {
     let (_directory, runtime) = cold_dml_fixture(None);
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish fence fixture");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_dml_probe", 4096);
     runtime
         .db()
@@ -4645,7 +4083,7 @@ fn cold_dml_delete_captured_wal_holds_checkpoint_publication_fence() {
         .with_deferred_store_wal_for_dml(true, || {
             runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")
         })
-        .expect("captured DELETE must hold checkpoint fence at its actual WAL append");
+        .expect("");
     assert_eq!(deleted.affected_rows, 1);
 }
 
@@ -4775,11 +4213,7 @@ fn cold_dml_delete_conflicting_explicit_update_preserves_serializability() {
     for index in [None, Some("HASH"), Some("BTREE")] {
         for update_commits_first in [false, true] {
             let (_directory, runtime) = cold_dml_fixture(index);
-            runtime
-                .db()
-                .store()
-                .persist()
-                .expect("publish explicit writer fixture");
+            runtime.db().store().persist().expect("");
             install_indexed_cold(&runtime, "cold_dml_probe", 4096);
             let concurrent = runtime.clone();
             let deletion = runtime.with_deferred_store_wal_for_dml(true, || {
@@ -4787,31 +4221,25 @@ fn cold_dml_delete_conflicting_explicit_update_preserves_serializability() {
                 assert_eq!(deleted.affected_rows, 1);
                 let updater = std::thread::spawn(move || {
                     set_current_connection_id(873);
-                    concurrent.execute_query("BEGIN").expect("concurrent BEGIN");
+                    concurrent.exec("BEGIN");
                     assert_eq!(
                         concurrent
-                            .execute_query("UPDATE cold_dml_probe SET score = 99 WHERE id = 2")
-                            .expect("concurrent constant UPDATE")
+                            .exec("UPDATE cold_dml_probe SET score = 99 WHERE id = 2")
                             .affected_rows,
                         1
                     );
                     if update_commits_first {
-                        concurrent
-                            .execute_query("COMMIT")
-                            .expect("first committed UPDATE");
+                        concurrent.exec("COMMIT");
                     }
                     clear_current_connection_id();
                 });
-                updater.join().expect("explicit UPDATE worker");
+                updater.join().expect("");
                 Ok(deleted)
             });
             if update_commits_first {
                 let error = deletion
                     .expect_err("DELETE must reject an UPDATE committed before its WAL append");
-                assert!(
-                    error.to_string().contains("serialization conflict"),
-                    "{error}"
-                );
+                assert!(error.to_string().contains("serialization conflict"));
                 assert_eq!(
                     observe(&runtime, "SELECT score FROM cold_dml_probe WHERE id = 2")[0]
                         .get("score"),
@@ -4824,10 +4252,7 @@ fn cold_dml_delete_conflicting_explicit_update_preserves_serializability() {
                         true
                     }
                     Err(error) => {
-                        assert!(
-                            error.to_string().contains("serialization conflict"),
-                            "{error}"
-                        );
+                        assert!(error.to_string().contains("serialization conflict"));
                         false
                     }
                 };
@@ -4841,12 +4266,12 @@ fn cold_dml_delete_conflicting_explicit_update_preserves_serializability() {
                         .expect_err("later UPDATE must conflict")
                         .to_string()
                         .contains("serialization conflict"));
-                    assert!(visible_after_ack.is_empty(), "acknowledged DELETE reappeared while explicit UPDATE was pending: {index:?}");
+                    assert!(visible_after_ack.is_empty());
                     assert!(
                         observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2").is_empty()
                     );
                 } else {
-                    update_commit.expect("UPDATE survives rejected DELETE");
+                    update_commit.expect("");
                     assert_eq!(
                         observe(&runtime, "SELECT score FROM cold_dml_probe WHERE id = 2")[0]
                             .get("score"),
@@ -4868,9 +4293,7 @@ fn cold_dml_delete_callback_error_does_not_publish_a_partial_statement() {
     let result: crate::api::RedDBResult<()> = runtime.with_deferred_store_wal_for_dml(true, || {
         let deleted = runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")?;
         assert_eq!(deleted.affected_rows, 1);
-        Err(RedDBError::Query(
-            "injected DELETE event callback failure".into(),
-        ))
+        Err(RedDBError::query("injected DELETE event callback failure"))
     });
     assert!(result
         .expect_err("callback fails")
@@ -4886,19 +4309,17 @@ fn cold_dml_delete_callback_error_does_not_publish_a_partial_statement() {
 #[test]
 fn cold_queue_position_reads_fail_before_enqueue_and_retry_preserves_order() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE QUEUE cold_position_probe")
-        .expect("queue");
+    runtime.exec("CREATE QUEUE cold_position_probe");
     for payload in [Value::text("first"), Value::text("x".repeat(32 * 1024))] {
         runtime
             .enqueue_event_payload("cold_position_probe", payload)
-            .expect("seed queue");
+            .expect("");
     }
     let manager = runtime
         .db()
         .store()
         .get_collection("cold_position_probe")
-        .expect("queue manager");
+        .expect("");
     let expected_max = manager
         .query_all(|_| true)
         .into_iter()
@@ -4907,35 +4328,21 @@ fn cold_queue_position_reads_fail_before_enqueue_and_retry_preserves_order() {
             _ => None,
         })
         .max()
-        .expect("queue tail");
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish queue positions");
+        .expect("");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_position_probe", 4096);
     runtime
         .queue_hot_index()
         .invalidate_messages("cold_position_probe");
-    assert!(
-        runtime
-            .enqueue_event_payload("cold_position_probe", Value::text("must not publish"))
-            .is_err(),
-        "unreadable queue positions must not become a successful empty queue"
-    );
-    assert_eq!(
-        manager.count(),
-        2,
-        "failed position scan inserted a message"
-    );
+    assert!(runtime
+        .enqueue_event_payload("cold_position_probe", Value::text("must not publish"))
+        .is_err());
+    assert_eq!(manager.count(), 2);
     install_indexed_cold(&runtime, "cold_position_probe", 128 * 1024);
     let id = runtime
         .enqueue_event_payload("cold_position_probe", Value::text("retry"))
-        .expect("retry queue position scan");
-    let inserted = manager
-        .try_get(id, 4096)
-        .expect("read appended position")
-        .expect("inserted message");
+        .expect("");
+    let inserted = manager.try_get(id, 4096).expect("").expect("");
     assert!(
         matches!(inserted.kind, EntityKind::QueueMessage { position, .. } if position == expected_max + 1)
     );
@@ -4968,26 +4375,19 @@ fn cold_queue_group_and_wait_cap_survive_checkpoint() {
 #[test]
 fn cold_queue_projection_reads_backing_and_propagates_read_limits() {
     let (_directory, runtime) = runtime();
-    runtime
-        .execute_query("CREATE QUEUE cold_projection")
-        .expect("queue");
+    runtime.exec("CREATE QUEUE cold_projection");
     for payload in [Value::text("first"), Value::text("x".repeat(32 * 1024))] {
         runtime
             .enqueue_event_payload("cold_projection", payload)
-            .expect("seed");
+            .expect("");
     }
-    runtime.db().store().persist().expect("checkpoint");
+    runtime.db().store().persist().expect("");
     install_indexed_cold(&runtime, "cold_projection", 4096);
-    assert!(
-        runtime
-            .execute_query("SELECT payload FROM QUEUE cold_projection LIMIT 10")
-            .is_err(),
-        "an unreadable cold message must not become an empty or partial result"
-    );
-    install_indexed_cold(&runtime, "cold_projection", 128 * 1024);
-    let result = runtime
+    assert!(runtime
         .execute_query("SELECT payload FROM QUEUE cold_projection LIMIT 10")
-        .expect("retry");
+        .is_err());
+    install_indexed_cold(&runtime, "cold_projection", 128 * 1024);
+    let result = runtime.exec("SELECT payload FROM QUEUE cold_projection LIMIT 10");
     assert_eq!(result.result.records.len(), 2);
     assert_eq!(
         result.result.records[0].get("payload"),

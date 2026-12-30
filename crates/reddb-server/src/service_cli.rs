@@ -189,7 +189,7 @@ pub fn default_telemetry_for_path(
     };
     crate::telemetry::TelemetryConfig {
         log_dir,
-        file_prefix: "reddb.log".to_string(),
+        file_prefix: "reddb.log".into(),
         level_filter: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
         format: if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
             crate::telemetry::LogFormat::Pretty
@@ -392,9 +392,7 @@ impl ServerCommandConfig {
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
         if options.auth.vault_enabled && path_absent && embedded_single_file && create_if_missing {
-            if !bootstrap_intent_present && options.supports_disk_residency() {
-                return Err("vault requires a paged database with an existing vault or explicit bootstrap credentials".into());
-            }
+            crate::bail_if!(!bootstrap_intent_present && options.supports_disk_residency(), "vault requires a paged database with an existing vault or explicit bootstrap credentials".into());
             if bootstrap_intent_present {
                 if !(options.bounded_disk_residency
                     || (options.automatic_disk_residency && options.supports_disk_residency()))
@@ -521,12 +519,8 @@ fn parse_replication_quorum(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
-            if parsed.is_empty() {
-                return Err(
-                    "RED_REPLICATION_QUORUM_REGIONS must list at least one region when RED_REPLICATION_QUORUM_MODE=regions"
-                        .to_string(),
-                );
-            }
+            crate::bail_if!(parsed.is_empty(), "RED_REPLICATION_QUORUM_REGIONS must list at least one region when RED_REPLICATION_QUORUM_MODE=regions"
+                        .to_string());
             QuorumConfig::regions(parsed)
         }
         Some(other) => {
@@ -1166,14 +1160,15 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
 
     let unit = format!("{}.service", config.service_name);
     let waits_for_certificate = config.first_start_steps().is_some();
-    if waits_for_certificate && !service_is_stopped(&service_state(&unit)?) {
-        return Err(format!(
+    crate::bail_if!(
+        waits_for_certificate && !service_is_stopped(&service_state(&unit)?),
+        format!(
             "{unit} is running, and the certificate file is missing or empty. Nothing was changed. \
              Save the certificate of this server's vault in that file, then run the command again. \
              A database without a vault can't get one this way: create a new database with a login \
              and move the data."
-        ));
-    }
+        )
+    );
 
     if !command_success("getent", ["group", config.run_group.as_str()])? {
         run_command("groupadd", ["--system", config.run_group.as_str()])?;
@@ -1273,13 +1268,15 @@ fn ensure_root() -> Result<(), String> {
         .arg("-u")
         .output()
         .map_err(|err| format!("failed to determine current uid: {err}"))?;
-    if !output.status.success() {
-        return Err("failed to determine current uid".to_string());
-    }
+    crate::bail_if!(
+        !output.status.success(),
+        "failed to determine current uid".to_string()
+    );
     let uid = String::from_utf8_lossy(&output.stdout);
-    if uid.trim() != "0" {
-        return Err("run this command as root (sudo)".to_string());
-    }
+    crate::bail_if!(
+        uid.trim() != "0",
+        "run this command as root (sudo)".to_string()
+    );
     Ok(())
 }
 
@@ -1303,15 +1300,17 @@ fn ensure_executable(path: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(format!("binary is not executable: {}", path.display()));
-        }
+        crate::bail_if!(
+            metadata.permissions().mode() & 0o111 == 0,
+            format!("binary is not executable: {}", path.display())
+        );
     }
     #[cfg(not(unix))]
     {
-        if !metadata.is_file() {
-            return Err(format!("binary is not a file: {}", path.display()));
-        }
+        crate::bail_if!(
+            !metadata.is_file(),
+            format!("binary is not a file: {}", path.display())
+        );
     }
     Ok(())
 }
@@ -1592,12 +1591,13 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
                 .ok()
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false);
-            if !dev {
-                return Err("gRPC TLS configured but no cert/key supplied — set \
+            crate::bail_if!(
+                !dev,
+                "gRPC TLS configured but no cert/key supplied — set \
                      REDDB_GRPC_TLS_CERT / REDDB_GRPC_TLS_KEY (or \
                      RED_GRPC_TLS_DEV=1 to auto-generate a self-signed cert)"
-                    .to_string());
-            }
+                    .to_string()
+            );
             let dir = config
                 .path
                 .as_ref()
@@ -1730,7 +1730,7 @@ fn build_runtime_with_bootstrap(
         .map_err(|err| {
             let msg = err.to_string();
             crate::telemetry::operator_event::OperatorEvent::StartupFailed {
-                phase: "lease_prepare".to_string(),
+                phase: "lease_prepare".into(),
                 error: msg.clone(),
             }
             .emit_global();
@@ -1745,7 +1745,7 @@ fn build_runtime_with_bootstrap(
     let runtime = RedDBRuntime::with_options(db_options.clone()).map_err(|err| {
         let msg = err.to_string();
         crate::telemetry::operator_event::OperatorEvent::StartupFailed {
-            phase: "runtime_construction".to_string(),
+            phase: "runtime_construction".into(),
             error: msg.clone(),
         }
         .emit_global();
@@ -1754,7 +1754,7 @@ fn build_runtime_with_bootstrap(
     crate::runtime::lease_loop::start_prepared_lease_loop(&runtime, lease_boot).map_err(|err| {
         let msg = err.to_string();
         crate::telemetry::operator_event::OperatorEvent::StartupFailed {
-            phase: "lease_loop".to_string(),
+            phase: "lease_loop".into(),
             error: msg.clone(),
         }
         .emit_global();
@@ -2270,12 +2270,8 @@ fn ensure_persisted_auth_state(
     require_auth: bool,
     needs_bootstrap: bool,
 ) -> Result<(), String> {
-    if bootstrap_completed && require_auth && needs_bootstrap {
-        return Err(
-            "persistent database is marked bootstrapped but its authentication state is empty; refusing to reopen public bootstrap"
-                .to_string(),
-        );
-    }
+    crate::bail_if!(bootstrap_completed && require_auth && needs_bootstrap, "persistent database is marked bootstrapped but its authentication state is empty; refusing to reopen public bootstrap"
+                .to_string());
     Ok(())
 }
 
@@ -2350,9 +2346,10 @@ fn apply_cloud_preset(
         "cloud preset requires --customer-admin-password or REDDB_CUSTOMER_ADMIN_PASSWORD"
             .to_string()
     })?;
-    if head_username == customer_username {
-        return Err("cloud preset requires distinct head and customer admin usernames".to_string());
-    }
+    crate::bail_if!(
+        head_username == customer_username,
+        "cloud preset requires distinct head and customer admin usernames".to_string()
+    );
 
     let head = bootstrap_with_certificate_output(
         auth_store,
@@ -2586,7 +2583,7 @@ fn regulated_registry_entry(
         required_action: required_action.to_string(),
         required_resource: required_resource.to_string(),
         evidence_requirement,
-        updated_by: "system:regulated-preset".to_string(),
+        updated_by: "system:regulated-preset".into(),
         updated_at_ms,
     }
 }
@@ -2679,7 +2676,7 @@ mod telemetry_merge_tests {
     use crate::telemetry::{LogFormat, TelemetryConfig};
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn set_str(runtime: &RedDBRuntime, key: &str, value: &str) {
@@ -2976,13 +2973,13 @@ mod tests {
     #[test]
     fn render_systemd_unit_contains_expected_execstart() {
         let config = SystemdServiceConfig {
-            service_name: "reddb".to_string(),
+            service_name: "reddb".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "reddb".to_string(),
+            run_user: "reddb".into(),
+            run_group: "reddb".into(),
             data_path: reddb_file::default_service_database_path(),
             router_bind_addr: None,
-            grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
+            grpc_bind_addr: Some("0.0.0.0:55055".into()),
             http_bind_addr: None,
             login_certificate_file: None,
         };
@@ -2998,14 +2995,14 @@ mod tests {
     #[test]
     fn a_unit_with_a_login_names_the_certificate_file() {
         let config = SystemdServiceConfig {
-            service_name: "reddb".to_string(),
+            service_name: "reddb".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "reddb".to_string(),
+            run_user: "reddb".into(),
+            run_group: "reddb".into(),
             data_path: reddb_file::default_service_database_path(),
             router_bind_addr: None,
             grpc_bind_addr: None,
-            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            http_bind_addr: Some("127.0.0.1:5000".into()),
             login_certificate_file: Some(PathBuf::from(r#"/etc/reddb/100% "my" cert"#)),
         };
 
@@ -3024,14 +3021,14 @@ mod tests {
         let folder = tempfile::tempdir().expect("");
         let certificate = folder.path().join("my certificate");
         let mut config = SystemdServiceConfig {
-            service_name: "reddb-api".to_string(),
+            service_name: "reddb-api".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "staff".to_string(),
+            run_user: "reddb".into(),
+            run_group: "staff".into(),
             data_path: PathBuf::from("/srv/reddb/data.rdb"),
             router_bind_addr: None,
             grpc_bind_addr: None,
-            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            http_bind_addr: Some("127.0.0.1:5000".into()),
             login_certificate_file: Some(certificate.clone()),
         };
         let steps = config.first_start_steps().expect("");
@@ -3078,14 +3075,14 @@ mod tests {
     #[test]
     fn systemd_service_config_derives_paths() {
         let config = SystemdServiceConfig {
-            service_name: "reddb-api".to_string(),
+            service_name: "reddb-api".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "reddb".to_string(),
+            run_user: "reddb".into(),
+            run_group: "reddb".into(),
             data_path: PathBuf::from("/srv/reddb/live/data.rdb"),
             router_bind_addr: None,
             grpc_bind_addr: None,
-            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            http_bind_addr: Some("127.0.0.1:5000".into()),
             login_certificate_file: None,
         };
 
@@ -3099,14 +3096,14 @@ mod tests {
     #[test]
     fn render_systemd_unit_supports_dual_transport() {
         let config = SystemdServiceConfig {
-            service_name: "reddb".to_string(),
+            service_name: "reddb".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "reddb".to_string(),
+            run_user: "reddb".into(),
+            run_group: "reddb".into(),
             data_path: reddb_file::default_service_database_path(),
             router_bind_addr: None,
-            grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
-            http_bind_addr: Some("0.0.0.0:5000".to_string()),
+            grpc_bind_addr: Some("0.0.0.0:55055".into()),
+            http_bind_addr: Some("0.0.0.0:5000".into()),
             login_certificate_file: None,
         };
 
@@ -3118,10 +3115,10 @@ mod tests {
     #[test]
     fn render_systemd_unit_supports_router_mode() {
         let config = SystemdServiceConfig {
-            service_name: "reddb".to_string(),
+            service_name: "reddb".into(),
             binary_path: PathBuf::from("/usr/local/bin/red"),
-            run_user: "reddb".to_string(),
-            run_group: "reddb".to_string(),
+            run_user: "reddb".into(),
+            run_group: "reddb".into(),
             data_path: reddb_file::default_service_database_path(),
             router_bind_addr: Some(DEFAULT_ROUTER_BIND_ADDR.to_string()),
             grpc_bind_addr: None,
@@ -3327,7 +3324,7 @@ mod tests {
     #[test]
     fn required_auth_simple_preset_waits_for_durable_admin() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3345,7 +3342,7 @@ mod tests {
     }
 
     fn row_count(runtime: &RedDBRuntime) -> usize {
-        runtime.exec("SELECT * FROM t").result.records.len()
+        runtime.rows("SELECT * FROM t").len()
     }
 
     fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
@@ -3581,7 +3578,7 @@ mod tests {
             ]
         );
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let mut config = no_auth_test_config(true);
         let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
         assert!(server.websocket_allowed_origins().is_empty());
@@ -3637,7 +3634,7 @@ mod tests {
             create_if_missing: true,
             bounded_disk_residency: false,
             read_only: false,
-            role: "standalone".to_string(),
+            role: "standalone".into(),
             primary_addr: None,
             storage_profile: StorageProfileSelection::embedded_single_file(),
             auth: false,
@@ -3748,7 +3745,7 @@ mod tests {
     }
 
     fn fresh_runtime_and_store() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         (runtime, auth_store)
     }
@@ -4046,10 +4043,10 @@ mod tests {
 
         let bootstrap = BootstrapConfig {
             preset: Some(PRESET_CLOUD.to_string()),
-            cloud_head_admin: Some("red_admin".to_string()),
-            cloud_head_admin_password: Some("head-pass".to_string()),
-            customer_admin: Some("admin".to_string()),
-            customer_admin_password: Some("customer-pass".to_string()),
+            cloud_head_admin: Some("red_admin".into()),
+            cloud_head_admin_password: Some("head-pass".into()),
+            customer_admin: Some("admin".into()),
+            customer_admin_password: Some("customer-pass".into()),
             cert_out: Some(bootstrap_cert_path("cloud-guardrail")),
             ..BootstrapConfig::default()
         };
@@ -4094,10 +4091,10 @@ mod tests {
 
         let bootstrap = BootstrapConfig {
             preset: Some(PRESET_CLOUD.to_string()),
-            admin_username: Some("head".to_string()),
-            admin_password: Some("cli-head-pass".to_string()),
-            customer_admin: Some("customer".to_string()),
-            customer_admin_password: Some("customer-pass".to_string()),
+            admin_username: Some("head".into()),
+            admin_password: Some("cli-head-pass".into()),
+            customer_admin: Some("customer".into()),
+            customer_admin_password: Some("customer-pass".into()),
             cert_out: Some(bootstrap_cert_path("cloud-alias")),
             ..BootstrapConfig::default()
         };

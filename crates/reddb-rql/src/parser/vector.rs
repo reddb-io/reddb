@@ -26,12 +26,10 @@ impl<'a> Parser<'a> {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_vector_where()?);
             } else if self.consume(&Token::Mode)? {
-                if mode.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate vector MODE clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    mode.is_some(),
+                    ParseError::new("duplicate vector MODE clause".to_string(), self.position(),)
+                );
                 mode = Some(self.parse_vector_search_mode()?);
             } else if self.consume(&Token::Metric)? {
                 metric = Some(self.parse_distance_metric()?);
@@ -310,20 +308,15 @@ impl<'a> Parser<'a> {
         self.expect(Token::Comma)?;
         let center_lon = self.parse_geo_number(&function)?;
         self.expect(Token::RParen)?;
-        if !self.consume(&Token::Le)? && !self.consume(&Token::Lt)? {
-            return Err(ParseError::expected(
-                vec!["<", "<="],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Le)? && !self.consume(&Token::Lt)?,
+            ParseError::expected(vec!["<", "<="], self.peek(), self.position(),)
+        );
         let radius_km = self.parse_geo_number(&function)?;
-        if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(ParseError::new(
-                format!("{function} radius must be > 0"),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater),
+            ParseError::new(format!("{function} radius must be > 0"), self.position(),)
+        );
         Ok(MetadataFilter::GeoRadius {
             key: field,
             center_lat,
@@ -333,12 +326,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_geo_number(&mut self, function: &str) -> Result<f64, ParseError> {
-        if matches!(self.peek(), Token::Dollar | Token::Question) {
-            return Err(ParseError::new(
+        crate::bail_if!(matches!(self.peek(), Token::Dollar | Token::Question), ParseError::new(
                 format!("{function} in VECTOR SEARCH takes no parameters, write its numbers in the statement"),
                 self.position(),
             ));
-        }
         self.parse_float()
     }
 

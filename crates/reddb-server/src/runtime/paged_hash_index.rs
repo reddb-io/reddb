@@ -1589,12 +1589,13 @@ impl RuntimeHashIndex {
         read_bytes_max: usize,
     ) -> Result<bool, HashIndexError> {
         let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
-        if required_bytes > read_bytes_max {
-            return Err(HashIndexError::ReadLimit {
+        crate::bail_if!(
+            required_bytes > read_bytes_max,
+            HashIndexError::ReadLimit {
                 required_bytes,
                 limit_bytes: read_bytes_max,
-            });
-        }
+            }
+        );
         Ok(self
             .projection
             .key_of_any_version(entity, read_bytes_max)
@@ -2208,9 +2209,10 @@ impl RuntimeHashIndex {
             if matches(entity)? {
                 if ids.len() == ids.capacity() {
                     let more = ids.len().max(8);
-                    if !output.try_grow(more.saturating_mul(std::mem::size_of::<EntityId>())) {
-                        return Err(read_error("HASH candidates exceed shared memory budget"));
-                    }
+                    crate::bail_if!(
+                        !output.try_grow(more.saturating_mul(std::mem::size_of::<EntityId>())),
+                        read_error("HASH candidates exceed shared memory budget")
+                    );
                     ids.try_reserve_exact(more).map_err(read_error)?;
                 }
                 ids.push(entity.id);
@@ -2590,9 +2592,7 @@ mod tests {
         let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
         let changed = || {
             runtime
-                .exec("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
-                .result
-                .records
+                .rows("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
                 .iter()
                 .map(|record| match (record.get("id"), record.get("n")) {
                     (Some(Value::Integer(id)), Some(Value::Integer(n))) => (*id, *n),
@@ -2860,9 +2860,7 @@ mod tests {
                 let found = ["alpha", "gamma", "absent"].map(|key| lookup(&runtime, key).len());
                 let selected = ["alpha", "gamma"].map(|key| {
                     runtime
-                        .exec(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
-                        .result
-                        .records
+                        .rows(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
                         .len()
                 });
                 let _ = done.send((found, selected));
@@ -4181,7 +4179,7 @@ mod tests {
         );
         runtime.exec("UPDATE m14_zc SET grp = 888 WHERE id = 1007");
         runtime.exec("DELETE FROM m14_zc WHERE id = 42");
-        assert!(runtime.exec(inline_sql).result.records.is_empty());
+        assert!(runtime.rows(inline_sql).is_empty());
         let updated = runtime.exec(overflow_sql);
         assert_eq!(updated.result.records.len(), 1);
         assert_eq!(

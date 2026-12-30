@@ -1623,7 +1623,7 @@ mod artifact_memory_tests {
 
     #[test]
     fn disabled_fulltext_does_not_copy_rows_or_publish_search_artifacts() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE source (payload BLOB)");
         let db = runtime.db();
         let manager = db.store().get_collection("source").expect("");

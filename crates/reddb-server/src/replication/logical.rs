@@ -26,28 +26,30 @@ fn decode_and_verify_op_dedup_record<'a>(
     range_fence: Option<&RangeAuthority>,
 ) -> RedDBResult<(&'a str, u64, crate::cluster::op_dedup::OpDedupRecord)> {
     let (target_collection, range_id, bytes) = record.op_dedup_payload().ok_or_else(|| {
-        RedDBError::InvalidOperation("invalid op-dedup replication record payload or key".into())
+        RedDBError::invalid_op("invalid op-dedup replication record payload or key")
     })?;
     if let Some(fence) = range_fence {
-        if fence.range_id != range_id {
-            return Err(RedDBError::InvalidOperation(format!(
-                "op-dedup record range {range_id} does not match range fence {}",
-                fence.range_id
-            )));
-        }
+        crate::bail_if!(
+            fence.range_id != range_id,
+            InvalidOperation,
+            "op-dedup record range {range_id} does not match range fence {}",
+            fence.range_id
+        );
     }
     let decoded = crate::cluster::op_dedup::decode_record(bytes).map_err(|err| {
-        RedDBError::InvalidOperation(format!("invalid op-dedup record checksum or codec: {err}"))
+        crate::err!(
+            InvalidOperation,
+            "invalid op-dedup record checksum or codec: {err}"
+        )
     })?;
     let expected_key = format!(
         "{range_id}/{target_collection}/op/{}",
         decoded.operation_id.client_op_id
     );
-    if record.metadata.as_ref().and_then(|value| value.as_str()) != Some(expected_key.as_str()) {
-        return Err(RedDBError::InvalidOperation(
-            "op-dedup replication key does not match decoded client_op_id".into(),
-        ));
-    }
+    crate::bail_if!(
+        record.metadata.as_ref().and_then(|value| value.as_str()) != Some(expected_key.as_str()),
+        RedDBError::invalid_op("op-dedup replication key does not match decoded client_op_id")
+    );
     Ok((target_collection, range_id, decoded))
 }
 
@@ -209,26 +211,27 @@ pub(crate) struct ReplicatedIndexSpec {
 
 fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<ReplicatedIndexSpec> {
     let invalid = || {
-        RedDBError::InvalidOperation(format!(
+        crate::err!(
+            InvalidOperation,
             "invalid replicated {} payload",
             record.operation.as_wire_str()
-        ))
+        )
     };
-    if db.options().read_only
-        || record.collection.is_empty()
-        || crate::runtime::is_system_schema_name(&record.collection)
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        db.options().read_only
+            || record.collection.is_empty()
+            || crate::runtime::is_system_schema_name(&record.collection),
+        invalid()
+    );
     let metadata = record.metadata.clone().ok_or_else(invalid)?;
     let spec: ReplicatedIndexSpec = ::serde_json::from_value(metadata).map_err(|_| invalid())?;
-    if spec.name.is_empty()
-        || spec.table.is_empty()
-        || spec.table != record.collection
-        || (!spec.drop && spec.columns.is_empty())
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        spec.name.is_empty()
+            || spec.table.is_empty()
+            || spec.table != record.collection
+            || (!spec.drop && spec.columns.is_empty()),
+        invalid()
+    );
     Ok(spec)
 }
 
@@ -239,17 +242,18 @@ fn decode_catalog_create(
     use crate::catalog::CollectionModel;
 
     let invalid = || {
-        RedDBError::InvalidOperation(format!(
+        crate::err!(
+            InvalidOperation,
             "invalid replicated {} contract",
             record.operation.as_wire_str()
-        ))
+        )
     };
-    if db.options().read_only
-        || record.collection.is_empty()
-        || crate::runtime::is_system_schema_name(&record.collection)
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        db.options().read_only
+            || record.collection.is_empty()
+            || crate::runtime::is_system_schema_name(&record.collection),
+        invalid()
+    );
     let (expect_table, model, options) = match record.operation {
         ChangeOperation::CreateKv => {
             let owner = record
@@ -276,14 +280,14 @@ fn decode_catalog_create(
             let metadata = record.metadata.clone().ok_or_else(invalid)?;
             let options: CatalogCreateOptions =
                 ::serde_json::from_value(metadata).map_err(|_| invalid())?;
-            if options.tenant_column.as_deref().is_none_or(str::is_empty)
-                || options.owner.as_deref().is_some_and(str::is_empty)
-                || options.partition.as_ref().is_some_and(|(kind, column)| {
-                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
-                })
-            {
-                return Err(invalid());
-            }
+            crate::bail_if!(
+                options.tenant_column.as_deref().is_none_or(str::is_empty)
+                    || options.owner.as_deref().is_some_and(str::is_empty)
+                    || options.partition.as_ref().is_some_and(|(kind, column)| {
+                        !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
+                    }),
+                invalid()
+            );
             (true, CollectionModel::TABLE, options)
         }
         ChangeOperation::CreateTable => {
@@ -291,14 +295,14 @@ fn decode_catalog_create(
                 Some(metadata) => ::serde_json::from_value(metadata).map_err(|_| invalid())?,
                 None => CatalogCreateOptions::default(),
             };
-            if options.owner.as_deref().is_some_and(str::is_empty)
-                || options.tenant_column.as_deref().is_some_and(str::is_empty)
-                || options.partition.as_ref().is_some_and(|(kind, column)| {
-                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
-                })
-            {
-                return Err(invalid());
-            }
+            crate::bail_if!(
+                options.owner.as_deref().is_some_and(str::is_empty)
+                    || options.tenant_column.as_deref().is_some_and(str::is_empty)
+                    || options.partition.as_ref().is_some_and(|(kind, column)| {
+                        !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
+                    }),
+                invalid()
+            );
             (true, CollectionModel::TABLE, options)
         }
         _ => return Err(invalid()),
@@ -312,9 +316,10 @@ fn decode_catalog_create(
     } else {
         contract.declared_model == model
     };
-    if !contracts.is_empty() || contract.name != record.collection || !model_ok {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        !contracts.is_empty() || contract.name != record.collection || !model_ok,
+        invalid()
+    );
     Ok((contract, options))
 }
 
@@ -399,10 +404,10 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 .map(|column| column.name.clone())
                 .collect();
             db.save_received_contract(contract)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             store
                 .create_collection(name)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if !columns.is_empty() {
                 store
                     .get_collection(name)
@@ -410,8 +415,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                     .set_column_schema_if_empty(columns);
             }
         }
-        db.persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        db.persist_metadata().map_err(RedDBError::internal)?;
     }
     if let Some(runtime) = runtime {
         if runtime.primary_replication().is_none() {
@@ -457,16 +461,15 @@ fn catalog_already_installed(
         tenant_conflict = (exists || marker.is_some())
             && marker != Some(reddb_types::Value::text(column.as_str()));
     }
-    if saved.as_ref().is_some_and(|saved| {
-        collection_contract_to_json(saved) != collection_contract_to_json(contract)
-    }) || (exists && saved.is_none())
-        || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
-        || tenant_conflict
-    {
-        return Err(RedDBError::InvalidOperation(format!(
-            "replicated collection creation conflicts with {name}"
-        )));
-    }
+    crate::bail_if!(
+        saved.as_ref().is_some_and(|saved| {
+            collection_contract_to_json(saved) != collection_contract_to_json(contract)
+        }) || (exists && saved.is_none())
+            || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
+            || tenant_conflict,
+        InvalidOperation,
+        "replicated collection creation conflicts with {name}"
+    );
     Ok(exists)
 }
 
@@ -819,12 +822,13 @@ impl LogicalChangeApplier {
             }
 
             let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(BookmarkWaitError::Timeout {
+            crate::bail_if!(
+                now >= deadline,
+                BookmarkWaitError::Timeout {
                     target_lsn,
                     applied_lsn,
-                });
-            }
+                }
+            );
             let remaining = deadline.saturating_duration_since(now);
             let (next_guard, wait_result) = self
                 .apply_wait
@@ -832,12 +836,13 @@ impl LogicalChangeApplier {
                 .wait_timeout(guard, remaining)
                 .expect("apply wait condvar");
             guard = next_guard;
-            if wait_result.timed_out() {
-                return Err(BookmarkWaitError::Timeout {
+            crate::bail_if!(
+                wait_result.timed_out(),
+                BookmarkWaitError::Timeout {
                     target_lsn,
                     applied_lsn: self.last_applied_lsn(),
-                });
-            }
+                }
+            );
         }
     }
 
@@ -921,12 +926,13 @@ impl LogicalChangeApplier {
         if record.lsn < last {
             return Ok(ApplyOutcome::Skipped);
         }
-        if record.lsn > last + 1 {
-            return Err(LogicalApplyError::Gap {
+        crate::bail_if!(
+            record.lsn > last + 1,
+            LogicalApplyError::Gap {
                 last,
                 next: record.lsn,
-            });
-        }
+            }
+        );
 
         self.do_apply(db, record, mode, publish_progress)?;
         self.publish_applied(record, payload_hash);
@@ -1158,27 +1164,29 @@ impl LogicalChangeApplier {
                 let prior = expected_hash.or_else(|| expected_record.map(record_payload_hash));
                 if let Some(prior) = prior {
                     expected_hash = Some(prior);
-                    if prior != payload_hash {
-                        return Err(LogicalApplyError::Divergence {
+                    crate::bail_if!(
+                        prior != payload_hash,
+                        LogicalApplyError::Divergence {
                             expected_term: last_term,
                             got_term: record.term,
                             lsn: record.lsn,
                             expected: hex_digest(&prior),
                             got: hex_digest(&payload_hash),
-                        });
-                    }
+                        }
+                    );
                 }
                 continue;
             }
             if record.lsn < expected_last {
                 continue;
             }
-            if record.lsn > expected_last + 1 {
-                return Err(LogicalApplyError::Gap {
+            crate::bail_if!(
+                record.lsn > expected_last + 1,
+                LogicalApplyError::Gap {
                     last: expected_last,
                     next: record.lsn,
-                });
-            }
+                }
+            );
             expected_last = record.lsn;
             expected_hash = None;
             expected_record = Some(record);
@@ -1384,7 +1392,7 @@ impl LogicalChangeApplier {
                     } else {
                         store.enqueue_deferred_store_wal_actions(wal_actions)
                     }
-                    .map_err(|error| RedDBError::Internal(error.to_string()))
+                    .map_err(RedDBError::internal)
                 });
                 result.map_err(|source| LogicalApplyError::Apply {
                     lsn: last_rec.lsn,
@@ -1485,7 +1493,7 @@ impl LogicalChangeApplier {
         }
         Err(LogicalApplyError::Apply {
             lsn: last_rec.lsn,
-            source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
+            source: RedDBError::internal("a batch of rows contains a catalog change"),
         })
     }
 
@@ -1537,11 +1545,10 @@ impl LogicalChangeApplier {
         if record.operation == ChangeOperation::Transaction {
             return Self::apply_transaction(db, record, mode, metrics);
         }
-        if record.operation.is_catalog_create() {
-            return Err(RedDBError::InvalidOperation(
-                "replicated catalog creation requires a transaction envelope".into(),
-            ));
-        }
+        crate::bail_if!(
+            record.operation.is_catalog_create(),
+            RedDBError::invalid_op("replicated catalog creation requires a transaction envelope")
+        );
         Self::apply_member_inner(db, record, metrics, None, None, None, None)
     }
 
@@ -1558,11 +1565,10 @@ impl LogicalChangeApplier {
         )>,
         mut undo: Option<&mut ReplayUndo>,
     ) -> RedDBResult<()> {
-        if db.options().read_only {
-            return Err(RedDBError::InvalidOperation(
-                "cannot apply logical changes to a read-only database".into(),
-            ));
-        }
+        crate::bail_if!(
+            db.options().read_only,
+            RedDBError::invalid_op("cannot apply logical changes to a read-only database")
+        );
         if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
             let (target_collection, range_id, decoded) =
                 decode_and_verify_op_dedup_record(record, None)?;
@@ -1655,27 +1661,23 @@ impl LogicalChangeApplier {
                     } else {
                         store.format_version()
                     };
-                UnifiedStore::deserialize_entity(bytes, version)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))
+                UnifiedStore::deserialize_entity(bytes, version).map_err(RedDBError::internal)
             })
             .transpose()?;
-        if incoming
-            .as_ref()
-            .is_some_and(|entity| entity.id.raw() != record.entity_id)
-        {
-            return Err(RedDBError::Internal(
-                "replication entity identity does not match its payload".into(),
-            ));
-        }
+        crate::bail_if!(
+            incoming
+                .as_ref()
+                .is_some_and(|entity| entity.id.raw() != record.entity_id),
+            RedDBError::internal("replication entity identity does not match its payload")
+        );
         if record.range_id.is_some() && record.entity_kind != RANGE_METRICS_KIND {
             if let Some(crate::storage::EntityData::TimeSeries(point)) =
                 incoming.as_mut().map(|entity| &mut entity.data)
             {
-                if point.series_id.is_some() {
-                    return Err(RedDBError::InvalidOperation(
-                        "range replication requires inline time series tags".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    point.series_id.is_some(),
+                    RedDBError::invalid_op("range replication requires inline time series tags")
+                );
                 point.series_id = Some(if let Some((_, _, interner)) = batch_ctx.as_mut() {
                     interner.intern(&store, &record.collection, &point.metric, &point.tags)?
                 } else {
@@ -1710,7 +1712,7 @@ impl LogicalChangeApplier {
                     EntityId::new(record.entity_id),
                     usize::MAX,
                 )
-                .map_err(|error| RedDBError::Internal(error.to_string()))?
+                .map_err(RedDBError::internal)?
                 .into_iter()
                 .collect(),
             _ => store
@@ -1754,7 +1756,7 @@ impl LogicalChangeApplier {
                     .try_superseded_open_versions(&record.collection, |xid| {
                         is_aborted(xid) || is_open(xid)
                     })
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 if !superseded.is_empty() {
                     tracing::warn!(
                         target: "reddb::replication::apply",
@@ -1769,7 +1771,7 @@ impl LogicalChangeApplier {
                 previous.append(&mut superseded);
                 let head = store
                     .try_live_table_row_head(&record.collection, entity.logical_id())
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .filter(|head| {
                         one_version
                             && (head.id != entity.id || head.id == entity.logical_id())
@@ -1792,7 +1794,7 @@ impl LogicalChangeApplier {
                                 true
                             },
                         )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
             }
         }
@@ -1810,12 +1812,12 @@ impl LogicalChangeApplier {
                     },
                     true,
                 )
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             store
                 .get_collection(&record.collection)
                 .expect("prepared insert has an existing collection")
                 .force_seal()
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             Ok(())
         };
         let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
@@ -1841,10 +1843,10 @@ impl LogicalChangeApplier {
                                 .expect("existing row collection");
                             manager
                                 .update(tombstone.clone())
-                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                                .map_err(RedDBError::internal)?;
                             store
                                 .persist_entities_to_pager(&record.collection, &[tombstone])
-                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                                .map_err(RedDBError::internal)?;
                         }
                         Ok(true)
                     } else {
@@ -1881,14 +1883,14 @@ impl LogicalChangeApplier {
             }
             ChangeOperation::Refresh => {
                 let records = record.refresh_records.clone().ok_or_else(|| {
-                    RedDBError::Internal(
-                        "replication refresh record missing refresh_records payload".to_string(),
+                    RedDBError::internal(
+                        "replication refresh record missing refresh_records payload",
                     )
                 })?;
                 for bytes in &records {
                     let (entity, _) =
                         UnifiedStore::deserialize_entity_record(bytes, store.format_version())
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                            .map_err(RedDBError::internal)?;
                     replayed_xid = replayed_xid.max(entity.max_transaction_id());
                 }
                 let view = materialized_view::of_refresh(record)?;
@@ -1905,7 +1907,7 @@ impl LogicalChangeApplier {
                 }
                 store
                     .refresh_collection_from_records(&record.collection, records)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 if let Some(view) = &view {
                     materialized_view::follow_descriptor(&store, view)?;
                 } else if let Some(tenant) = owner {
@@ -1918,9 +1920,7 @@ impl LogicalChangeApplier {
                 } else {
                     incoming.take()
                 }
-                .ok_or_else(|| {
-                    RedDBError::Internal("replication record missing entity payload".into())
-                })?;
+                .ok_or_else(|| RedDBError::internal("replication record missing entity payload"))?;
                 if let Some(xid) = transaction_xid {
                     let existing = previous.iter().find(|old| {
                         old.id == entity.id
@@ -1986,12 +1986,12 @@ impl LogicalChangeApplier {
                             version.set_xmax(superseding_xid);
                             manager
                                 .update(version.clone())
-                                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                                .map_err(RedDBError::internal)?;
                             changed.push(version);
                         }
                         store
                             .persist_entities_to_pager(&record.collection, &changed)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                            .map_err(RedDBError::internal)?;
                     }
                 }
 
@@ -2009,17 +2009,17 @@ impl LogicalChangeApplier {
                         .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
                     manager
                         .update(entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                     store
                         .persist_entities_to_pager(
                             &record.collection,
                             std::slice::from_ref(&entity),
                         )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 } else {
                     store
                         .insert_auto(&record.collection, entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
                 if let Some(metadata) = metadata {
                     if let Err(error) = store.set_metadata(&record.collection, entity.id, metadata)
@@ -2062,7 +2062,7 @@ impl LogicalChangeApplier {
             if let Some(capture) = capture.take() {
                 store
                     .append_deferred_store_wal_actions(capture.finish())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             observe_committed_xid();
         }
@@ -2162,15 +2162,13 @@ impl LogicalChangeApplier {
         let encoded = record
             .refresh_records
             .as_ref()
-            .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
-        if encoded.is_empty()
-            || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "invalid replication transaction size".into(),
-            ));
-        }
+            .ok_or_else(|| RedDBError::internal("replication transaction has no members"))?;
+        crate::bail_if!(
+            encoded.is_empty()
+                || encoded.len() > 65_536
+                || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes(),
+            RedDBError::invalid_op("invalid replication transaction size")
+        );
         let members = encoded
             .iter()
             .map(|bytes| ChangeRecord::decode(bytes))
@@ -2186,26 +2184,22 @@ impl LogicalChangeApplier {
                 let _ = decode_and_verify_op_dedup_record(member, range_fence)?;
                 continue;
             }
-            if !matches!(
-                member.operation,
-                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
-            ) {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported replication transaction member".into(),
-                ));
-            }
+            crate::bail_if!(
+                !matches!(
+                    member.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+                ),
+                RedDBError::invalid_op("unsupported replication transaction member")
+            );
             if let Some(bytes) = &member.entity_bytes {
                 let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                if entity.id.raw() != member.entity_id {
-                    return Err(RedDBError::Internal(
-                        "replication member identity mismatch".into(),
-                    ));
-                }
+                    .map_err(RedDBError::internal)?;
+                crate::bail_if!(
+                    entity.id.raw() != member.entity_id,
+                    RedDBError::internal("replication member identity mismatch")
+                );
             } else if member.operation != ChangeOperation::Delete {
-                return Err(RedDBError::Internal(
-                    "replication member missing entity".into(),
-                ));
+                return Err(RedDBError::internal("replication member missing entity"));
             }
             if let Some(metadata) = &member.metadata {
                 metadata_from_json(&wire_json_to_server_json(metadata))?;
@@ -2223,15 +2217,13 @@ impl LogicalChangeApplier {
         let encoded = record
             .refresh_records
             .as_ref()
-            .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
-        if encoded.is_empty()
-            || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "invalid replication transaction size".into(),
-            ));
-        }
+            .ok_or_else(|| RedDBError::internal("replication transaction has no members"))?;
+        crate::bail_if!(
+            encoded.is_empty()
+                || encoded.len() > 65_536
+                || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes(),
+            RedDBError::invalid_op("invalid replication transaction size")
+        );
         let members = encoded
             .iter()
             .map(|bytes| ChangeRecord::decode(bytes))
@@ -2259,26 +2251,22 @@ impl LogicalChangeApplier {
                 let _ = decode_and_verify_op_dedup_record(member, None)?;
                 continue;
             }
-            if !matches!(
-                member.operation,
-                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
-            ) {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported replication transaction member".into(),
-                ));
-            }
+            crate::bail_if!(
+                !matches!(
+                    member.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+                ),
+                RedDBError::invalid_op("unsupported replication transaction member")
+            );
             if let Some(bytes) = &member.entity_bytes {
                 let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                if entity.id.raw() != member.entity_id {
-                    return Err(RedDBError::Internal(
-                        "replication member identity mismatch".into(),
-                    ));
-                }
+                    .map_err(RedDBError::internal)?;
+                crate::bail_if!(
+                    entity.id.raw() != member.entity_id,
+                    RedDBError::internal("replication member identity mismatch")
+                );
             } else if member.operation != ChangeOperation::Delete {
-                return Err(RedDBError::Internal(
-                    "replication member missing entity".into(),
-                ));
+                return Err(RedDBError::internal("replication member missing entity"));
             }
             if let Some(metadata) = &member.metadata {
                 metadata_from_json(&wire_json_to_server_json(metadata))?;
@@ -2325,7 +2313,7 @@ impl LogicalChangeApplier {
             }
             let actions = capture.finish();
             undo.publish(|| store.append_deferred_store_wal_actions(actions))
-                .map_err(|error| RedDBError::Internal(error.to_string()))
+                .map_err(RedDBError::internal)
         })();
         match applied {
             Ok(()) => {
@@ -2472,11 +2460,7 @@ mod tests {
         let replica =
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         replica.exec("CREATE TABLE users (id INT, payload BLOB)");
-        assert!(replica
-            .exec("SELECT id FROM users")
-            .result
-            .records
-            .is_empty());
+        assert!(replica.rows("SELECT id FROM users").is_empty());
         let applier = Arc::new(LogicalChangeApplier::new(0));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         *applier
@@ -2495,7 +2479,7 @@ mod tests {
         barrier.wait();
         worker.join().expect("").expect("");
         assert!(during.expect("").result.records.is_empty());
-        assert_eq!(replica.exec("SELECT id FROM users").result.records.len(), 2);
+        assert_eq!(replica.rows("SELECT id FROM users").len(), 2);
     }
 
     #[test]
@@ -2562,7 +2546,7 @@ mod tests {
         assert!(applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 1);
+        assert_eq!(replica.rows("SELECT * FROM users").len(), 1);
         applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .expect("");
@@ -2573,7 +2557,7 @@ mod tests {
             .expect("")
             .query_all(|_| true);
         assert_eq!(
-            replica.exec("SELECT * FROM users").result.records.len(),
+            replica.rows("SELECT * FROM users").len(),
             1,
             "versions: {:?}",
             versions
@@ -2684,7 +2668,7 @@ mod tests {
 
     #[test]
     fn failed_same_id_replay_restores_the_secondary_index() {
-        let receiver = crate::RedDBRuntime::in_memory().expect("");
+        let receiver = crate::RedDBRuntime::mem();
         receiver.exec("CREATE TABLE users (balance INT)");
         receiver.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
         let db = receiver.db();
@@ -2713,11 +2697,9 @@ mod tests {
                 .any(|index| index.name == "by_balance"));
             let counts = [10, 17].map(|value| {
                 receiver
-                    .exec(&format!(
+                    .rows(&format!(
                         "SELECT balance FROM users WHERE balance = {value}"
                     ))
-                    .result
-                    .records
                     .len()
             });
             assert_eq!(counts, expected);
@@ -2903,7 +2885,7 @@ mod tests {
 
     #[test]
     fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
-        let receiver = crate::RedDBRuntime::in_memory().expect("");
+        let receiver = crate::RedDBRuntime::mem();
         let db = receiver.db();
         let store = db.store();
         let change = |id, logical_id| {
@@ -2937,7 +2919,7 @@ mod tests {
         let mut refused = false;
         let mut publish = |_: DeferredStoreWalActions| {
             refused = true;
-            Err(RedDBError::Internal("refused progress".into()))
+            Err(RedDBError::internal("refused progress"))
         };
         applier
             .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
@@ -3194,7 +3176,7 @@ mod tests {
         assert!(LogicalChangeApplier::new(0)
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 2);
+        assert_eq!(replica.rows("SELECT * FROM users").len(), 2);
     }
 
     #[test]
@@ -3270,7 +3252,7 @@ mod tests {
             operation: ChangeOperation::Delete,
             collection: collection.to_string(),
             entity_id,
-            entity_kind: "row".to_string(),
+            entity_kind: "row".into(),
             ..Default::default()
         }
     }
@@ -3452,7 +3434,7 @@ mod tests {
         let id = EntityId::new(change.entity_id);
         let mut fail = |actions: DeferredStoreWalActions| {
             assert!(!actions.is_empty());
-            Err(RedDBError::Internal("injected relay write failure".into()))
+            Err(RedDBError::internal("injected relay write failure"))
         };
         assert!(applier
             .apply_fenced_with_progress(&db, &change, ApplyMode::Replica, None, Some(&mut fail))
@@ -3849,7 +3831,7 @@ mod tests {
 
     #[test]
     fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
-        let replica = crate::RedDBRuntime::in_memory().unwrap();
+        let replica = crate::RedDBRuntime::mem();
         replica.exec("CREATE TIMESERIES samples");
         let db = replica.db();
         let store = db.store();
@@ -3942,7 +3924,7 @@ mod tests {
             "region) USING HASH",
         ];
         for index in indexes {
-            let replica = crate::RedDBRuntime::in_memory().unwrap();
+            let replica = crate::RedDBRuntime::mem();
             replica.exec("CREATE TIMESERIES samples");
             if !index.is_empty() {
                 let sql = format!("CREATE INDEX i ON samples ({index}");
@@ -3965,7 +3947,7 @@ mod tests {
             }
             let found = conditions.map(|condition| {
                 let sql = format!("SELECT metric FROM samples WHERE {condition}");
-                replica.exec(&sql).result.records.len()
+                replica.rows(&sql).len()
             });
             assert_eq!(found, [2, 2, 1]);
         }
@@ -4076,10 +4058,7 @@ mod tests {
             .expect("");
         assert_eq!(applied, 64);
         assert_eq!(applier.last_applied_lsn(), 64);
-        assert_eq!(
-            replica.exec("SELECT id FROM metrics").result.records.len(),
-            64
-        );
+        assert_eq!(replica.rows("SELECT id FROM metrics").len(), 64);
         let divergent_cross = vec![make_row_record(
             64,
             ChangeOperation::Insert,
@@ -4122,15 +4101,9 @@ mod tests {
             .expect("");
         assert_eq!(applied_upd, 1);
         assert_eq!(applier.last_applied_lsn(), 65);
-        let live_after = replica
-            .exec("SELECT id, val FROM metrics WHERE id = 1")
-            .result
-            .records;
+        let live_after = replica.rows("SELECT id, val FROM metrics WHERE id = 1");
         assert_eq!(live_after.len(), 1);
-        assert_eq!(
-            replica.exec("SELECT id FROM metrics").result.records.len(),
-            64
-        );
+        assert_eq!(replica.rows("SELECT id FROM metrics").len(), 64);
     }
 
     #[test]
@@ -4224,10 +4197,7 @@ mod tests {
         });
         replica.index_store_ref().set_mutation_test_hook(None);
         for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
-            let rows = runtime
-                .exec("SELECT value FROM cache ORDER BY key")
-                .result
-                .records;
+            let rows = runtime.rows("SELECT value FROM cache ORDER BY key");
             let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
             assert_eq!(
                 values,
@@ -4305,7 +4275,7 @@ mod tests {
             )
             .expect("");
         assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
+            replica.rows("KV GET cache.alpha")[0].get("value"),
             Some(&Value::text("v0"))
         );
         let wave = vec![
@@ -4314,7 +4284,7 @@ mod tests {
             make_compact_kv_replace(4, 501, 502, "alpha", "v2"),
         ];
         let mut fail_progress = |_actions: crate::storage::unified::DeferredStoreWalActions| {
-            Err(RedDBError::Internal("injected progress failure".into()))
+            Err(RedDBError::internal("injected progress failure"))
         };
         let err = applier.apply_replica_batch_with_progress(
             replica.db().as_ref(),
@@ -4325,7 +4295,7 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
+            replica.rows("KV GET cache.alpha")[0].get("value"),
             Some(&Value::text("v0"))
         );
         let mut publish_calls = 0usize;
@@ -4335,7 +4305,7 @@ mod tests {
                 .db()
                 .store()
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|e| RedDBError::Internal(e.to_string()))
+                .map_err(RedDBError::internal)
         };
         let applied = applier
             .apply_replica_batch_with_progress(
@@ -4349,21 +4319,14 @@ mod tests {
         assert_eq!(publish_calls, 1);
         assert_eq!(applier.last_applied_lsn(), 4);
         assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
+            replica.rows("KV GET cache.alpha")[0].get("value"),
             Some(&Value::text("v2"))
         );
         assert_eq!(
-            replica.exec("KV GET cache.beta").result.records[0].get("value"),
+            replica.rows("KV GET cache.beta")[0].get("value"),
             Some(&Value::text("b0"))
         );
-        assert_eq!(
-            replica
-                .exec("SELECT key, value FROM cache")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(replica.rows("SELECT key, value FROM cache").len(), 2);
     }
 
     #[test]

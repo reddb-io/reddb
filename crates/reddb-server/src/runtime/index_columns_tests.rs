@@ -25,7 +25,7 @@ fn open(path: &Path, on_disk: bool) -> RedDBRuntime {
 }
 
 fn in_memory() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("")
+    RedDBRuntime::mem()
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {

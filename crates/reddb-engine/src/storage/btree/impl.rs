@@ -56,16 +56,14 @@ impl<P: PageStore> BTree<P> {
         root_page_id: u32,
         proof: reddb_file::page_proof::PageProofRoot,
     ) -> BTreeResult<Self> {
-        if root_page_id != 0 && proof.reference.page_id == 0 {
-            return Err(BTreeError::Corrupted(
-                "missing published page generation proof".into(),
-            ));
-        }
-        if root_page_id == 0 && proof.reference.page_id != 0 {
-            return Err(BTreeError::Corrupted(
-                "empty tree retains a published page generation proof".into(),
-            ));
-        }
+        crate::bail_if!(
+            root_page_id != 0 && proof.reference.page_id == 0,
+            BTreeError::Corrupted("missing published page generation proof".into(),)
+        );
+        crate::bail_if!(
+            root_page_id == 0 && proof.reference.page_id != 0,
+            BTreeError::Corrupted("empty tree retains a published page generation proof".into(),)
+        );
         Ok(Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::verified(pager, proof)?),
@@ -200,9 +198,7 @@ impl<P: PageStore> BTree<P> {
 
     pub fn insert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
-        if key.len() > MAX_KEY_SIZE {
-            return Err(BTreeError::KeyTooLarge(key.len()));
-        }
+        crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         let stored = value_layout::encode(self.pager.as_ref(), value)?;
         self.insert_encoded(key, &stored)
     }
@@ -293,9 +289,7 @@ impl<P: PageStore> BTree<P> {
 
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
-        if key.len() > MAX_KEY_SIZE {
-            return Err(BTreeError::KeyTooLarge(key.len()));
-        }
+        crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         let root_id = self.root_page_id();
         if root_id == 0 {
             return self.insert(key, value);
@@ -471,9 +465,7 @@ impl<P: PageStore> BTree<P> {
             return Ok(());
         }
         for (key, _) in items {
-            if key.len() > MAX_KEY_SIZE {
-                return Err(BTreeError::KeyTooLarge(key.len()));
-            }
+            crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         }
         let values: Vec<&[u8]> = items.iter().map(|(_, v)| v.as_slice()).collect();
         let (encoded_cells, first_oversize) =
@@ -499,9 +491,7 @@ impl<P: PageStore> BTree<P> {
             return Ok(());
         }
         for (key, _) in encoded_items {
-            if key.len() > MAX_KEY_SIZE {
-                return Err(BTreeError::KeyTooLarge(key.len()));
-            }
+            crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         }
         self.bulk_insert_encoded_sorted_locked(encoded_items)
     }
@@ -863,11 +853,10 @@ impl<P: PageStore> BTree<P> {
         }
         let mut pending = vec![(root_id, 1usize)];
         while let Some((page_id, depth)) = pending.pop() {
-            if depth > MAX_TREE_DEPTH {
-                return Err(BTreeError::Corrupted(
-                    "B-tree descent exceeds maximum depth".into(),
-                ));
-            }
+            crate::bail_if!(
+                depth > MAX_TREE_DEPTH,
+                BTreeError::Corrupted("B-tree descent exceeds maximum depth".into(),)
+            );
             let step = self
                 .pager
                 .with_read_page(page_id, |page| match page.page_type()? {
@@ -999,30 +988,29 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
-        if !reached_leaf {
-            return Err(BTreeError::Corrupted(
-                "B-tree descent exceeds maximum depth".into(),
-            ));
-        }
+        crate::bail_if!(
+            !reached_leaf,
+            BTreeError::Corrupted("B-tree descent exceeds maximum depth".into(),)
+        );
 
         let mut hops = 0usize;
         while let Some((leaf_id, prev_high_key)) = next_hop.take() {
             if hops >= MAX_BORROWED_LEAF_HOPS {
                 return Ok(Ok(false));
             }
-            if visited_leaves[..visited_len].contains(&leaf_id) {
-                return Err(BTreeError::Corrupted("leaf chain contains a cycle".into()));
-            }
+            crate::bail_if!(
+                visited_leaves[..visited_len].contains(&leaf_id),
+                BTreeError::Corrupted("leaf chain contains a cycle".into())
+            );
             visited_leaves[visited_len] = leaf_id;
             visited_len += 1;
             hops += 1;
 
             let step = self.pager.with_read_page(leaf_id, |page| {
-                if page.page_type()? != PageType::BTreeLeaf {
-                    return Err(BTreeError::Corrupted(
-                        "cursor reached a non-leaf page".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    page.page_type()? != PageType::BTreeLeaf,
+                    BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+                );
                 let cells = usize::from(page.cell_count());
                 let next_leaf = leaf_right_sibling(page);
                 if cells == 0 {
@@ -1033,11 +1021,10 @@ impl<P: PageStore> BTree<P> {
                     });
                 }
                 let (first_key, _) = read_leaf_cell_borrowed(page, 0)?;
-                if first_key <= prev_high_key.as_slice() {
-                    return Err(BTreeError::Corrupted(
-                        "leaf chain does not advance its key range".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    first_key <= prev_high_key.as_slice(),
+                    BTreeError::Corrupted("leaf chain does not advance its key range".into(),)
+                );
                 for pos in 0..cells {
                     let (cell_key, _) = read_leaf_cell_borrowed(page, pos)?;
                     match visit(cell_key) {
@@ -1228,9 +1215,10 @@ impl<P: PageStore> BTree<P> {
         self.pager.write_page(new_page_id, new_page.clone())?;
         if old_next != 0 {
             let mut successor = self.pager.read_page(old_next)?;
-            if successor.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted("invalid split successor type".into()));
-            }
+            crate::bail_if!(
+                successor.page_type()? != PageType::BTreeLeaf,
+                BTreeError::Corrupted("invalid split successor type".into())
+            );
             set_prev_leaf(&mut successor, new_page_id);
             successor.update_checksum();
             self.pager.write_page(old_next, successor)?;
@@ -1549,9 +1537,8 @@ impl<P: PageStore> BTree<P> {
             return Ok(None);
         }
 
-        let parent_id = match path.pop() {
-            Some(id) => id,
-            None => return Ok(None),
+        let Some(parent_id) = path.pop() else {
+            return Ok(None);
         };
         let mut parent = self.pager.read_page(parent_id)?;
         let (mut parent_keys, mut parent_children) = read_interior_keys_children(&parent)?;

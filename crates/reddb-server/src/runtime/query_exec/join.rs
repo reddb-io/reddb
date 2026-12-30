@@ -46,14 +46,14 @@ fn refuse_window_functions(query: &JoinQuery) -> RedDBResult<()> {
             });
         }
     }
-    if found {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        found,
+        RedDBError::query(
             "NOT_YET_SUPPORTED: a window function in the select list of a JOIN; write the \
              JOIN in FROM (SELECT ... JOIN ...) AS q, and the window function in the SELECT \
              around it"
-                .to_string(),
-        ));
-    }
+        )
+    );
     Ok(())
 }
 
@@ -104,14 +104,12 @@ pub(crate) fn execute_runtime_join_query(
                 ..Default::default()
             });
         }
-        if effective_projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::All))
-        {
-            return Err(RedDBError::Query(
-                "JOIN USING wildcard must be the only projection".into(),
-            ));
-        }
+        crate::bail_if!(
+            effective_projections
+                .iter()
+                .any(|projection| matches!(projection, Projection::All)),
+            RedDBError::query("JOIN USING wildcard must be the only projection")
+        );
     }
     let columns = projected_columns(&records, &effective_projections);
 
@@ -129,9 +127,7 @@ fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(St
     let (QueryExpr::Table(left), QueryExpr::Table(right)) =
         (join.left.as_ref(), join.right.as_ref())
     else {
-        return Err(RedDBError::Query(
-            "JOIN USING requires two table relations".into(),
-        ));
+        return Err(RedDBError::query("JOIN USING requires two table relations"));
     };
     let mut layout = Vec::new();
     for (side, input) in [left, right].into_iter().enumerate() {
@@ -146,17 +142,17 @@ fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(St
                 .map(|column| column.name.clone())
                 .collect(),
             _ => {
-                return Err(RedDBError::Query(
-                    "JOIN USING requires declared or VALUES input columns".into(),
+                return Err(RedDBError::query(
+                    "JOIN USING requires declared or VALUES input columns",
                 ))
             }
         };
         for column in &join.using_columns {
-            if !declared.contains(column) {
-                return Err(RedDBError::Query(format!(
-                    "column {name}.{column} is missing from JOIN USING input"
-                )));
-            }
+            crate::bail_if!(
+                !declared.contains(column),
+                Query,
+                "column {name}.{column} is missing from JOIN USING input"
+            );
         }
         if side == 0 {
             layout.extend(
@@ -325,9 +321,10 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 })
                 .collect()
         }
-        other => Err(RedDBError::Query(format!(
+        other => Err(crate::err!(
+            Query,
             "unsupported canonical join operator {other}"
-        ))),
+        )),
     }
 }
 
@@ -345,11 +342,7 @@ fn stream_runtime_canonical_join_node(
             let Some(filter) = bind_join_filter(db, query)? else {
                 return stream_runtime_canonical_join_node(runtime, child, query, output);
             };
-            if super::super::where_subquery::contains_subquery(&filter_to_expr(&filter)) {
-                return Err(RedDBError::Query(
-                    "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
-                ));
-            }
+            crate::bail_if!(super::super::where_subquery::contains_subquery(&filter_to_expr(&filter)), RedDBError::query("a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)"));
             if child.operator == "join"
                 && !query.lateral
                 && join_own_columns::current().is_empty()
@@ -492,10 +485,7 @@ fn join_aggregate_argument(
             _ => {}
         }
     }
-    Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), MIN or MAX of an expression, and SUM, SUM(DISTINCT) or AVG of a numeric expression"
-            .into(),
-    ))
+    Err(RedDBError::query("join aggregates support grouping columns, COUNT(*) or COUNT(expression), MIN or MAX of an expression, and SUM, SUM(DISTINCT) or AVG of a numeric expression"))
 }
 
 fn join_arithmetic_expression(expression: Expr) -> Option<Expr> {
@@ -582,20 +572,17 @@ impl<'a> JoinGroupOutput<'a> {
             order_aggregates: Vec::new(),
         };
         if query.group_by.is_empty() {
-            if query.having.is_some() {
-                return Err(RedDBError::Query(
-                    "HAVING on joins requires GROUP BY".into(),
-                ));
-            }
+            crate::bail_if!(
+                query.having.is_some(),
+                RedDBError::query("HAVING on joins requires GROUP BY")
+            );
             return Ok(output);
         }
-        if !matches!(query.left.as_ref(), QueryExpr::Table(_))
-            || !matches!(query.right.as_ref(), QueryExpr::Table(_))
-        {
-            return Err(RedDBError::Query(
-                "GROUP BY on joins requires two table inputs".into(),
-            ));
-        }
+        crate::bail_if!(
+            !matches!(query.left.as_ref(), QueryExpr::Table(_))
+                || !matches!(query.right.as_ref(), QueryExpr::Table(_)),
+            RedDBError::query("GROUP BY on joins requires two table inputs")
+        );
 
         let group_column = |field: &'a FieldRef| {
             query
@@ -614,9 +601,10 @@ impl<'a> JoinGroupOutput<'a> {
                 .map(|index| JoinGroupColumn { field, index })
                 .ok_or_else(|| {
                     let label = reddb_engine::query::labels::field_ref_name(field);
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "join aggregate column {label} must appear in GROUP BY or be an aggregate"
-                    ))
+                    )
                 })
         };
         let labels: Vec<_> = projections.iter().map(projection_name).collect();
@@ -642,9 +630,10 @@ impl<'a> JoinGroupOutput<'a> {
                     .filter(|index| *index < projections.len())
                     .map(JoinGroupOrder::Projection)
                     .ok_or_else(|| {
-                        RedDBError::Query(format!(
+                        crate::err!(
+                            Query,
                             "ORDER BY position {position} is not in the select list"
-                        ))
+                        )
                     })
             };
             let key = match &clause.expr {
@@ -679,11 +668,11 @@ impl<'a> JoinGroupOutput<'a> {
                             if table.is_empty() && column == *label)
                     });
                     if let Some((index, label)) = matches.next() {
-                        if matches.next().is_some() {
-                            return Err(RedDBError::Query(format!(
-                                "join aggregate column {label} is ambiguous"
-                            )));
-                        }
+                        crate::bail_if!(
+                            matches.next().is_some(),
+                            Query,
+                            "join aggregate column {label} is ambiguous"
+                        );
                         JoinGroupOrder::Projection(index)
                     } else {
                         JoinGroupOrder::Key(group_column(&clause.field)?)
@@ -692,10 +681,8 @@ impl<'a> JoinGroupOutput<'a> {
                 Some(expr @ Expr::FunctionCall { name, args, .. })
                     if reddb_engine::query::runtime::aggregation::is_aggregate_function(name) =>
                 {
-                    let projection =
-                        reddb_rql::sql_lowering::expr_to_projection(expr).ok_or_else(|| {
-                            RedDBError::Query("unsupported join ORDER BY aggregate".into())
-                        })?;
+                    let projection = reddb_rql::sql_lowering::expr_to_projection(expr)
+                        .ok_or_else(|| RedDBError::query("unsupported join ORDER BY aggregate"))?;
                     let input = join_aggregate_argument(&projection, args.first())?;
                     let index = projections.len()
                         + output.having.as_ref().map_or(0, |h| h.aggregates.len())
@@ -703,9 +690,8 @@ impl<'a> JoinGroupOutput<'a> {
                     output.order_aggregates.push((projection, input));
                     JoinGroupOrder::Projection(index)
                 }
-                _ => return Err(RedDBError::Query(
-                    "ORDER BY on grouped joins requires a group column, SELECT alias, or position"
-                        .into(),
+                _ => return Err(RedDBError::query(
+                    "ORDER BY on grouped joins requires a group column, SELECT alias, or position",
                 )),
             };
             output.order.push(key);
@@ -887,9 +873,8 @@ fn aggregate_join_records(
             _ => projection.clone(),
         })
         .collect();
-    let plan = CompiledAggPlan::compile(&typed_projections).ok_or_else(|| {
-        RedDBError::Query("join aggregate projections are too deeply nested".into())
-    })?;
+    let plan = CompiledAggPlan::compile(&typed_projections)
+        .ok_or_else(|| RedDBError::query("join aggregate projections are too deeply nested"))?;
     let numeric_slots = plan
         .proj_slots
         .iter()
@@ -979,7 +964,7 @@ fn aggregate_join_records(
                     row.sensitive.set(false);
                     row.try_get(field)
                         .map(|value| (value.unwrap_or(Value::Null), row.sensitive.get()))
-                        .map_err(|error| RedDBError::Query(error.to_string()))
+                        .map_err(RedDBError::query)
                 })
                 .collect::<RedDBResult<Vec<_>>>()?;
             let (values, sensitivity): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
@@ -1168,8 +1153,8 @@ fn attach_join_aggregate_columns(
     let mut bound = [vec![None; fields.len()], vec![None; fields.len()]];
     for (field, index) in fields {
         let FieldRef::TableColumn { table, column } = field else {
-            return Err(RedDBError::Query(
-                "join aggregate expressions require table columns".into(),
+            return Err(RedDBError::query(
+                "join aggregate expressions require table columns",
             ));
         };
         let has_column = |side: usize| {
@@ -1194,25 +1179,20 @@ fn attach_join_aggregate_columns(
             [true, false] => 0,
             [false, true] => 1,
             [true, true] => {
-                return Err(RedDBError::Query(format!(
-                    "join aggregate column {column} is ambiguous"
-                )))
+                crate::bail!(Query, "join aggregate column {column} is ambiguous")
             }
             [false, false] => {
-                return Err(RedDBError::Query(format!(
-                    "join aggregate column {column} does not exist"
-                )))
+                crate::bail!(Query, "join aggregate column {column} does not exist")
             }
         };
-        if contracts[side]
-            .as_ref()
-            .is_some_and(|contract| !contract.declared_columns.is_empty())
-            && !has_column(side)
-        {
-            return Err(RedDBError::Query(format!(
-                "join aggregate column {column} does not exist"
-            )));
-        }
+        crate::bail_if!(
+            contracts[side]
+                .as_ref()
+                .is_some_and(|contract| !contract.declared_columns.is_empty())
+                && !has_column(side),
+            Query,
+            "join aggregate column {column} does not exist"
+        );
         bound[side][*index] = Some(column.as_str());
     }
     for column in output.column_references() {
@@ -1223,20 +1203,20 @@ fn attach_join_aggregate_columns(
             .any(|side| side[projected].is_some() && side[projected] == side[grouped])
         {
             let label = reddb_engine::query::labels::field_ref_name(column.field);
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "join aggregate column {label} must appear in GROUP BY or be an aggregate"
-            )));
+            );
         }
     }
     let keys = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS];
     for (side, (records, _, _)) in inputs.iter_mut().enumerate() {
         let has_inputs = bound[side].iter().any(Option::is_some);
         for record in records.iter_mut() {
-            if keys.iter().any(|key| record.contains_column(key)) {
-                return Err(RedDBError::Query(
-                    "join input uses a reserved aggregate column".into(),
-                ));
-            }
+            crate::bail_if!(
+                keys.iter().any(|key| record.contains_column(key)),
+                RedDBError::query("join input uses a reserved aggregate column")
+            );
             let values = if has_inputs {
                 bound[side]
                     .iter()
@@ -1811,11 +1791,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
 ) -> RedDBResult<()> {
     let (left_table_name, left_table_alias, right_table_name, right_table_alias) =
         runtime_join_table_context(query);
-    if node.children.len() != 2 {
-        return Err(RedDBError::Query(
-            "canonical join operator must contain exactly two child plans".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        node.children.len() != 2,
+        RedDBError::query("canonical join operator must contain exactly two child plans")
+    );
 
     if query.lateral {
         let records = super::lateral::execute_lateral_join(runtime, &node.children[0], query)?;
@@ -1842,8 +1821,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
             &synthetic_left_query
         }
         _ => {
-            return Err(RedDBError::Query(
-                "runtime joins currently require a table expression on the left side".to_string(),
+            return Err(RedDBError::query(
+                "runtime joins currently require a table expression on the left side",
             ))
         }
     };
@@ -2030,10 +2009,11 @@ fn canonical_join_child(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
 ) -> RedDBResult<&crate::storage::query::planner::CanonicalLogicalNode> {
     node.children.first().ok_or_else(|| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "canonical join operator {} is missing its child plan",
             node.operator
-        ))
+        )
     })
 }
 
@@ -3836,9 +3816,7 @@ fn evaluate_join_condition(
     };
     match super::super::expr_eval::evaluate_typed_expr_with_secret_literals(condition, &row) {
         Ok(value) => Ok(value),
-        Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
-            "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
-        ))),
+        Err(EvalError::UnknownFunction { name, .. }) => Err(crate::err!(Query, "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead")),
         Err(error) if error.is_wrong_type() && has_odd_value() => Ok(Value::Null),
         Err(error) => {
             let secret = row.sensitive.get()
@@ -3880,9 +3858,7 @@ fn try_evaluate_runtime_join_filter_with_db(
     let truth = |value: Option<Value>| match value {
         Some(Value::Boolean(value)) => Ok(Some(value)),
         Some(Value::Null) | None => Ok(None),
-        Some(_) => Err(RedDBError::Query(
-            "WHERE requires a boolean expression".into(),
-        )),
+        Some(_) => Err(RedDBError::query("WHERE requires a boolean expression")),
     };
     reddb_engine::query::runtime::filter::evaluate_conditions(filter, &|filter| {
         if let Filter::CompareExpr {

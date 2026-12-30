@@ -728,39 +728,32 @@ impl RedDBRuntime {
             }));
         };
         let owner = caller_account(&username);
-        if !auth_store
+        crate::bail_if!(!auth_store
             .get_user(owner.tenant.as_deref(), &owner.username)
-            .is_some_and(|user| user.enabled)
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied: a materialized view needs an owner among this server's users, and `{owner}` is not one"
-            )));
-        }
+            .is_some_and(|user| user.enabled), Query, "permission denied: a materialized view needs an owner among this server's users, and `{owner}` is not one");
         Ok(Some(MaterializedViewOwner::User(owner, role)))
     }
 
     pub(super) fn refuse_taken_view_name(&self, name: &str) -> RedDBResult<()> {
-        if self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .get_collection(name)
-            .is_some()
-        {
-            return Err(RedDBError::Query(format!(
-                "collection {name} already exists; a view needs a name of its own"
-            )));
-        }
+        crate::bail_if!(
+            self.inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_some(),
+            Query,
+            "collection {name} already exists; a view needs a name of its own"
+        );
         Ok(())
     }
 
     pub(crate) fn refuse_name_of_a_view(&self, name: &str) -> RedDBResult<()> {
-        if self.inner.views.read().contains_key(name) {
-            return Err(RedDBError::Query(format!(
-                "view {name} already exists; a collection needs a name of its own"
-            )));
-        }
+        crate::bail_if!(
+            self.inner.views.read().contains_key(name),
+            Query,
+            "view {name} already exists; a collection needs a name of its own"
+        );
         Ok(())
     }
 
@@ -783,9 +776,10 @@ impl RedDBRuntime {
         {
             return Ok(());
         }
-        Err(RedDBError::InvalidOperation(format!(
+        Err(crate::err!(
+            InvalidOperation,
             "{name} is a view and takes no writes; write to the collections it reads"
-        )))
+        ))
     }
 
     pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
@@ -816,7 +810,7 @@ impl RedDBRuntime {
                 older_row |= entity.created_at < made_at;
                 !older_row
             })
-            .map_err(|err| RedDBError::Internal(format!("read the rows of view {name}: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "read the rows of view {name}: {err}"))?;
         Ok(!older_row)
     }
 
@@ -898,9 +892,7 @@ impl RedDBRuntime {
                         || entity.logical_id().raw() <= definition.raw();
                     !other_row
                 })
-                .map_err(|err| {
-                    RedDBError::Internal(format!("read the rows of view {name}: {err}"))
-                })?;
+                .map_err(|err| crate::err!(Internal, "read the rows of view {name}: {err}"))?;
         }
         if other_row {
             return Ok(());
@@ -908,7 +900,7 @@ impl RedDBRuntime {
         contract.version = contract.version.saturating_add(1);
         db.save_collection_contract(contract)
             .map(|_| ())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub(super) fn prepare_materialized_view_backing(
@@ -934,7 +926,7 @@ impl RedDBRuntime {
         if !unchanged {
             store
                 .refresh_collection(name, Vec::new())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
@@ -982,9 +974,7 @@ impl RedDBRuntime {
                     .get_user(owner.tenant.as_deref(), &owner.username)
                     .filter(|user| user.enabled)
                     .ok_or_else(|| {
-                        RedDBError::Query(format!(
-                            "permission denied: the owner of materialized view {name}, `{owner}`, is no longer an enabled user; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
-                        ))
+                        crate::err!(Query, "permission denied: the owner of materialized view {name}, `{owner}`, is no longer an enabled user; recreate it with CREATE OR REPLACE MATERIALIZED VIEW")
                     })?;
                 bundle.auth = Some((owner.username.clone(), user.role.min(role)));
                 bundle.tenant = owner.tenant.clone();
@@ -993,9 +983,7 @@ impl RedDBRuntime {
             Some(MaterializedViewOwner::System) => {}
             Some(MaterializedViewOwner::Anonymous) => bundle.anonymous = true,
             None => {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: materialized view {name} has no recorded owner, so it is not refreshed while authentication is enabled; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
-                )))
+                crate::bail!(Query, "permission denied: materialized view {name} has no recorded owner, so it is not refreshed while authentication is enabled; recreate it with CREATE OR REPLACE MATERIALIZED VIEW")
             }
         }
         let scope = ScopeOverride {
@@ -1159,7 +1147,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn ledger_rejects_per_row_ttl_and_retention_policies() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE COLLECTION audit KIND blockchain");
 
         let ttl_err = rt.exec_err("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s");
@@ -1176,7 +1164,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn graph_node_ttl_expiry_cascades_incident_edges() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE GRAPH social");
         rt.exec(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
@@ -1210,7 +1198,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn hypertable_retention_sweep_drops_expired_chunks_in_o1() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'");
         let db = rt.db();
         let ht = db.hypertables();
@@ -1225,7 +1213,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn stream_retention_sweep_expires_old_entries_in_order() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1243,7 +1231,7 @@ mod universal_ttl_tests {
         rt.sweep_retention_tick_at(64, now_ms);
         let state = rt.inner.retention_sweeper.read().get("events");
         assert_eq!(state.rows_swept_total, 1);
-        let rows = rt.exec("SELECT payload FROM events").result.records;
+        let rows = rt.rows("SELECT payload FROM events");
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("payload"),
@@ -1253,7 +1241,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn b67_sql_with_ttl_anchors_exact_ms_deadline_across_second_boundary() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE ttl_exact (id INT, note TEXT)");
         let before_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1351,33 +1339,33 @@ mod universal_ttl_tests {
         let split = PRODUCTION_HASH_SLOT_COUNT / 2;
         let cp_log = FileControlPlaneLog::new(&cp_path);
         let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
-            collection: "starve_kv".to_string(),
-            shard_column: "key".to_string(),
-            shard_key_mode: "hash".to_string(),
+            collection: "starve_kv".into(),
+            shard_column: "key".into(),
+            shard_key_mode: "hash".into(),
             ranges: vec![
                 WireRangeOwnership {
-                    collection: "starve_kv".to_string(),
+                    collection: "starve_kv".into(),
                     range_id: 1,
                     slot_start: 0,
                     slot_end: split,
-                    owner_id: "node-2".to_string(),
+                    owner_id: "node-2".into(),
                     hot_mirror_replicas: vec!["node-1".to_string()],
                     replication_factor: 2,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 },
                 WireRangeOwnership {
-                    collection: "starve_kv".to_string(),
+                    collection: "starve_kv".into(),
                     range_id: 2,
                     slot_start: split,
                     slot_end: PRODUCTION_HASH_SLOT_COUNT,
-                    owner_id: "node-1".to_string(),
+                    owner_id: "node-1".into(),
                     hot_mirror_replicas: vec!["node-2".to_string()],
                     replication_factor: 2,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 },
             ],
             time_bucket_ns: None,
@@ -1492,7 +1480,7 @@ mod universal_ttl_tests {
                 let r1 = (owner_idx + 1) % 3;
                 let r2 = (owner_idx + 2) % 3;
                 ranges.push(WireRangeOwnership {
-                    collection: "bench_kv".to_string(),
+                    collection: "bench_kv".into(),
                     range_id: u64::from(idx) + 1,
                     slot_start,
                     slot_end,
@@ -1501,14 +1489,14 @@ mod universal_ttl_tests {
                     replication_factor: 3,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 });
             }
             let cp_log = FileControlPlaneLog::new(&cp_path);
             let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
-                collection: "bench_kv".to_string(),
-                shard_column: "key".to_string(),
-                shard_key_mode: "hash".to_string(),
+                collection: "bench_kv".into(),
+                shard_column: "key".into(),
+                shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
             })
@@ -1674,13 +1662,10 @@ mod universal_ttl_tests {
             let visible_count = manager.scan(None, |_| true).len();
             assert_eq!(visible_count, 1);
             assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
-            let list = reopened.exec("KV LIST bench_kv PREFIX ttl_").result.records;
+            let list = reopened.rows("KV LIST bench_kv PREFIX ttl_");
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].get("key"), Some(&reddb_types::Value::text("ttl_z")));
-            let sql_rows = reopened
-                .exec("SELECT key, value FROM bench_kv ORDER BY key")
-                .result
-                .records;
+            let sql_rows = reopened.rows("SELECT key, value FROM bench_kv ORDER BY key");
             assert_eq!(sql_rows.len(), 1);
             assert_eq!(
                 sql_rows[0].get("key"),

@@ -10,9 +10,7 @@ pub fn evaluate_ws_upgrade(
     origin: Option<&str>,
     allowlist: &[String],
 ) -> Result<(), WsUpgradeRefusal> {
-    if !is_tls_edge {
-        return Err(WsUpgradeRefusal::NotTls);
-    }
+    crate::bail_if!(!is_tls_edge, WsUpgradeRefusal::NotTls);
     match origin {
         None => Err(WsUpgradeRefusal::OriginMissing),
         Some(o) if o.bytes().any(|b| b == b'\r' || b == b'\n') => {

@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn decode_wire_header(bytes: &[u8]) -> (Vec<String>, u32, usize) {
@@ -1957,7 +1957,7 @@ mod tests {
     fn answered_rows(rt: &RedDBRuntime, sql: &str) -> u32 {
         match try_handle_query_binary_direct(rt, sql) {
             Some(response) => decode_wire_header(&response).1,
-            None => rt.exec(sql).result.records.len() as u32,
+            None => rt.rows(sql).len() as u32,
         }
     }
 

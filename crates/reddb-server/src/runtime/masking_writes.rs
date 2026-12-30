@@ -216,12 +216,8 @@ impl RedDBRuntime {
             let lifted = alter.operations[..index].iter().any(|earlier| {
                 matches!(earlier, AlterOperation::DropColumnMasking { column: name } if name == column)
             });
-            if !lifted && self.is_masked_column(&alter.name, column) {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "column `{column}` of `{0}` is masked and the stored rows keep its value; to change it anyway, first remove the mask with ALTER TABLE {0} ... DROP MASKED, which makes the stored value readable",
-                    alter.name
-                )));
-            }
+            crate::bail_if!(!lifted && self.is_masked_column(&alter.name, column), InvalidOperation, "column `{column}` of `{0}` is masked and the stored rows keep its value; to change it anyway, first remove the mask with ALTER TABLE {0} ... DROP MASKED, which makes the stored value readable",
+                    alter.name);
         }
         Ok(())
     }
@@ -305,10 +301,11 @@ impl RedDBRuntime {
         let target = [self.relation(table, None)];
         match columns.iter().find(|name| reads_masked(name, &target)) {
             None => Ok(()),
-            Some(column) => Err(RedDBError::Query(format!(
+            Some(column) => Err(crate::err!(
+                Query,
                 "permission denied: {}",
                 condition_refusal(column)
-            ))),
+            )),
         }
     }
 
@@ -472,10 +469,8 @@ impl RedDBRuntime {
         });
         match kept {
             None => Ok(()),
-            Some(view) => Err(RedDBError::InvalidOperation(format!(
-                "materialized view `{}` can hold values of columns masked in `{name}`; drop that view first",
-                view.name
-            ))),
+            Some(view) => Err(crate::err!(InvalidOperation, "materialized view `{}` can hold values of columns masked in `{name}`; drop that view first",
+                view.name)),
         }
     }
 }

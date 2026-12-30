@@ -360,9 +360,7 @@ pub(crate) fn ensure_meta_collection(store: &UnifiedStore) -> RedDBResult<()> {
     if store.get_collection(STREAM_META_COLLECTION).is_none() {
         store
             .create_collection(STREAM_META_COLLECTION)
-            .map_err(|err| {
-                RedDBError::Internal(format!("create {STREAM_META_COLLECTION}: {err}"))
-            })?;
+            .map_err(|err| crate::err!(Internal, "create {STREAM_META_COLLECTION}: {err}"))?;
     }
     prepare_meta_store(store)?;
     Ok(())
@@ -1232,7 +1230,7 @@ pub(crate) fn meta_upsert_offset(
     );
     store
         .insert_auto(STREAM_META_COLLECTION, entity)
-        .map_err(|err| RedDBError::Internal(format!("persist stream offset: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "persist stream offset: {err}"))?;
     Ok(())
 }
 
@@ -1268,7 +1266,7 @@ pub(crate) fn meta_ensure_group(
     );
     store
         .insert_auto(STREAM_META_COLLECTION, entity)
-        .map_err(|err| RedDBError::Internal(format!("persist stream group: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "persist stream group: {err}"))?;
     Ok(true)
 }
 
@@ -1354,7 +1352,7 @@ pub(crate) fn meta_record_dedup(
     );
     store
         .insert_auto(STREAM_META_COLLECTION, entity)
-        .map_err(|err| RedDBError::Internal(format!("persist stream dedup: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "persist stream dedup: {err}"))?;
     Ok(())
 }
 

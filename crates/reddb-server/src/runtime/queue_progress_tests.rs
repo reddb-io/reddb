@@ -73,7 +73,7 @@ fn single_acks(rt: &RedDBRuntime, queue: &str) -> usize {
 }
 
 fn fanout(lease: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("");
+    let rt = RedDBRuntime::mem();
     for queue in ["q", "other"] {
         run(
             &rt,
@@ -121,10 +121,7 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
             run(&rt, 2, remove);
         }
         if restart {
-            drop(std::mem::replace(
-                &mut rt,
-                RedDBRuntime::in_memory().expect(""),
-            ));
+            drop(std::mem::replace(&mut rt, RedDBRuntime::mem()));
             rt = open();
         } else {
             rt.queue_hot_index().invalidate_messages("q");

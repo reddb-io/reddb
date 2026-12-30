@@ -290,7 +290,7 @@ mod tests {
         use crate::runtime::control_events::{EventKind, Outcome};
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
 
-        let source = RedDBRuntime::in_memory().expect("");
+        let source = RedDBRuntime::mem();
         let create = |rt: &RedDBRuntime, name: &str| {
             rt.exec(&format!(
                 "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '1s'"
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(records, [(creator_key("ht_stable"), "0 acme".to_string())]);
         assert!(omitted.iter().any(|s| s.contains("ht_reused")));
 
-        let target = RedDBRuntime::in_memory().expect("");
+        let target = RedDBRuntime::mem();
         let mut restored = RestoredOwners::default();
         for name in names {
             create(&target, name);
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn a_restored_owner_counts_only_with_its_record() {
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
-        let open = || RedDBRuntime::in_memory().expect("");
+        let open = || RedDBRuntime::mem();
         let tables = ["certain", "older", "wrong"];
         let source = open();
         set_current_tenant("acme".into());
@@ -534,14 +534,14 @@ mod tests {
 
     #[test]
     fn b321_dump_rows_without_a_database_file() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         change_rows(&runtime, || {});
         assert_eq!(rows(&runtime), expected());
     }
 
     #[test]
     fn b321_dump_rows_leave_out_expired_ones_and_can_stop() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
             "INSERT INTO notes (id, body) VALUES (1, 'a')",

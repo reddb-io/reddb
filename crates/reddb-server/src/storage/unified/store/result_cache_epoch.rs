@@ -369,31 +369,26 @@ impl UnifiedStore {
         if let Some(epoch) = self.result_cache_epoch() {
             return Ok(epoch);
         }
-        if self.result_cache_epoch.epoch.load(Ordering::SeqCst) != 0
-            || self.result_cache_epoch.poisoned.load(Ordering::SeqCst)
-            || self.result_cache_epoch.pending.load(Ordering::SeqCst) != 0
-        {
-            return Err(StoreError::Io(std::io::Error::other(
-                "result-cache epoch unavailable",
-            )));
-        }
+        crate::bail_if!(
+            self.result_cache_epoch.epoch.load(Ordering::SeqCst) != 0
+                || self.result_cache_epoch.poisoned.load(Ordering::SeqCst)
+                || self.result_cache_epoch.pending.load(Ordering::SeqCst) != 0,
+            StoreError::Io(std::io::Error::other("result-cache epoch unavailable",))
+        );
         let _publication = self.vault_publication_lock.lock();
         if let Some(epoch) = self.result_cache_epoch() {
             return Ok(epoch);
         }
-        if self.result_cache_epoch.epoch.load(Ordering::SeqCst) != 0
-            || self.result_cache_epoch.poisoned.load(Ordering::SeqCst)
-            || self.result_cache_epoch.pending.load(Ordering::SeqCst) != 0
-        {
-            return Err(StoreError::Io(std::io::Error::other(
-                "result-cache epoch unavailable",
-            )));
-        }
-        if self.is_read_only() {
-            return Err(StoreError::Io(std::io::Error::other(
-                "read-only result-cache epoch",
-            )));
-        }
+        crate::bail_if!(
+            self.result_cache_epoch.epoch.load(Ordering::SeqCst) != 0
+                || self.result_cache_epoch.poisoned.load(Ordering::SeqCst)
+                || self.result_cache_epoch.pending.load(Ordering::SeqCst) != 0,
+            StoreError::Io(std::io::Error::other("result-cache epoch unavailable",))
+        );
+        crate::bail_if!(
+            self.is_read_only(),
+            StoreError::Io(std::io::Error::other("read-only result-cache epoch",))
+        );
         if let Some((id, epoch, _)) = self.read_result_cache_epoch_marker()? {
             self.result_cache_epoch.id.store(id.raw(), Ordering::SeqCst);
             self.result_cache_epoch.epoch.store(epoch, Ordering::SeqCst);

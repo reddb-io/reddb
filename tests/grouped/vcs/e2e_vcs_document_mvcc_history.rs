@@ -163,9 +163,7 @@ fn non_versioned_document_is_last_writer_wins() {
 
     assert_eq!(live_a(&rt, "plain_doc", rid), Some(3));
     let count = rt
-        .exec(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))
-        .result
-        .records
+        .rows(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))
         .len();
     assert_eq!(count, 1);
     clear_current_connection_id();

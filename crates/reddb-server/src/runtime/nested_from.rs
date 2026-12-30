@@ -91,11 +91,10 @@ impl<'a> Relation<'a> {
 
     fn columns_read(&self, query: &TableQuery) -> RedDBResult<BTreeSet<String>> {
         let reads = SelectReads::of(&QueryExpr::Table(query.clone()));
-        if !reads.subqueries.is_empty() {
-            return Err(query_error(
-                "nested subqueries are unsupported in a correlated subquery",
-            ));
-        }
+        crate::bail_if!(
+            !reads.subqueries.is_empty(),
+            query_error("nested subqueries are unsupported in a correlated subquery",)
+        );
         let is_output = |name: &str| {
             query.select_items.iter().any(
                 |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
@@ -113,20 +112,17 @@ impl<'a> Relation<'a> {
                     "a correlated subquery requires relational columns",
                 ));
             };
-            if !table.is_empty() && *table != self.name {
-                return Err(query_error(format!(
-                    "relation {table} does not exist in the subquery"
-                )));
-            }
+            crate::bail_if!(
+                !table.is_empty() && *table != self.name,
+                query_error(format!("relation {table} does not exist in the subquery"))
+            );
             if column == "*" || after_grouping && table.is_empty() && is_output(column) {
                 continue;
             }
-            if self.has(column) == Has::No {
-                return Err(query_error(format!(
-                    "unknown column {}.{column}",
-                    self.name
-                )));
-            }
+            crate::bail_if!(
+                self.has(column) == Has::No,
+                query_error(format!("unknown column {}.{column}", self.name))
+            );
             columns.insert(column.clone());
         }
         Ok(columns)
@@ -277,11 +273,9 @@ impl RedDBRuntime {
         read.alias = query.alias.clone();
         if let Some(TableSource::Subquery(select)) = &read.source {
             let scope = OuterScope::of([outer]);
-            if names_outer_scope(select, &scope.names) {
-                return Err(query_error(
+            crate::bail_if!(names_outer_scope(select, &scope.names), query_error(
                     "NOT_YET_SUPPORTED: a SELECT in the FROM of a subquery that reads the outer row",
                 ));
-            }
             let select = self.rewrite_view_refs((**select).clone())?;
             self.refuse_unqualified_outer_columns(&select, &scope, &[])?;
         }

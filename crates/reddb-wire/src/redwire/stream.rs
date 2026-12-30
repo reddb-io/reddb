@@ -42,9 +42,7 @@ pub fn parse_open_stream(payload: &[u8]) -> Result<OpenStreamRequest, OpenStream
         .get("sql")
         .and_then(|x| x.as_str())
         .ok_or(OpenStreamParseError::MissingSql)?;
-    if sql.is_empty() {
-        return Err(OpenStreamParseError::EmptySql);
-    }
+    crate::bail_if!(sql.is_empty(), OpenStreamParseError::EmptySql);
     let opts_raw = obj
         .get("opts")
         .map(|v| serde_json::to_vec(v).unwrap_or_default())
@@ -288,22 +286,22 @@ pub fn parse_open_input(payload: &[u8]) -> Result<OpenInputRequest, OpenInputPar
         .get("target")
         .and_then(|x| x.as_str())
         .ok_or(OpenInputParseError::MissingTarget)?;
-    if !is_safe_sql_identifier(target) {
-        return Err(OpenInputParseError::UnsafeTarget);
-    }
+    crate::bail_if!(
+        !is_safe_sql_identifier(target),
+        OpenInputParseError::UnsafeTarget
+    );
     let columns_v = obj
         .get("columns")
         .and_then(|x| x.as_array())
         .ok_or(OpenInputParseError::MissingColumns)?;
-    if columns_v.is_empty() {
-        return Err(OpenInputParseError::EmptyColumns);
-    }
+    crate::bail_if!(columns_v.is_empty(), OpenInputParseError::EmptyColumns);
     let mut columns = Vec::with_capacity(columns_v.len());
     for c in columns_v {
         let name = c.as_str().ok_or(OpenInputParseError::UnsafeColumn)?;
-        if !is_safe_sql_identifier(name) {
-            return Err(OpenInputParseError::UnsafeColumn);
-        }
+        crate::bail_if!(
+            !is_safe_sql_identifier(name),
+            OpenInputParseError::UnsafeColumn
+        );
         columns.push(name.to_string());
     }
     Ok(OpenInputRequest {
@@ -494,7 +492,7 @@ mod tests {
     #[test]
     fn output_open_stream_builder_round_trips_request() {
         let request = OpenStreamRequest {
-            sql: "SELECT id FROM widgets".to_string(),
+            sql: "SELECT id FROM widgets".into(),
             opts_raw: br#"{"resume_after_rid":42}"#.to_vec(),
         };
         let frame = build_open_stream_frame(12, 4, &request).unwrap();

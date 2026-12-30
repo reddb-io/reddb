@@ -1,7 +1,7 @@
 use super::*;
 
 fn setup() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         "CREATE TABLE list_a (id INT, word TEXT)",
         "CREATE TABLE list_b (id INT, word TEXT)",

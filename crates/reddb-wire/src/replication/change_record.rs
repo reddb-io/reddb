@@ -191,7 +191,7 @@ impl ChangeRecord {
             timestamp,
             operation: ChangeOperation::Refresh,
             collection: collection.into(),
-            entity_kind: "refresh".to_string(),
+            entity_kind: "refresh".into(),
             refresh_records: Some(records),
             ..Default::default()
         }
@@ -543,9 +543,10 @@ impl ChangeRecord {
 
     pub fn decode_binary_from(cursor: &mut &[u8]) -> Result<Self, String> {
         let flags = take_u16(cursor)?;
-        if (flags & !BIN_FLAG_KNOWN_MASK) != 0 {
-            return Err(format!("unknown ChangeRecord binary flags 0x{flags:04x}"));
-        }
+        crate::bail_if!(
+            (flags & !BIN_FLAG_KNOWN_MASK) != 0,
+            format!("unknown ChangeRecord binary flags 0x{flags:04x}")
+        );
         let op_byte = take_u8(cursor)?;
         let operation = ChangeOperation::from_wire_byte(op_byte)
             .ok_or_else(|| format!("invalid ChangeRecord binary operation byte {op_byte}"))?;
@@ -584,21 +585,19 @@ impl ChangeRecord {
         };
         let publication = if (flags & BIN_FLAG_PUBLICATION) != 0 {
             let name_count = take_u32(cursor)? as usize;
-            if name_count > MAX_BINARY_COLLECTION_ITEMS {
-                return Err(format!(
-                    "publication names count {name_count} exceeds limit"
-                ));
-            }
+            crate::bail_if!(
+                name_count > MAX_BINARY_COLLECTION_ITEMS,
+                format!("publication names count {name_count} exceeds limit")
+            );
             let mut names = Vec::with_capacity(name_count);
             for _ in 0..name_count {
                 names.push(take_string(cursor)?);
             }
             let col_count = take_u32(cursor)? as usize;
-            if col_count > MAX_BINARY_COLLECTION_ITEMS {
-                return Err(format!(
-                    "publication columns count {col_count} exceeds limit"
-                ));
-            }
+            crate::bail_if!(
+                col_count > MAX_BINARY_COLLECTION_ITEMS,
+                format!("publication columns count {col_count} exceeds limit")
+            );
             let mut columns = Vec::with_capacity(col_count);
             for _ in 0..col_count {
                 let col_name = take_string(cursor)?;
@@ -612,9 +611,10 @@ impl ChangeRecord {
         };
         let old_key = if (flags & BIN_FLAG_OLD_KEY) != 0 {
             let key_count = take_u32(cursor)? as usize;
-            if key_count > MAX_BINARY_COLLECTION_ITEMS {
-                return Err(format!("old_key count {key_count} exceeds limit"));
-            }
+            crate::bail_if!(
+                key_count > MAX_BINARY_COLLECTION_ITEMS,
+                format!("old_key count {key_count} exceeds limit")
+            );
             let mut pairs = Vec::with_capacity(key_count);
             for _ in 0..key_count {
                 let k = take_string(cursor)?;
@@ -627,9 +627,10 @@ impl ChangeRecord {
         };
         let refresh_records = if (flags & BIN_FLAG_REFRESH_RECORDS) != 0 {
             let rec_count = take_u32(cursor)? as usize;
-            if rec_count > MAX_BINARY_BATCH_RECORDS {
-                return Err(format!("refresh_records count {rec_count} exceeds limit"));
-            }
+            crate::bail_if!(
+                rec_count > MAX_BINARY_BATCH_RECORDS,
+                format!("refresh_records count {rec_count} exceeds limit")
+            );
             let mut recs = Vec::with_capacity(rec_count);
             for _ in 0..rec_count {
                 recs.push(take_len_bytes(cursor)?.to_vec());
@@ -660,12 +661,10 @@ impl ChangeRecord {
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = bytes;
         let rec = Self::decode_binary_from(&mut cursor)?;
-        if !cursor.is_empty() {
-            return Err(format!(
-                "trailing {} bytes after binary ChangeRecord",
-                cursor.len()
-            ));
-        }
+        crate::bail_if!(
+            !cursor.is_empty(),
+            format!("trailing {} bytes after binary ChangeRecord", cursor.len())
+        );
         Ok(rec)
     }
 }
@@ -697,36 +696,28 @@ fn put_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn take_u8(cursor: &mut &[u8]) -> Result<u8, String> {
-    if cursor.is_empty() {
-        return Err("unexpected EOF reading u8".to_string());
-    }
+    crate::bail_if!(cursor.is_empty(), "unexpected EOF reading u8".to_string());
     let val = cursor[0];
     *cursor = &cursor[1..];
     Ok(val)
 }
 
 fn take_u16(cursor: &mut &[u8]) -> Result<u16, String> {
-    if cursor.len() < 2 {
-        return Err("unexpected EOF reading u16".to_string());
-    }
+    crate::bail_if!(cursor.len() < 2, "unexpected EOF reading u16".to_string());
     let val = u16::from_le_bytes([cursor[0], cursor[1]]);
     *cursor = &cursor[2..];
     Ok(val)
 }
 
 fn take_u32(cursor: &mut &[u8]) -> Result<u32, String> {
-    if cursor.len() < 4 {
-        return Err("unexpected EOF reading u32".to_string());
-    }
+    crate::bail_if!(cursor.len() < 4, "unexpected EOF reading u32".to_string());
     let val = u32::from_le_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]);
     *cursor = &cursor[4..];
     Ok(val)
 }
 
 fn take_u64(cursor: &mut &[u8]) -> Result<u64, String> {
-    if cursor.len() < 8 {
-        return Err("unexpected EOF reading u64".to_string());
-    }
+    crate::bail_if!(cursor.len() < 8, "unexpected EOF reading u64".to_string());
     let val = u64::from_le_bytes([
         cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6], cursor[7],
     ]);
@@ -736,12 +727,13 @@ fn take_u64(cursor: &mut &[u8]) -> Result<u64, String> {
 
 fn take_len_bytes<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let len = take_u32(cursor)? as usize;
-    if len > cursor.len() {
-        return Err(format!(
+    crate::bail_if!(
+        len > cursor.len(),
+        format!(
             "binary ChangeRecord length {len} exceeds remaining {} bytes",
             cursor.len()
-        ));
-    }
+        )
+    );
     let (head, rest) = cursor.split_at(len);
     *cursor = rest;
     Ok(head)
@@ -819,40 +811,39 @@ pub fn encode_change_batch_binary(records: &[ChangeRecord]) -> Vec<u8> {
 }
 
 pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, String> {
-    if bytes.len() < 10 {
-        return Err("binary ChangeRecord batch shorter than 10-byte header".to_string());
-    }
-    if bytes[0..4] != CHANGE_BATCH_MAGIC {
-        return Err("invalid binary ChangeRecord batch magic".to_string());
-    }
+    crate::bail_if!(
+        bytes.len() < 10,
+        "binary ChangeRecord batch shorter than 10-byte header".to_string()
+    );
+    crate::bail_if!(
+        bytes[0..4] != CHANGE_BATCH_MAGIC,
+        "invalid binary ChangeRecord batch magic".to_string()
+    );
     let version = bytes[4];
-    if version != CHANGE_BATCH_VERSION {
-        return Err(format!(
-            "unsupported binary ChangeRecord batch version {version}"
-        ));
-    }
+    crate::bail_if!(
+        version != CHANGE_BATCH_VERSION,
+        format!("unsupported binary ChangeRecord batch version {version}")
+    );
     let codec = bytes[5];
     let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-    if count > MAX_BINARY_BATCH_RECORDS {
-        return Err(format!(
-            "binary ChangeRecord batch count {count} exceeds limit {MAX_BINARY_BATCH_RECORDS}"
-        ));
-    }
+    crate::bail_if!(
+        count > MAX_BINARY_BATCH_RECORDS,
+        format!("binary ChangeRecord batch count {count} exceeds limit {MAX_BINARY_BATCH_RECORDS}")
+    );
 
     let owned_uncompressed: Vec<u8>;
     let mut cursor: &[u8] = match codec {
         CHANGE_BATCH_CODEC_RAW => &bytes[10..],
         CHANGE_BATCH_CODEC_ZSTD => {
-            if bytes.len() < 14 {
-                return Err("compressed ChangeRecord batch missing uncompressed length".to_string());
-            }
+            crate::bail_if!(
+                bytes.len() < 14,
+                "compressed ChangeRecord batch missing uncompressed length".to_string()
+            );
             let expected_len =
                 u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-            if expected_len > MAX_BINARY_UNCOMPRESSED_BYTES {
-                return Err(format!(
+            crate::bail_if!(expected_len > MAX_BINARY_UNCOMPRESSED_BYTES, format!(
                     "compressed ChangeRecord batch claims {expected_len} bytes (> {MAX_BINARY_UNCOMPRESSED_BYTES})"
                 ));
-            }
             owned_uncompressed = zstd::bulk::decompress(&bytes[14..], expected_len)
                 .map_err(|err| format!("zstd decompress ChangeRecord batch: {err}"))?;
             owned_uncompressed.as_slice()
@@ -864,12 +855,13 @@ pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, Str
     for _ in 0..count {
         out.push(ChangeRecord::decode_binary_from(&mut cursor)?);
     }
-    if !cursor.is_empty() {
-        return Err(format!(
+    crate::bail_if!(
+        !cursor.is_empty(),
+        format!(
             "trailing {} bytes after decoding {count} binary ChangeRecords",
             cursor.len()
-        ));
-    }
+        )
+    );
     Ok(out)
 }
 
@@ -897,19 +889,21 @@ impl RangeAuthority {
         if record.range_id != Some(self.range_id) {
             return Ok(());
         }
-        if record.term < self.min_term {
-            return Err(RangeAdmitError::StaleTerm {
+        crate::bail_if!(
+            record.term < self.min_term,
+            RangeAdmitError::StaleTerm {
                 record_term: record.term,
                 accepted_term: self.min_term,
-            });
-        }
+            }
+        );
         if let Some(epoch) = record.ownership_epoch {
-            if epoch < self.min_ownership_epoch {
-                return Err(RangeAdmitError::StaleOwnershipEpoch {
+            crate::bail_if!(
+                epoch < self.min_ownership_epoch,
+                RangeAdmitError::StaleOwnershipEpoch {
                     record_epoch: epoch,
                     accepted_epoch: self.min_ownership_epoch,
-                });
-            }
+                }
+            );
         }
         Ok(())
     }
@@ -945,9 +939,9 @@ mod tests {
             lsn: 7,
             timestamp: 1234,
             operation: ChangeOperation::Update,
-            collection: "users".to_string(),
+            collection: "users".into(),
             entity_id: 42,
-            entity_kind: "row".to_string(),
+            entity_kind: "row".into(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(serde_json::json!({"role": "admin"})),
             ..Default::default()
@@ -984,9 +978,9 @@ mod tests {
             lsn: 12,
             timestamp: 999,
             operation: ChangeOperation::Insert,
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             entity_id: 8,
-            entity_kind: "row".to_string(),
+            entity_kind: "row".into(),
             entity_bytes: Some(vec![9, 9]),
             ..Default::default()
         }
@@ -1098,9 +1092,9 @@ mod tests {
             lsn: 1,
             timestamp: 1,
             operation: ChangeOperation::Insert,
-            collection: "c".to_string(),
+            collection: "c".into(),
             entity_id: 1,
-            entity_kind: "row".to_string(),
+            entity_kind: "row".into(),
             entity_bytes: Some(vec![1]),
             ..Default::default()
         }
@@ -1187,9 +1181,9 @@ mod tests {
             lsn: 42,
             timestamp: 1_700_000_000_000,
             operation: ChangeOperation::Update,
-            collection: "metrics_prod".to_string(),
+            collection: "metrics_prod".into(),
             entity_id: 0x0002_0000_0000_0099,
-            entity_kind: "document".to_string(),
+            entity_kind: "document".into(),
             entity_bytes: Some(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]),
             metadata: Some(serde_json::json!({"tenant": "acme", "ttl": 3600})),
             publication: Some(PublishedRelation {
@@ -1230,9 +1224,9 @@ mod tests {
                 lsn: i + 1,
                 timestamp: 1_700_000_000_000 + i,
                 operation: ChangeOperation::Insert,
-                collection: "cluster_metrics".to_string(),
+                collection: "cluster_metrics".into(),
                 entity_id: 1000 + i,
-                entity_kind: "row".to_string(),
+                entity_kind: "row".into(),
                 entity_bytes: Some(vec![b'x'; 96]),
                 range_id: Some(4),
                 ownership_epoch: Some(1),

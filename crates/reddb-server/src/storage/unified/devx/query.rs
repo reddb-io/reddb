@@ -110,9 +110,8 @@ impl QueryBuilder {
             .unwrap_or_else(|| self.store.list_collections());
 
         for col_name in &collections {
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
 
             let entities = manager.query_all(|_| true);

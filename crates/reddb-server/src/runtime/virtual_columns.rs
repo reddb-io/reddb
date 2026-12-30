@@ -690,7 +690,7 @@ mod tests {
 
     #[test]
     fn wave_4b_virtual_generated_columns_pure_functions_and_alter_add() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE v_orders (\
                 id UUID DEFAULT uuidv7() PRIMARY KEY, \

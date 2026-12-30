@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn config_snapshot_keeps_bare_and_namespaced_aliases_for_canonical_keys() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
-        let runtime = super::super::RedDBRuntime::in_memory().expect("");
+        let runtime = super::super::RedDBRuntime::mem();
         let store = runtime.db().store();
         let manager = store.get_or_create_collection("red.config");
         for (id, key, value, tombstone) in [

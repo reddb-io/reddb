@@ -173,9 +173,7 @@ impl ExplicitBucketHistogram {
     }
 
     pub fn observe(&mut self, value: f64) -> Result<(), HistogramError> {
-        if !value.is_finite() {
-            return Err(HistogramError::NonFiniteObservation);
-        }
+        crate::bail_if!(!value.is_finite(), HistogramError::NonFiniteObservation);
         let value = normalize_zero(value);
         let bucket_index = self.bounds.partition_point(|&bound| bound < value);
         assert!(
@@ -190,9 +188,7 @@ impl ExplicitBucketHistogram {
             .checked_add(1)
             .ok_or(HistogramError::CountOverflow)?;
         let next_sum = normalize_zero(self.sum + value);
-        if !next_sum.is_finite() {
-            return Err(HistogramError::NonFiniteSum);
-        }
+        crate::bail_if!(!next_sum.is_finite(), HistogramError::NonFiniteSum);
 
         self.bucket_counts[bucket_index] = next_bucket;
         self.total_count = next_total;
@@ -232,9 +228,7 @@ impl ExplicitBucketHistogram {
             .checked_add(other.total_count)
             .ok_or(HistogramError::CountOverflow)?;
         let next_sum = normalize_zero(self.sum + other.sum);
-        if !next_sum.is_finite() {
-            return Err(HistogramError::NonFiniteSum);
-        }
+        crate::bail_if!(!next_sum.is_finite(), HistogramError::NonFiniteSum);
 
         let mut merged_counts = Vec::with_capacity(self.bucket_counts.len());
         for (&lhs, &rhs) in self.bucket_counts.iter().zip(other.bucket_counts.iter()) {
@@ -272,9 +266,10 @@ impl ExplicitBucketHistogram {
     }
 
     pub fn quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
-        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
-            return Err(HistogramError::InvalidQuantile { quantile: q });
-        }
+        crate::bail_if!(
+            !q.is_finite() || !(0.0..=1.0).contains(&q),
+            HistogramError::InvalidQuantile { quantile: q }
+        );
         if self.total_count == 0 {
             return Ok(None);
         }
@@ -394,9 +389,7 @@ impl ExplicitBucketHistogram {
                 .ok_or(HistogramError::CorruptCounts)?;
             bucket_counts.push(count);
         }
-        if summed_count != total_count {
-            return Err(HistogramError::CorruptCounts);
-        }
+        crate::bail_if!(summed_count != total_count, HistogramError::CorruptCounts);
         validate_min_max_against_buckets(&bounds, &bucket_counts, min, max)?;
 
         let histogram = Self {
@@ -542,13 +535,12 @@ impl RegionalAggregateMerge {
         status: RegionalTelemetryStatus,
     ) -> Result<(), HistogramError> {
         let region_id = region_id.into();
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.region_id == region_id)
-        {
-            return Err(HistogramError::DuplicateRegion { region_id });
-        }
+        crate::bail_if!(
+            self.entries
+                .iter()
+                .any(|entry| entry.region_id == region_id),
+            HistogramError::DuplicateRegion { region_id }
+        );
 
         match status {
             RegionalTelemetryStatus::Present(histogram) => {
@@ -632,9 +624,10 @@ impl RegionalAggregateMerge {
     }
 
     pub fn fleet_quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
-        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
-            return Err(HistogramError::InvalidQuantile { quantile: q });
-        }
+        crate::bail_if!(
+            !q.is_finite() || !(0.0..=1.0).contains(&q),
+            HistogramError::InvalidQuantile { quantile: q }
+        );
         match &self.merged {
             Some(histogram) => histogram.quantile(q),
             None => Ok(None),
@@ -651,70 +644,70 @@ fn normalize_zero(value: f64) -> f64 {
 }
 
 fn validate_and_normalize_bounds(bounds: Vec<f64>) -> Result<Vec<f64>, HistogramError> {
-    if bounds.is_empty() {
-        return Err(HistogramError::EmptyBounds);
-    }
-    if bounds.len() > HISTOGRAM_BUCKETS_MAX {
-        return Err(HistogramError::TooManyBuckets {
+    crate::bail_if!(bounds.is_empty(), HistogramError::EmptyBounds);
+    crate::bail_if!(
+        bounds.len() > HISTOGRAM_BUCKETS_MAX,
+        HistogramError::TooManyBuckets {
             count: bounds.len(),
             max_buckets: HISTOGRAM_BUCKETS_MAX,
-        });
-    }
+        }
+    );
     let mut normalized = Vec::with_capacity(bounds.len());
     for (index, bound) in bounds.into_iter().enumerate() {
-        if !bound.is_finite() {
-            return Err(HistogramError::NonFiniteBound { index });
-        }
+        crate::bail_if!(!bound.is_finite(), HistogramError::NonFiniteBound { index });
         let clean = normalize_zero(bound);
-        if normalized.last().is_some_and(|&prev| clean <= prev) {
-            return Err(HistogramError::UnsortedOrDuplicateBound { index });
-        }
+        crate::bail_if!(
+            normalized.last().is_some_and(|&prev| clean <= prev),
+            HistogramError::UnsortedOrDuplicateBound { index }
+        );
         normalized.push(clean);
     }
     Ok(normalized)
 }
 
 fn check_bounds_compatible(left: &[f64], right: &[f64]) -> Result<(), HistogramError> {
-    if left.len() != right.len() {
-        return Err(HistogramError::IncompatibleSchema {
+    crate::bail_if!(
+        left.len() != right.len(),
+        HistogramError::IncompatibleSchema {
             left_len: left.len(),
             right_len: right.len(),
             mismatch_index: None,
-        });
-    }
+        }
+    );
     for (index, (&lhs, &rhs)) in left.iter().zip(right.iter()).enumerate() {
-        if lhs.to_bits() != rhs.to_bits() {
-            return Err(HistogramError::IncompatibleSchema {
+        crate::bail_if!(
+            lhs.to_bits() != rhs.to_bits(),
+            HistogramError::IncompatibleSchema {
                 left_len: left.len(),
                 right_len: right.len(),
                 mismatch_index: Some(index),
-            });
-        }
+            }
+        );
     }
     Ok(())
 }
 
 fn decode_binary_header(bytes: &[u8]) -> Result<(usize, bool), HistogramError> {
-    if bytes.len() < 4 {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if &bytes[0..4] != HISTOGRAM_BINARY_MAGIC {
-        return Err(HistogramError::InvalidMagic);
-    }
-    if bytes.len() < 5 {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if bytes[4] != HISTOGRAM_BINARY_VERSION {
-        return Err(HistogramError::UnsupportedVersion);
-    }
-    if bytes.len() < HISTOGRAM_BINARY_HEADER_BYTES {
-        return Err(HistogramError::TruncatedBinary);
-    }
+    crate::bail_if!(bytes.len() < 4, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        &bytes[0..4] != HISTOGRAM_BINARY_MAGIC,
+        HistogramError::InvalidMagic
+    );
+    crate::bail_if!(bytes.len() < 5, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        bytes[4] != HISTOGRAM_BINARY_VERSION,
+        HistogramError::UnsupportedVersion
+    );
+    crate::bail_if!(
+        bytes.len() < HISTOGRAM_BINARY_HEADER_BYTES,
+        HistogramError::TruncatedBinary
+    );
 
     let flags = bytes[5];
-    if (flags & !FLAG_HAS_MIN_MAX) != 0 {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        (flags & !FLAG_HAS_MIN_MAX) != 0,
+        HistogramError::CorruptSummary
+    );
     let has_min_max = (flags & FLAG_HAS_MIN_MAX) != 0;
 
     let bounds_count_u32 = read_u32_le(bytes, 6)?;
@@ -723,25 +716,23 @@ fn decode_binary_header(bytes: &[u8]) -> Result<(usize, bool), HistogramError> {
             count: usize::MAX,
             max_buckets: HISTOGRAM_BUCKETS_MAX,
         })?;
-    if bounds_count == 0 {
-        return Err(HistogramError::EmptyBounds);
-    }
-    if bounds_count > HISTOGRAM_BUCKETS_MAX {
-        return Err(HistogramError::TooManyBuckets {
+    crate::bail_if!(bounds_count == 0, HistogramError::EmptyBounds);
+    crate::bail_if!(
+        bounds_count > HISTOGRAM_BUCKETS_MAX,
+        HistogramError::TooManyBuckets {
             count: bounds_count,
             max_buckets: HISTOGRAM_BUCKETS_MAX,
-        });
-    }
+        }
+    );
 
     let expected_len = HISTOGRAM_BINARY_HEADER_BYTES
         .checked_add((bounds_count + bounds_count + 1) * 8)
         .ok_or(HistogramError::TruncatedBinary)?;
-    if bytes.len() < expected_len {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if bytes.len() > expected_len {
-        return Err(HistogramError::TrailingBinaryBytes);
-    }
+    crate::bail_if!(bytes.len() < expected_len, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        bytes.len() > expected_len,
+        HistogramError::TrailingBinaryBytes
+    );
     Ok((bounds_count, has_min_max))
 }
 
@@ -752,25 +743,24 @@ fn validate_decoded_summary(
     raw_min: f64,
     raw_max: f64,
 ) -> Result<(f64, Option<f64>, Option<f64>), HistogramError> {
-    if !raw_sum.is_finite() {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(!raw_sum.is_finite(), HistogramError::CorruptSummary);
     let sum = normalize_zero(raw_sum);
     if total_count == 0 {
-        if has_min_max
-            || sum != 0.0
-            || !raw_min.is_finite()
-            || raw_min != 0.0
-            || !raw_max.is_finite()
-            || raw_max != 0.0
-        {
-            return Err(HistogramError::CorruptSummary);
-        }
+        crate::bail_if!(
+            has_min_max
+                || sum != 0.0
+                || !raw_min.is_finite()
+                || raw_min != 0.0
+                || !raw_max.is_finite()
+                || raw_max != 0.0,
+            HistogramError::CorruptSummary
+        );
         return Ok((0.0, None, None));
     }
-    if !has_min_max || !raw_min.is_finite() || !raw_max.is_finite() || raw_min > raw_max {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        !has_min_max || !raw_min.is_finite() || !raw_max.is_finite() || raw_min > raw_max,
+        HistogramError::CorruptSummary
+    );
     Ok((
         sum,
         Some(normalize_zero(raw_min)),
@@ -796,18 +786,22 @@ fn validate_min_max_against_buckets(
         .rposition(|&count| count > 0)
         .ok_or(HistogramError::CorruptCounts)?;
 
-    if first_non_empty < bounds.len() && min_value > bounds[first_non_empty] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if first_non_empty > 0 && min_value <= bounds[first_non_empty - 1] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if last_non_empty > 0 && max_value <= bounds[last_non_empty - 1] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if last_non_empty < bounds.len() && max_value > bounds[last_non_empty] {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        first_non_empty < bounds.len() && min_value > bounds[first_non_empty],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        first_non_empty > 0 && min_value <= bounds[first_non_empty - 1],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        last_non_empty > 0 && max_value <= bounds[last_non_empty - 1],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        last_non_empty < bounds.len() && max_value > bounds[last_non_empty],
+        HistogramError::CorruptSummary
+    );
     Ok(())
 }
 
@@ -1145,12 +1139,12 @@ mod tests {
             all_missing.missing_regions(),
             &[
                 MissingRegion {
-                    region_id: "us-east-1".to_string(),
-                    reason: "wan partition".to_string(),
+                    region_id: "us-east-1".into(),
+                    reason: "wan partition".into(),
                 },
                 MissingRegion {
-                    region_id: "eu-west-1".to_string(),
-                    reason: "region timeout".to_string(),
+                    region_id: "eu-west-1".into(),
+                    reason: "region timeout".into(),
                 },
             ]
         );
@@ -1185,8 +1179,8 @@ mod tests {
         assert_eq!(
             fleet.missing_regions(),
             &[MissingRegion {
-                region_id: "ap-south-1".to_string(),
-                reason: "disconnected".to_string(),
+                region_id: "ap-south-1".into(),
+                reason: "disconnected".into(),
             }]
         );
         assert_eq!(fleet.entries().len(), 3);
@@ -1201,7 +1195,7 @@ mod tests {
         assert_eq!(
             fleet.add_present("us-east-1", dup_hist),
             Err(HistogramError::DuplicateRegion {
-                region_id: "us-east-1".to_string(),
+                region_id: "us-east-1".into(),
             })
         );
         let incompatible = ExplicitBucketHistogram::new(vec![10.0, 20.0]).expect("");

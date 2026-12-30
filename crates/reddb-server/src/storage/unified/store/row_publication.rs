@@ -702,11 +702,10 @@ impl UnifiedStore {
                         .map(|update| (&update.collection, update.previous.id, Some(update))),
                 )
             {
-                if !deleted_ids.insert((collection.as_str(), id)) {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "overlapping row publications",
-                    )));
-                }
+                crate::bail_if!(
+                    !deleted_ids.insert((collection.as_str(), id)),
+                    StoreError::Io(std::io::Error::other("overlapping row publications",))
+                );
                 if transients.contains(&id) {
                     continue;
                 }
@@ -723,14 +722,14 @@ impl UnifiedStore {
                             (fetched.xmin, fetched.xmax, fetched.logical_id())
                         }
                     };
-                    if cur_xmin != update.previous.xmin
-                        || cur_xmax != update.previous_xmax
-                        || cur_logical != update.previous.logical_id()
-                    {
-                        return Err(StoreError::Io(std::io::Error::other(
+                    crate::bail_if!(
+                        cur_xmin != update.previous.xmin
+                            || cur_xmax != update.previous_xmax
+                            || cur_logical != update.previous.logical_id(),
+                        StoreError::Io(std::io::Error::other(
                             "serialization conflict: row changed before grouped update publication",
-                        )));
-                    }
+                        ))
+                    );
                     let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
                     let mut preimage = update.previous.clone();
                     preimage.set_xmax(update.previous_xmax);

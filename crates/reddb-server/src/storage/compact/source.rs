@@ -275,13 +275,11 @@ impl Source {
                 Err(_) if self.is_empty(id)? => Some(PageType::Free),
                 Err(_) => None,
             };
-            if !kind.is_some_and(&left_out) {
-                return Err(format!(
+            crate::bail_if!(!kind.is_some_and(&left_out), format!(
                     "unclassified source pages require separate recovery verification: page {id}, {}",
                     kind.map_or_else(|| "damaged".into(), |kind| format!("{kind:?}"))
                 )
                 .into());
-            }
             lost += 1;
         }
         Ok(lost)

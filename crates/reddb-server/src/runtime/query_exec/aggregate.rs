@@ -138,7 +138,7 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
         record: &UnifiedRecord,
     ) -> RedDBResult<Value> {
         let projection = lower_expr_to_projection(expr)
-            .ok_or_else(|| RedDBError::Query("unsupported computed aggregate expression".into()))?;
+            .ok_or_else(|| RedDBError::query("unsupported computed aggregate expression"))?;
         Ok(
             try_eval_projection_value_with_db(Some(self.db), &projection, record)?
                 .unwrap_or(Value::Null),
@@ -501,9 +501,8 @@ pub(super) fn aggregate_collection(
     exists: Option<&ExistsEvaluator<'_>>,
     group_limit: Option<(&'static str, usize)>,
 ) -> RedDBResult<UnifiedResult> {
-    aggregate_rows(db, query, None, exists, group_limit)?.ok_or_else(|| {
-        RedDBError::Internal("an aggregate over the collection has no result".into())
-    })
+    aggregate_rows(db, query, None, exists, group_limit)?
+        .ok_or_else(|| RedDBError::internal("an aggregate over the collection has no result"))
 }
 
 pub(super) fn aggregate_materialized_records(
@@ -521,7 +520,7 @@ pub(super) fn aggregate_materialized_records(
         .map_err(|message| RedDBError::Query(message.into()))?;
     let projections = effective_table_projections(query);
     let slots = CompiledAggPlan::compile(&runtime_plan.aggregate_projections)
-        .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+        .ok_or_else(|| RedDBError::query("aggregate projection exceeds nesting limit"))?;
     let mut groups = std::collections::HashMap::new();
     let table = Some(query.table.as_str());
     let alias = query.alias.as_deref().or(table);
@@ -869,7 +868,7 @@ fn aggregate_rows(
             })
             .collect();
     let agg_plan = CompiledAggPlan::compile(all_aggregate_projections)
-        .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
+        .ok_or_else(|| RedDBError::query("aggregate projection exceeds nesting limit"))?;
     let aggregate_filters: Vec<_> = all_aggregate_projections
         .iter()
         .map(|projection| match projection {
@@ -1176,9 +1175,10 @@ fn aggregate_rows(
                         ),
                     };
                     let tags = dictionary.get(&id).ok_or_else(|| {
-                        RedDBError::Internal(format!(
+                        crate::err!(
+                            Internal,
                             "the tags of series {id} in '{table_name}' are missing"
-                        ))
+                        )
                     })?;
                     if let EntityData::TimeSeries(point) = &mut row.to_mut().data {
                         point.tags.clone_from(tags);
@@ -1378,9 +1378,8 @@ fn aggregate_rows(
                 continue;
             }
 
-            let slot = match agg_plan.proj_slots.get(proj_idx) {
-                Some(s) => s,
-                None => continue,
+            let Some(slot) = agg_plan.proj_slots.get(proj_idx) else {
+                continue;
             };
             if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
                 continue;
@@ -1721,9 +1720,8 @@ fn aggregate_rows(
                                         if span_idx == 0 && res_idx == 0 {
                                             return Ok(false);
                                         }
-                                        cb_err = Some(RedDBError::Internal(
-                                            "hypertable block cursor unavailable mid-scan"
-                                                .to_string(),
+                                        cb_err = Some(RedDBError::internal(
+                                            "hypertable block cursor unavailable mid-scan",
                                         ));
                                         return Ok(false);
                                     };
@@ -2052,19 +2050,19 @@ fn aggregate_rows(
     if spill_agg.in_memory_groups() == 0 && spill_agg.spilled_batch_count() == 0 {
         results.extend(groups.values().map(AggregateGroup::as_ref))?;
     } else if sensitive_query {
-        return Err(RedDBError::Query(
-            "secret aggregation exceeded its in-memory group limit".into(),
+        return Err(RedDBError::query(
+            "secret aggregation exceeded its in-memory group limit",
         ));
     } else {
         for (key, state) in groups {
             spill_agg
                 .accumulate(key, state)
-                .map_err(|e| RedDBError::Query(format!("agg spill flush: {e}")))?;
+                .map_err(|e| crate::err!(Query, "agg spill flush: {e}"))?;
         }
         spill_agg.try_drain_partitions(
             max_groups,
             |partition| results.extend(partition.values().map(AggregateGroup::as_ref)),
-            |e| RedDBError::Query(format!("agg spill drain: {e}")),
+            |e| crate::err!(Query, "agg spill drain: {e}"),
         )?;
     }
     results.finish().map(Some)
@@ -2237,9 +2235,7 @@ fn validate_h3_resolution_value(function_name: &str, resolution: i64) -> RedDBRe
     if crate::geo::h3::valid_resolution(resolution).is_some() {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
-        "{function_name} H3 resolution {resolution} is invalid; expected H3 resolution in range 0..=15"
-    )))
+    Err(crate::err!(Query, "{function_name} H3 resolution {resolution} is invalid; expected H3 resolution in range 0..=15"))
 }
 
 struct NestedField {
@@ -2613,12 +2609,13 @@ mod agg_spill_codec {
                             format!("spill decode: {error}"),
                         )
                     })?;
-                if consumed != buf.len() {
-                    return Err(std::io::Error::new(
+                crate::bail_if!(
+                    consumed != buf.len(),
+                    std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "spill canonical value has trailing bytes",
-                    ));
-                }
+                    )
+                );
                 budget.charge_bytes(
                     before
                         .checked_sub(remaining)
@@ -3228,14 +3225,15 @@ mod agg_spill_codec {
             let mut set = BTreeSet::new();
             for _ in 0..size {
                 let key = r_canonical_key(r, budget)?;
-                if !matches!(
-                    key,
-                    CanonicalKey::Signed(Integer | Decimal, _)
-                        | CanonicalKey::Unsigned(UnsignedInteger, _)
-                        | CanonicalKey::Float(_)
-                ) {
-                    return Err(SpillError::Codec("invalid SUM DISTINCT spill key".into()));
-                }
+                crate::bail_if!(
+                    !matches!(
+                        key,
+                        CanonicalKey::Signed(Integer | Decimal, _)
+                            | CanonicalKey::Unsigned(UnsignedInteger, _)
+                            | CanonicalKey::Float(_)
+                    ),
+                    SpillError::Codec("invalid SUM DISTINCT spill key".into())
+                );
                 set.insert(key);
             }
             sets.push(set);
@@ -7735,7 +7733,7 @@ mod parallel_group_by_tests {
     use std::collections::HashMap;
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn seed_cities(rt: &RedDBRuntime, total: usize, cities: &[&str]) {
@@ -8283,7 +8281,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn filtered_group_by_in_memory_matches_the_full_reader() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         seed_filtered_group_by(&rt, 3_000);
         for condition in FILTERED_GROUP_BY_CONDITIONS {
             assert_filtered_group_by(&rt, "in memory", condition, 1);
@@ -8332,9 +8330,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn filtered_group_by_shares_the_cache_of_the_plain_one() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("shared-projection.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("shared-projection.rdb");
         seed_filtered_group_by(&rt, 5_000);
         rt.checkpoint().unwrap();
         let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
@@ -8355,7 +8351,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn other_conditions_keep_the_full_reader() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         seed_filtered_group_by(&rt, 2_000);
         for condition in [
             "name = 'n1'",
@@ -8372,16 +8368,12 @@ mod parallel_group_by_tests {
 
     #[test]
     fn connections_build_a_projection_once() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("one-build.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("one-build.rdb");
         seed_filtered_group_by(&rt, 17_000);
         rt.checkpoint().unwrap();
         let sql = "SELECT grp, COUNT(*) AS cnt FROM sales WHERE amount >= 30 GROUP BY grp";
         let count = |rt: &RedDBRuntime| -> i64 {
-            rt.exec(sql)
-                .result
-                .records
+            rt.rows(sql)
                 .iter()
                 .map(|record| match record.get("cnt") {
                     Some(reddb_types::Value::Integer(n)) => *n,
@@ -8410,9 +8402,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn cached_numbers_keep_their_value_and_type() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("typed-projection.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("typed-projection.rdb");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE typed (id INT PRIMARY KEY, grp TEXT, price FLOAT, big BIGINT)");
         for start in (0..3_000i64).step_by(1000) {
@@ -8468,9 +8458,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn a_projection_that_cannot_be_built_is_not_tried_on_every_query() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("failing-projection.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("failing-projection.rdb");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE prices (id INT PRIMARY KEY, grp INT, price DECIMAL)");
         for start in (0..2_000i64).step_by(1000) {
@@ -8556,9 +8544,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn one_unusual_row_in_a_block_keeps_totals_exact() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("one-unusual-row.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("one-unusual-row.rdb");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         for odd in [0, 700, 1_023, 1_024, 2_499] {
             assert_totals_from_rows(&rt, "INT", "BIGINT", odd);
@@ -8573,9 +8559,7 @@ mod parallel_group_by_tests {
     fn cached_totals_stay_constant_beside_writers() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("beside-writers.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("beside-writers.rdb");
         seed_filtered_group_by(&rt, 12_000);
         rt.checkpoint().unwrap();
         let ask = || {
@@ -8693,9 +8677,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn a_new_schema_replaces_the_cached_projections() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("new-schema.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("new-schema.rdb");
         seed_filtered_group_by(&rt, 5_000);
         rt.checkpoint().unwrap();
         let mut answers = Vec::new();
@@ -8713,9 +8695,7 @@ mod parallel_group_by_tests {
 
     #[test]
     fn a_change_during_a_repair_shows_in_the_next_query() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("change-during-repair.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("change-during-repair.rdb");
         seed_filtered_group_by(&rt, 12_000);
         run_sql(&rt, "UPDATE sales SET amount = 1000 WHERE id IN (1, 2, 14)");
         rt.checkpoint().unwrap();
@@ -8814,9 +8794,7 @@ mod parallel_group_by_tests {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::time::{Duration, Instant};
 
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("cache-beside-writers.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("cache-beside-writers.rdb");
         seed_filtered_group_by(&rt, 2_000);
         run_sql(&rt, "UPDATE sales SET grp = 1, amount = 100 WHERE id < 100");
         run_sql(
@@ -9093,7 +9071,7 @@ mod aggregate_numeric_route_parity_tests {
 
     #[test]
     fn count_hydrates_interned_timeseries_tags() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TIMESERIES latency");
         let points = (0..12)
             .map(|i| {
@@ -9446,7 +9424,7 @@ mod materialization_limit_tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn seed_distinct(rt: &RedDBRuntime, distinct: usize) {
@@ -9913,7 +9891,7 @@ mod streaming_group_memory_tests {
 
     #[test]
     fn grouped_sql_shares_output_schema_and_preserves_nullable_slots() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
             "CREATE TABLE events (g INTEGER, v INTEGER)",
@@ -9970,7 +9948,7 @@ mod streaming_group_memory_tests {
 
     #[test]
     fn aggregate_output_keeps_last_value_for_colliding_column_names() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             r#"CREATE TABLE events ("COUNT(*)" INTEGER)"#,
             r#"INSERT INTO events ("COUNT(*)") VALUES (7), (7)"#,
@@ -10013,7 +9991,7 @@ mod streaming_group_memory_tests {
 
     #[test]
     fn group_by_rejects_next_group_before_scanning_remaining_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE grouped_many (cohort INTEGER)");
         for id in 0..25 {
             runtime.exec(&format!("INSERT INTO grouped_many (cohort) VALUES ({id})"));
@@ -10122,7 +10100,7 @@ mod dense_document_count_tests {
     }
 
     fn count(rt: &RedDBRuntime, sql: &str) -> i64 {
-        let rows = rt.exec(sql).result.records;
+        let rows = rt.rows(sql);
         let Some(Value::Integer(n)) = rows[0].get("n") else {
             panic!()
         };
@@ -10513,7 +10491,7 @@ mod indexed_aggregate_tests {
 
     #[test]
     fn a_proven_integer_match_does_not_apply_to_the_next_row() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE ledger (bucket INT)");
         runtime.exec("INSERT INTO ledger (bucket) VALUES (7),(NULL),(7),(9),(NULL)");
         assert_eq!(count(&runtime, "bucket=7"), 2);
@@ -10552,7 +10530,7 @@ mod indexed_aggregate_tests {
 
     #[test]
     fn filtered_count_ignores_expired_and_deleted_matching_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE ledger (entry INT, bucket INT)",
             "INSERT INTO ledger (entry, bucket) VALUES (1,7),(2,7),(3,9)",
@@ -11181,9 +11159,9 @@ mod indexed_aggregate_tests {
             .expect("")
             .amount += 100;
         rows.push(Row {
-            id: "pending".to_string(),
+            id: "pending".into(),
             organization: "small",
-            occurred_at: "2026-11-05T13:00:00.000Z".to_string(),
+            occurred_at: "2026-11-05T13:00:00.000Z".into(),
             item: "ram",
             amount: 9,
         });
@@ -11212,7 +11190,7 @@ mod indexed_aggregate_tests {
 
     #[test]
     fn tier_b_approx_aggregates_compute_distinct_quantiles_and_top_k() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE req_logs (service TEXT, user_id TEXT, country TEXT, latency_ms DOUBLE)",
         );
@@ -11584,9 +11562,7 @@ mod indexed_aggregate_tests {
             &[Value::Blob(mismatched.encode_binary())],
         )
         .expect("insert mismatched");
-        let mismatch_err = rt
-            .execute_query("SELECT HISTOGRAM_MERGE(hist) FROM regional_histograms")
-            .expect_err("mismatched bounds must fail closed");
+        let mismatch_err = rt.exec_err("SELECT HISTOGRAM_MERGE(hist) FROM regional_histograms");
         assert!(
             mismatch_err
                 .to_string()
@@ -13431,7 +13407,7 @@ mod b111_single_seg_group_by_tests {
     use reddb_types::Value;
 
     fn mk_runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.hardware_governor().stay_balanced_for_test();
         runtime
     }

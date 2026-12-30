@@ -166,9 +166,7 @@ impl MmapFile {
         let fd = file.as_raw_fd();
         let ptr = unsafe { linux_mmap(ptr::null_mut::<u8>(), len, PROT_READ, MAP_SHARED, fd, 0) };
 
-        if ptr == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        crate::bail_if!(ptr == MAP_FAILED, io::Error::last_os_error());
 
         Ok(Self {
             ptr: ptr as *mut u8,
@@ -192,9 +190,7 @@ impl MmapFile {
             )
         };
 
-        if ptr == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        crate::bail_if!(ptr == MAP_FAILED, io::Error::last_os_error());
 
         Ok(Self {
             ptr: ptr as *mut u8,
@@ -209,22 +205,18 @@ impl MmapFile {
     }
 
     pub fn as_mut_slice(&mut self) -> io::Result<&mut [u8]> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
     }
 
     pub fn read_u32(&self, offset: usize) -> io::Result<u32> {
-        if offset + 4 > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Offset out of bounds",
-            ));
-        }
+        crate::bail_if!(
+            offset + 4 > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Offset out of bounds",)
+        );
 
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr.add(offset), 4) };
 
@@ -232,30 +224,24 @@ impl MmapFile {
     }
 
     pub fn read_bytes(&self, offset: usize, len: usize) -> io::Result<&[u8]> {
-        if offset + len > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Offset out of bounds",
-            ));
-        }
+        crate::bail_if!(
+            offset + len > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Offset out of bounds",)
+        );
 
         Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
     }
 
     pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
 
-        if offset + data.len() > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Write out of bounds",
-            ));
-        }
+        crate::bail_if!(
+            offset + data.len() > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Write out of bounds",)
+        );
 
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len());
@@ -266,31 +252,25 @@ impl MmapFile {
 
     pub fn read_struct<T: Copy>(&self, offset: usize) -> io::Result<&T> {
         let size = std::mem::size_of::<T>();
-        if offset + size > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Struct read out of bounds",
-            ));
-        }
+        crate::bail_if!(
+            offset + size > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Struct read out of bounds",)
+        );
 
         unsafe { Ok(&*(self.ptr.add(offset) as *const T)) }
     }
 
     pub fn read_struct_mut<T: Copy>(&mut self, offset: usize) -> io::Result<&mut T> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
 
         let size = std::mem::size_of::<T>();
-        if offset + size > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Struct read out of bounds",
-            ));
-        }
+        crate::bail_if!(
+            offset + size > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Struct read out of bounds",)
+        );
 
         unsafe { Ok(&mut *(self.ptr.add(offset) as *mut T)) }
     }
@@ -302,9 +282,7 @@ impl MmapFile {
 
         let result = unsafe { linux_msync(self.ptr, self.len, MS_SYNC) };
 
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::bail_if!(result < 0, io::Error::last_os_error());
 
         Ok(())
     }
@@ -316,9 +294,7 @@ impl MmapFile {
 
         let result = unsafe { linux_msync(self.ptr, self.len, MS_ASYNC) };
 
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::bail_if!(result < 0, io::Error::last_os_error());
 
         Ok(())
     }
@@ -334,9 +310,7 @@ impl MmapFile {
 
         let result = unsafe { linux_madvise(self.ptr, self.len, advice_flag) };
 
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::bail_if!(result < 0, io::Error::last_os_error());
 
         Ok(())
     }

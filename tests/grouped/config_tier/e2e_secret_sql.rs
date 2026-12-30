@@ -125,10 +125,7 @@ fn set_secret_persists_to_vault_and_show_masks_value() {
 
     assert!(auth.vault_kv_get("mycompany.stripe.key").is_none());
     assert_eq!(
-        rt.exec("VAULT REVEAL red.vault.mycompany.stripe.key")
-            .result
-            .records[0]
-            .get("value"),
+        rt.rows("VAULT REVEAL red.vault.mycompany.stripe.key")[0].get("value"),
         Some(&Value::text("sk_live"))
     );
     auth.vault_kv_try_set(
@@ -228,10 +225,7 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
         let auth = attach_vault(&rt, CLI_CERTIFICATE);
         assert!(auth.vault_kv_get("mycompany.payments.key").is_none());
         assert_eq!(
-            rt.exec("VAULT REVEAL red.vault.mycompany.payments.key")
-                .result
-                .records[0]
-                .get("value"),
+            rt.rows("VAULT REVEAL red.vault.mycompany.payments.key")[0].get("value"),
             Some(&Value::text("sk_cli_secret"))
         );
     }
@@ -276,10 +270,7 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
     let auth = attach_vault(&rt, CLI_CERTIFICATE);
     assert!(auth.vault_kv_get("mycompany.payments.key").is_none());
     assert_eq!(
-        rt.exec("VAULT REVEAL red.vault.mycompany.payments.key")
-            .result
-            .records[0]
-            .get("value"),
+        rt.rows("VAULT REVEAL red.vault.mycompany.payments.key")[0].get("value"),
         Some(&Value::text("sk_cli_secret"))
     );
     let config = rt.exec("SELECT $red.config.demo.enabled");

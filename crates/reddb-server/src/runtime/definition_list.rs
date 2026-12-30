@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn b358_an_unreadable_list_is_not_overwritten() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let broken = crate::serde_json::Value::String("[{\"path\": \"app.one\"".into());
         store.set_config_tree(METRICS, &broken);

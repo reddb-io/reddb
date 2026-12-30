@@ -492,7 +492,7 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
             })
             .expect("")
         };
-        let read = |rt: &RedDBRuntime, sql: &str| rt.exec(sql).result.records;
+        let read = |rt: &RedDBRuntime, sql: &str| rt.rows(sql);
         set_current_connection_id(9001);
         let (base, source, target, merged);
         {

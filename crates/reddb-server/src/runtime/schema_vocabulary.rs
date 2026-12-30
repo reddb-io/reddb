@@ -57,9 +57,8 @@ impl SchemaVocabulary {
     }
 
     pub fn lookup(&self, token: &str) -> &[VocabHit] {
-        let key = match normalise(token) {
-            Some(k) => k,
-            None => return &[],
+        let Some(key) = normalise(token) else {
+            return &[];
         };
         self.inverted.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -134,7 +133,7 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: None,
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
@@ -146,7 +145,7 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: Some(column.clone()),
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
@@ -195,7 +194,7 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: None,
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
@@ -525,7 +524,7 @@ mod tests {
         vocab.on_ddl(create_event("orders", &["id"]));
         assert!(!vocab.lookup("users").is_empty());
         vocab.on_ddl(DdlEvent::DropCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
         });
         assert!(vocab.lookup("users").is_empty());
         assert!(vocab.lookup("email").is_empty());
@@ -539,7 +538,7 @@ mod tests {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["id", "email"]));
         vocab.on_ddl(DdlEvent::AlterCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
             columns: vec!["id".to_string(), "username".to_string()],
             type_tags: Vec::new(),
             description: None,
@@ -555,8 +554,8 @@ mod tests {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["email"]));
         vocab.on_ddl(DdlEvent::CreateIndex {
-            collection: "users".to_string(),
-            index: "idx_users_email".to_string(),
+            collection: "users".into(),
+            index: "idx_users_email".into(),
             columns: vec!["email".to_string()],
         });
         let idx_hits = vocab.lookup("idx_users_email");
@@ -567,8 +566,8 @@ mod tests {
             .map(|t| t.starts_with("index:"))
             .unwrap_or(false));
         vocab.on_ddl(DdlEvent::DropIndex {
-            collection: "users".to_string(),
-            index: "idx_users_email".to_string(),
+            collection: "users".into(),
+            index: "idx_users_email".into(),
         });
         assert!(vocab.lookup("idx_users_email").is_empty());
     }
@@ -578,15 +577,15 @@ mod tests {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["id"]));
         vocab.on_ddl(DdlEvent::CreatePolicy {
-            collection: "users".to_string(),
-            policy: "tenant_isolation".to_string(),
+            collection: "users".into(),
+            policy: "tenant_isolation".into(),
         });
         let hits = vocab.lookup("tenant_isolation");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].collection, "users");
         vocab.on_ddl(DdlEvent::DropPolicy {
-            collection: "users".to_string(),
-            policy: "tenant_isolation".to_string(),
+            collection: "users".into(),
+            policy: "tenant_isolation".into(),
         });
         assert!(vocab.lookup("tenant_isolation").is_empty());
     }
@@ -595,7 +594,7 @@ mod tests {
     fn type_tags_resolve_doc_shape_discriminators() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(DdlEvent::CreateCollection {
-            collection: "events".to_string(),
+            collection: "events".into(),
             columns: vec!["id".to_string(), "type".to_string()],
             type_tags: vec!["payment".to_string(), "refund".to_string()],
             description: None,
@@ -610,10 +609,10 @@ mod tests {
     fn description_words_resolve_to_collection() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(DdlEvent::CreateCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
             columns: vec!["id".to_string()],
             type_tags: Vec::new(),
-            description: Some("Customer accounts and sign-in info".to_string()),
+            description: Some("Customer accounts and sign-in info".into()),
         });
         let hits = vocab.lookup("customer");
         assert_eq!(hits.len(), 1);
@@ -624,7 +623,7 @@ mod tests {
     fn replacing_descriptions_removes_old_words_and_indexes_column_words() {
         let mut vocabulary = SchemaVocabulary::new();
         vocabulary.on_ddl(DdlEvent::CreateCollection {
-            collection: "readings".to_string(),
+            collection: "readings".into(),
             columns: vec!["email".to_string()],
             type_tags: Vec::new(),
             description: None,

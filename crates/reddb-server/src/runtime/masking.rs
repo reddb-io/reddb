@@ -872,7 +872,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::runtime) fn setup_auth_runtime() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);

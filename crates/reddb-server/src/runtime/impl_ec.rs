@@ -173,10 +173,11 @@ impl RedDBRuntime {
         if config.mode == EcMode::Sync {
             let result = self.consolidate_counter(&config, Some(target_id))?;
             if let Some(error) = result.error {
-                return Err(RedDBError::Internal(format!(
+                crate::bail!(
+                    Internal,
                     "the amount is saved as transaction {} but not applied yet: {error}",
                     id.raw()
-                )));
+                );
             }
         }
 
@@ -205,7 +206,7 @@ impl RedDBRuntime {
         let [marker, balance]: [ChangeRecord; 2] = self
             .counter_records(&preview)?
             .try_into()
-            .map_err(|_| RedDBError::Internal("invalid counter preview".into()))?;
+            .map_err(|_| RedDBError::internal("invalid counter preview"))?;
         let revision = LogRevision::read(store, manager);
         let mut cacheable = marker.publication.is_none();
         let cached = self
@@ -248,14 +249,9 @@ impl RedDBRuntime {
             group
         };
         group.add(update_bytes(marker));
-        if group.count >= MAX_PENDING_RECORDS
+        crate::bail_if!(group.count >= MAX_PENDING_RECORDS
             || group.bytes.saturating_add(update_bytes(balance))
-                > super::queue_records::transaction_byte_limit()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "counter amount not saved: the pending group would exceed the replication transaction limit".into(),
-            ));
-        }
+                > super::queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
         Ok(group)
     }
 
@@ -326,11 +322,10 @@ impl RedDBRuntime {
     }
 
     fn check_counter_publication(&self) -> RedDBResult<()> {
-        if self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "counter writes require an independent publication".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
+            RedDBError::invalid_op("counter writes require an independent publication")
+        );
         Ok(())
     }
 
@@ -360,11 +355,10 @@ impl RedDBRuntime {
     fn publish_counter_rows(&self, store: &UnifiedStore, rows: RowPublication) -> RedDBResult<u64> {
         let count = rows.inserts.len() + rows.replacements.len();
         let statement = self.statement_records(count);
-        if statement.is_none() && self.primary_replication().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot publish counter rows without replication records".into(),
-            ));
-        }
+        crate::bail_if!(
+            statement.is_none() && self.primary_replication().is_some(),
+            RedDBError::invalid_op("cannot publish counter rows without replication records")
+        );
         let mut changes = Vec::with_capacity(count);
         for (operation, items) in [
             (ChangeOperation::Insert, &rows.inserts),
@@ -377,11 +371,7 @@ impl RedDBRuntime {
         let mut last_lsn = 0;
         if statement.is_some() {
             let records = super::queue_records::join(self.counter_records(&rows)?);
-            if records.len() != 1 {
-                return Err(RedDBError::InvalidOperation(
-                    "counter consolidation exceeds the replication transaction limit. Amounts remain pending".into(),
-                ));
-            }
+            crate::bail_if!(records.len() != 1, RedDBError::invalid_op("counter consolidation exceeds the replication transaction limit. Amounts remain pending"));
             store.publish_rows_with_outbox(rows, |actions| {
                 last_lsn = UnifiedStore::without_deferred_fsyncs(|| {
                     let logged = self.log_rows_and_records(actions, records, 0)?;

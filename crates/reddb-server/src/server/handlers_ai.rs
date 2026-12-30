@@ -1421,9 +1421,10 @@ impl RedDBServer {
         max_inputs: usize,
     ) -> Result<Vec<AiEmbeddingInputItem>, String> {
         if let Some(source_query) = json_string_field(payload, "source_query") {
-            if source_query.trim().is_empty() {
-                return Err("field 'source_query' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                source_query.trim().is_empty(),
+                "field 'source_query' cannot be empty".to_string()
+            );
             let source_mode = parse_source_mode(payload)?;
             return self.collect_embedding_inputs_from_query_source(
                 &source_query,
@@ -1439,30 +1440,28 @@ impl RedDBServer {
                 let Some(text) = value.as_str() else {
                     return Err(format!("field 'inputs[{index}]' must be a string"));
                 };
-                if text.trim().is_empty() {
-                    return Err(format!("field 'inputs[{index}]' cannot be empty"));
-                }
+                crate::bail_if!(
+                    text.trim().is_empty(),
+                    format!("field 'inputs[{index}]' cannot be empty")
+                );
                 out.push(AiEmbeddingInputItem {
                     text: text.to_string(),
                     source_row: None,
                 });
             }
-            if out.is_empty() {
-                return Err("field 'inputs' cannot be empty".to_string());
-            }
-            if out.len() > max_inputs {
-                return Err(format!(
-                    "too many inputs: {} (max_inputs = {max_inputs})",
-                    out.len()
-                ));
-            }
+            crate::bail_if!(out.is_empty(), "field 'inputs' cannot be empty".to_string());
+            crate::bail_if!(
+                out.len() > max_inputs,
+                format!("too many inputs: {} (max_inputs = {max_inputs})", out.len())
+            );
             return Ok(out);
         }
 
         if let Some(input) = json_string_field(payload, "input") {
-            if input.trim().is_empty() {
-                return Err("field 'input' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                input.trim().is_empty(),
+                "field 'input' cannot be empty".to_string()
+            );
             return Ok(vec![AiEmbeddingInputItem {
                 text: input,
                 source_row: None,
@@ -1489,9 +1488,10 @@ impl RedDBServer {
                 let source_field = json_string_field(payload, "source_field").ok_or_else(|| {
                     "field 'source_field' is required when source_mode='row'".to_string()
                 })?;
-                if source_field.trim().is_empty() {
-                    return Err("field 'source_field' cannot be empty".to_string());
-                }
+                crate::bail_if!(
+                    source_field.trim().is_empty(),
+                    "field 'source_field' cannot be empty".to_string()
+                );
                 let source_collection = json_string_field(payload, "source_collection")
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty());
@@ -1514,11 +1514,9 @@ impl RedDBServer {
                         text,
                         source_row: embedding_source_row_ref(record, source_collection.as_deref()),
                     });
-                    if out.len() > max_inputs {
-                        return Err(format!(
+                    crate::bail_if!(out.len() > max_inputs, format!(
                             "source_query produced more than max_inputs ({max_inputs}); add LIMIT or increase max_inputs"
                         ));
-                    }
                 }
                 Ok(out)
             }
@@ -1540,9 +1538,10 @@ impl RedDBServer {
         max_prompts: usize,
     ) -> Result<Vec<String>, String> {
         if let Some(source_query) = json_string_field(payload, "source_query") {
-            if source_query.trim().is_empty() {
-                return Err("field 'source_query' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                source_query.trim().is_empty(),
+                "field 'source_query' cannot be empty".to_string()
+            );
             let source_mode = parse_source_mode(payload)?;
             return self.collect_prompts_from_query_source(
                 &source_query,
@@ -1558,27 +1557,31 @@ impl RedDBServer {
                 let Some(text) = value.as_str() else {
                     return Err(format!("field 'prompts[{index}]' must be a string"));
                 };
-                if text.trim().is_empty() {
-                    return Err(format!("field 'prompts[{index}]' cannot be empty"));
-                }
+                crate::bail_if!(
+                    text.trim().is_empty(),
+                    format!("field 'prompts[{index}]' cannot be empty")
+                );
                 out.push(text.to_string());
             }
-            if out.is_empty() {
-                return Err("field 'prompts' cannot be empty".to_string());
-            }
-            if out.len() > max_prompts {
-                return Err(format!(
+            crate::bail_if!(
+                out.is_empty(),
+                "field 'prompts' cannot be empty".to_string()
+            );
+            crate::bail_if!(
+                out.len() > max_prompts,
+                format!(
                     "too many prompts: {} (max_prompts = {max_prompts})",
                     out.len()
-                ));
-            }
+                )
+            );
             return Ok(out);
         }
 
         if let Some(prompt) = json_string_field(payload, "prompt") {
-            if prompt.trim().is_empty() {
-                return Err("field 'prompt' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                prompt.trim().is_empty(),
+                "field 'prompt' cannot be empty".to_string()
+            );
             return Ok(vec![prompt]);
         }
 
@@ -1604,12 +1607,11 @@ impl RedDBServer {
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty());
 
-                if prompt_template.is_none() && source_field.is_none() {
-                    return Err(
-                        "for source_mode='row', provide either 'prompt_template' or 'source_field'"
-                            .to_string(),
-                    );
-                }
+                crate::bail_if!(
+                    prompt_template.is_none() && source_field.is_none(),
+                    "for source_mode='row', provide either 'prompt_template' or 'source_field'"
+                        .to_string()
+                );
 
                 let mut out = Vec::new();
                 for (index, record) in result.result.records.iter().enumerate() {
@@ -1639,16 +1641,15 @@ impl RedDBServer {
                     }
 
                     out.push(prompt);
-                    if out.len() > max_prompts {
-                        return Err(format!(
+                    crate::bail_if!(out.len() > max_prompts, format!(
                             "source_query produced more than max_prompts ({max_prompts}); add LIMIT or increase max_prompts"
                         ));
-                    }
                 }
 
-                if out.is_empty() {
-                    return Err("source_query produced no promptable rows".to_string());
-                }
+                crate::bail_if!(
+                    out.is_empty(),
+                    "source_query produced no promptable rows".to_string()
+                );
 
                 Ok(out)
             }
@@ -1667,9 +1668,10 @@ impl RedDBServer {
                     result_json
                 };
 
-                if prompt.trim().is_empty() {
-                    return Err("generated prompt is empty".to_string());
-                }
+                crate::bail_if!(
+                    prompt.trim().is_empty(),
+                    "generated prompt is empty".to_string()
+                );
 
                 Ok(vec![prompt])
             }
@@ -1903,13 +1905,14 @@ struct LocalAiModelSpec {
 impl LocalAiModelSpec {
     fn from_payload(payload: &JsonValue) -> Result<Self, String> {
         for field in AI_MODEL_REJECTED_PLAINTEXT_FIELDS {
-            if payload.get(field).is_some() {
-                return Err(format!(
+            crate::bail_if!(
+                payload.get(field).is_some(),
+                format!(
                     "field '{field}' is rejected: registered models must not store plaintext \
                      provider credentials. Use 'credential_alias' and store the secret in the \
                      vault at 'red.secret.ai.providers.{{provider}}.tokens.{{alias}}' instead."
-                ));
-            }
+                )
+            );
         }
 
         let name = json_string_field(payload, "name")
@@ -1922,11 +1925,9 @@ impl LocalAiModelSpec {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_PROVIDER_LOCAL.to_string());
-        if provider != AI_MODEL_PROVIDER_LOCAL {
-            return Err(format!(
+        crate::bail_if!(provider != AI_MODEL_PROVIDER_LOCAL, format!(
                 "field 'provider' must be '{AI_MODEL_PROVIDER_LOCAL}' for the local model catalog (got '{provider}'); other providers are not registered through this endpoint"
             ));
-        }
 
         let source = json_string_field(payload, "source")
             .map(|s| s.trim().to_string())
@@ -1934,9 +1935,10 @@ impl LocalAiModelSpec {
             .ok_or_else(|| {
                 "field 'source' is required and cannot be empty (e.g. HuggingFace repo id 'sentence-transformers/all-MiniLM-L6-v2')".to_string()
             })?;
-        if source.chars().any(|c| c.is_whitespace()) {
-            return Err("field 'source' must not contain whitespace".to_string());
-        }
+        crate::bail_if!(
+            source.chars().any(|c| c.is_whitespace()),
+            "field 'source' must not contain whitespace".to_string()
+        );
 
         let task = json_string_field(payload, "task")
             .map(|s| s.trim().to_ascii_lowercase())
@@ -1946,19 +1948,16 @@ impl LocalAiModelSpec {
                     "field 'task' is required; only '{AI_MODEL_TASK_EMBEDDING}' is supported in this slice"
                 )
             })?;
-        if matches!(
+        crate::bail_if!(matches!(
             task.as_str(),
             "prompt" | "generation" | "chat" | "completion"
-        ) {
-            return Err(format!(
+        ), format!(
                 "task '{task}' is out of scope: local prompt and generation are not supported; only '{AI_MODEL_TASK_EMBEDDING}' is supported"
             ));
-        }
-        if task != AI_MODEL_TASK_EMBEDDING {
-            return Err(format!(
-                "unsupported task '{task}'; only '{AI_MODEL_TASK_EMBEDDING}' is supported"
-            ));
-        }
+        crate::bail_if!(
+            task != AI_MODEL_TASK_EMBEDDING,
+            format!("unsupported task '{task}'; only '{AI_MODEL_TASK_EMBEDDING}' is supported")
+        );
 
         let revision = json_string_field(payload, "revision")
             .map(|s| s.trim().to_string())
@@ -1966,19 +1965,18 @@ impl LocalAiModelSpec {
             .ok_or_else(|| {
                 "field 'revision' is required and must be a pinned git revision or tag (no floating refs)".to_string()
             })?;
-        if revision.chars().any(|c| c.is_whitespace()) {
-            return Err("field 'revision' must not contain whitespace".to_string());
-        }
+        crate::bail_if!(
+            revision.chars().any(|c| c.is_whitespace()),
+            "field 'revision' must not contain whitespace".to_string()
+        );
 
         let engine = json_string_field(payload, "engine")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_ENGINE_CANDLE.to_string());
-        if engine != AI_MODEL_ENGINE_CANDLE {
-            return Err(format!(
+        crate::bail_if!(engine != AI_MODEL_ENGINE_CANDLE, format!(
                 "field 'engine' '{engine}' is not supported; only '{AI_MODEL_ENGINE_CANDLE}' is supported in this slice"
             ));
-        }
 
         let dimensions_value = payload
             .get("dimensions")
@@ -1990,11 +1988,10 @@ impl LocalAiModelSpec {
                 if n.is_finite() && *n >= 1.0 && n.fract().abs() < f64::EPSILON =>
             {
                 let as_u = *n as u32;
-                if (as_u as f64 - *n).abs() >= f64::EPSILON {
-                    return Err(format!(
-                        "field 'dimensions' must be a positive integer (got {n})"
-                    ));
-                }
+                crate::bail_if!(
+                    (as_u as f64 - *n).abs() >= f64::EPSILON,
+                    format!("field 'dimensions' must be a positive integer (got {n})")
+                );
                 as_u
             }
             _ => {
@@ -2003,11 +2000,10 @@ impl LocalAiModelSpec {
                 ))
             }
         };
-        if !(1..=65_536).contains(&dimensions) {
-            return Err(format!(
-                "field 'dimensions' must be between 1 and 65536 (got {dimensions})"
-            ));
-        }
+        crate::bail_if!(
+            !(1..=65_536).contains(&dimensions),
+            format!("field 'dimensions' must be between 1 and 65536 (got {dimensions})")
+        );
 
         let raw_pull_policy = json_string_field(payload, "pull_policy")
             .map(|s| s.trim().to_string())
@@ -2025,37 +2021,33 @@ impl LocalAiModelSpec {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_TRUST_DISABLED.to_string());
-        if !AI_MODEL_TRUST_POLICIES.contains(&trust_policy.as_str()) {
-            return Err(format!(
+        crate::bail_if!(!AI_MODEL_TRUST_POLICIES.contains(&trust_policy.as_str()), format!(
                 "field 'trust_policy' '{trust_policy}' is invalid; expected one of {AI_MODEL_TRUST_POLICIES:?}"
             ));
-        }
         if trust_policy == AI_MODEL_TRUST_ALLOW_REMOTE_CODE {
             let acked = payload
                 .get("acknowledge_remote_code_risk")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
-            if !acked {
-                return Err(format!(
+            crate::bail_if!(!acked, format!(
                     "trust_policy '{AI_MODEL_TRUST_ALLOW_REMOTE_CODE}' requires 'acknowledge_remote_code_risk': true; defaulting to '{AI_MODEL_TRUST_DISABLED}' otherwise"
                 ));
-            }
         }
 
         let credential_alias = json_string_field(payload, "credential_alias")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(alias) = credential_alias.as_deref() {
-            if alias.len() > 128
-                || !alias
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                return Err(format!(
+            crate::bail_if!(
+                alias.len() > 128
+                    || !alias
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                format!(
                     "field 'credential_alias' '{alias}' is invalid; only ASCII alphanumerics, \
                      '_' and '-' are allowed (max 128 chars)"
-                ));
-            }
+                )
+            );
         }
 
         Ok(Self {
@@ -2104,30 +2096,29 @@ impl LocalAiModelSpec {
 }
 
 fn validate_model_name(name: &str) -> Result<(), String> {
-    if name.len() > 128 {
-        return Err(format!(
+    crate::bail_if!(
+        name.len() > 128,
+        format!(
             "field 'name' must be at most 128 characters (got {})",
             name.len()
-        ));
-    }
+        )
+    );
     let valid = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !valid {
-        return Err(format!(
+    crate::bail_if!(
+        !valid,
+        format!(
             "field 'name' '{name}' is invalid; only ASCII alphanumerics, '_' and '-' are allowed"
-        ));
-    }
-    if name
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_')
-        != Some(true)
-    {
-        return Err(format!(
-            "field 'name' '{name}' must start with an ASCII letter or '_'"
-        ));
-    }
+        )
+    );
+    crate::bail_if!(
+        name.chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            != Some(true),
+        format!("field 'name' '{name}' must start with an ASCII letter or '_'")
+    );
     Ok(())
 }
 
@@ -2196,9 +2187,10 @@ fn parse_optional_positive_usize(
     let Ok(number) = usize::try_from(number) else {
         return Err(format!("field '{field}' must be a positive integer"));
     };
-    if number == 0 {
-        return Err(format!("field '{field}' must be a positive integer"));
-    }
+    crate::bail_if!(
+        number == 0,
+        format!("field '{field}' must be a positive integer")
+    );
     Ok(Some(number))
 }
 
@@ -2209,9 +2201,10 @@ fn parse_optional_temperature(payload: &JsonValue) -> Result<Option<f32>, String
     let Some(number) = value.as_f64() else {
         return Err("field 'temperature' must be a number".to_string());
     };
-    if !number.is_finite() {
-        return Err("field 'temperature' must be finite".to_string());
-    }
+    crate::bail_if!(
+        !number.is_finite(),
+        "field 'temperature' must be finite".to_string()
+    );
     Ok(Some(number as f32))
 }
 
@@ -2228,9 +2221,10 @@ fn parse_ai_embedding_save_options(
     let Some(collection) = collection else {
         return Ok(None);
     };
-    if collection.trim().is_empty() {
-        return Err("save collection cannot be empty".to_string());
-    }
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        "save collection cannot be empty".to_string()
+    );
 
     let include_content = save_object
         .and_then(|object| object.get("include_content").and_then(JsonValue::as_bool))
@@ -2262,31 +2256,35 @@ fn parse_ai_prompt_save_options(
     let Some(collection) = collection else {
         return Ok(None);
     };
-    if collection.trim().is_empty() {
-        return Err("save collection cannot be empty".to_string());
-    }
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        "save collection cannot be empty".to_string()
+    );
 
     let prompt_field = save_object
         .and_then(|object| object.get("prompt_field").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_prompt_field"))
         .unwrap_or_else(|| "prompt".to_string());
-    if prompt_field.trim().is_empty() {
-        return Err("save prompt_field cannot be empty".to_string());
-    }
+    crate::bail_if!(
+        prompt_field.trim().is_empty(),
+        "save prompt_field cannot be empty".to_string()
+    );
 
     let response_field = save_object
         .and_then(|object| object.get("response_field").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_response_field"))
         .unwrap_or_else(|| "response".to_string());
-    if response_field.trim().is_empty() {
-        return Err("save response_field cannot be empty".to_string());
-    }
+    crate::bail_if!(
+        response_field.trim().is_empty(),
+        "save response_field cannot be empty".to_string()
+    );
 
-    if prompt_field == response_field {
-        return Err("save prompt_field and response_field must be different".to_string());
-    }
+    crate::bail_if!(
+        prompt_field == response_field,
+        "save prompt_field and response_field must be different".to_string()
+    );
 
     let metadata_source = save_object
         .and_then(|object| object.get("metadata"))

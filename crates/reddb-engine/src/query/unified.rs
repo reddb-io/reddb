@@ -709,7 +709,7 @@ mod record_layout_tests {
             }
             for (k, _) in &writes {
                 if !schema.iter().any(|c| c == k) {
-                    let over = rec.overflow().expect("overflow allocated");
+                    let over = rec.overflow().expect("");
                     prop_assert!(
                         over.contains_key(k.as_str()),
                         "out-of-schema key {} missing from overflow",

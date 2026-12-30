@@ -34,7 +34,7 @@ fn count(runtime: &RedDBRuntime, table: &str) -> usize {
 }
 
 fn with_table_t() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
     ok(
         &runtime,
@@ -78,7 +78,7 @@ fn chains_of_views_work_up_to_the_limit() {
 #[test]
 fn joins_and_conditions_work_up_to_the_limit() {
     with_large_stack(|| {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
         ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
         let joins = |count: usize, join: &str| -> String {

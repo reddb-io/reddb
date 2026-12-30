@@ -1919,9 +1919,8 @@ impl SortedIndexManager {
             return;
         }
         let mut guard = write_unpoisoned(&self.composite);
-        let idx = match guard.get_mut(&(collection.to_string(), columns.to_vec())) {
-            Some(i) => i,
-            None => return,
+        let Some(idx) = guard.get_mut(&(collection.to_string(), columns.to_vec())) else {
+            return;
         };
         match (old_tuple, new_tuple) {
             (Some(old), Some(new)) => {
@@ -3321,9 +3320,7 @@ impl IndexStore {
             if check_row_bytes {
                 let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
                 if required_bytes > read_bytes_max {
-                    failure = Some(crate::api::RedDBError::InvalidOperation(format!(
-                        "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                    )));
+                    failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
                     return false;
                 }
             }
@@ -3506,11 +3503,7 @@ impl IndexStore {
                                     let required_bytes =
                                         crate::storage::unified::memory_size::entity_bytes(entity);
                                     if required_bytes > read_bytes_max {
-                                        failure = Some(crate::api::RedDBError::InvalidOperation(
-                                            format!(
-                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                                            ),
-                                        ));
+                                        failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
                                         return false;
                                     }
                                 }
@@ -3543,7 +3536,7 @@ impl IndexStore {
                             }
                             Ok(())
                         })
-                        .map_err(|err| crate::api::RedDBError::Internal(err.to_string()))?;
+                        .map_err(crate::api::RedDBError::internal)?;
                     if let Some(err) = failure {
                         return Err(err);
                     }
@@ -3572,11 +3565,7 @@ impl IndexStore {
                                     let required_bytes =
                                         crate::storage::unified::memory_size::entity_bytes(entity);
                                     if required_bytes > read_bytes_max {
-                                        failure = Some(crate::api::RedDBError::InvalidOperation(
-                                            format!(
-                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                                            ),
-                                        ));
+                                        failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
                                         return false;
                                     }
                                 }
@@ -3634,11 +3623,7 @@ impl IndexStore {
                             }
                             true
                         })?;
-                        if any_row_has_col || saw_value {
-                            return Err(crate::api::RedDBError::Internal(format!(
-                                "sorted index for collection '{collection}' column '{col}' was not found"
-                            )));
-                        }
+                        crate::bail_if!(any_row_has_col || saw_value, Internal, "sorted index for collection '{collection}' column '{col}' was not found");
                     }
                 }
                 IndexMethodKind::BTree if idx.columns.len() == 2 => {
@@ -3664,11 +3649,7 @@ impl IndexStore {
                                     let required_bytes =
                                         crate::storage::unified::memory_size::entity_bytes(entity);
                                     if required_bytes > read_bytes_max {
-                                        failure = Some(crate::api::RedDBError::InvalidOperation(
-                                            format!(
-                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                                            ),
-                                        ));
+                                        failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
                                         return false;
                                     }
                                 }
@@ -3722,9 +3703,7 @@ impl IndexStore {
                             let required_bytes =
                                 crate::storage::unified::memory_size::entity_bytes(entity);
                             if required_bytes > read_bytes_max {
-                                failure = Some(crate::api::RedDBError::InvalidOperation(format!(
-                                    "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                                )));
+                                failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
                                 return false;
                             }
                         }
@@ -3881,9 +3860,10 @@ impl IndexStore {
 
         match method {
             IndexMethodKind::Cron => {
-                if unique || columns.len() != 1 {
-                    return Err("USING CRON requires a single non-unique CRON column".into());
-                }
+                crate::bail_if!(
+                    unique || columns.len() != 1,
+                    "USING CRON requires a single non-unique CRON column".into()
+                );
                 let mut index = CronIndex::default();
                 for (id, fields) in entities {
                     if let Some(value) = index_field_value_for_entity(fields, col, is_document, *id)
@@ -4516,14 +4496,12 @@ impl IndexStore {
                         }
                     });
                     if !found {
-                        if rows.iter().any(|(entity_id, fields)| {
+                        crate::bail_if!(rows.iter().any(|(entity_id, fields)| {
                             index_field_value_for_entity(fields, col, is_document, *entity_id)
                                 .is_some()
-                        }) {
-                            return Err(format!(
+                        }), format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
-                        }
                         continue;
                     }
                     let hash_name = format!("{}_hash", idx.name);
@@ -4758,11 +4736,9 @@ impl IndexStore {
                             }
                         }
                     });
-                    if !found {
-                        return Err(format!(
+                    crate::bail_if!(!found, format!(
                             "sorted index for collection '{collection}' column '{col}' was not found"
                         ));
-                    }
                     let hash_name = format!("{}_hash", idx.name);
                     self.hash
                         .with_index_mut(collection, &hash_name, |hash_index| {
@@ -5318,11 +5294,9 @@ impl IndexStore {
                             .map_err(|err| err.to_string())?;
                     }
                     IndexMethodKind::BTree => {
-                        if !self.sorted.has_index(collection, col) {
-                            return Err(format!(
+                        crate::bail_if!(!self.sorted.has_index(collection, col), format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
-                        }
                         self.sorted
                             .insert_one(collection, col, value.as_ref(), entity_id);
                         let key = value_to_bytes_cow(value.as_ref(), &mut stack);
@@ -5333,11 +5307,9 @@ impl IndexStore {
                             .map_err(|err| err.to_string())?;
                     }
                     IndexMethodKind::H3 { resolution } => {
-                        if !self.sorted.has_index(collection, col) {
-                            return Err(format!(
+                        crate::bail_if!(!self.sorted.has_index(collection, col), format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
-                        }
                         if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
                             self.sorted.insert_one(collection, col, &cell, entity_id);
                         }
@@ -5625,11 +5597,9 @@ impl IndexStore {
                         self.sorted.delete_one(collection, col, v.as_ref(), old_id);
                     }
                     if let Some(v) = new_val.as_ref() {
-                        if !self.sorted.has_index(collection, col) {
-                            return Err(format!(
+                        crate::bail_if!(!self.sorted.has_index(collection, col), format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
-                        }
                         self.sorted.insert_one(collection, col, v.as_ref(), new_id);
                     }
                     let mut name_buf = [0u8; 128];
@@ -5671,11 +5641,9 @@ impl IndexStore {
                         }
                     }
                     if let Some(v) = new_val {
-                        if !self.sorted.has_index(collection, col) {
-                            return Err(format!(
+                        crate::bail_if!(!self.sorted.has_index(collection, col), format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
-                        }
                         if let Some(cell) = h3_cell_value(v.as_ref(), resolution) {
                             self.sorted.insert_one(collection, col, &cell, new_id);
                         }
@@ -6338,9 +6306,10 @@ pub(crate) fn hash_index_key(columns: &[String], fields: &[(String, Value)]) -> 
 }
 
 pub(super) fn check_path_columns(columns: &[String]) -> Result<(), String> {
-    if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
-        return Err("document path indexes currently support a single indexed column".to_string());
-    }
+    crate::bail_if!(
+        columns.len() > 1 && columns.iter().any(|column| column.contains('.')),
+        "document path indexes currently support a single indexed column".to_string()
+    );
     Ok(())
 }
 
@@ -6399,20 +6368,22 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
             return Ok(None);
         }
         let component = value_to_bytes_len(value.as_ref());
-        if composite && component > u32::MAX as u64 {
-            return Err(crate::storage::StoreError::Serialization(
+        crate::bail_if!(
+            composite && component > u32::MAX as u64,
+            crate::storage::StoreError::Serialization(
                 "HASH component exceeds its canonical length prefix".into(),
-            ));
-        }
+            )
+        );
         bytes = bytes
             .saturating_add(component)
             .saturating_add(if composite { 4 } else { 0 });
-        if bytes > bytes_max as u64 {
-            return Err(crate::storage::StoreError::ReadLimitExceeded {
+        crate::bail_if!(
+            bytes > bytes_max as u64,
+            crate::storage::StoreError::ReadLimitExceeded {
                 required_bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
                 limit_bytes: bytes_max,
-            });
-        }
+            }
+        );
         let component = value_to_bytes(value.as_ref());
         if composite {
             key.extend_from_slice(&(component.len() as u32).to_le_bytes());
@@ -6682,8 +6653,8 @@ mod tests {
             .create_index("ab", "rows", &columns, IndexMethodKind::BTree, true, &[])
             .expect("");
         store.register(RegisteredIndex {
-            name: "ab".to_string(),
-            collection: "rows".to_string(),
+            name: "ab".into(),
+            collection: "rows".into(),
             columns: columns.clone(),
             method: IndexMethodKind::BTree,
             unique: true,
@@ -6717,8 +6688,8 @@ mod tests {
             .create_index("ab", "rows", &columns, IndexMethodKind::Hash, false, &[])
             .expect("");
         store.register(RegisteredIndex {
-            name: "ab".to_string(),
-            collection: "rows".to_string(),
+            name: "ab".into(),
+            collection: "rows".into(),
             columns: columns.clone(),
             method: IndexMethodKind::Hash,
             unique: false,
@@ -6762,7 +6733,7 @@ mod tests {
                 .expect("");
             store.register(RegisteredIndex {
                 name: name.to_string(),
-                collection: "rows".to_string(),
+                collection: "rows".into(),
                 columns,
                 method: IndexMethodKind::BTree,
                 unique: false,
@@ -6806,7 +6777,7 @@ mod tests {
                         .expect("");
                     store.register(RegisteredIndex {
                         name: name.to_string(),
-                        collection: "rows".to_string(),
+                        collection: "rows".into(),
                         columns: columns.clone(),
                         method,
                         unique: false,
@@ -6961,8 +6932,8 @@ mod tests {
             )
             .expect("");
         store.register(RegisteredIndex {
-            name: "idx_id".to_string(),
-            collection: "rows".to_string(),
+            name: "idx_id".into(),
+            collection: "rows".into(),
             columns,
             method: IndexMethodKind::Hash,
             unique: false,
@@ -7261,8 +7232,8 @@ mod tests {
     fn test_index_entity_insert_errors_when_registered_hash_index_is_missing() {
         let store = IndexStore::new();
         store.register(RegisteredIndex {
-            name: "idx_email".to_string(),
-            collection: "users".to_string(),
+            name: "idx_email".into(),
+            collection: "users".into(),
             columns: vec!["email".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,
@@ -7295,8 +7266,8 @@ mod tests {
             )
             .unwrap();
         store.register(RegisteredIndex {
-            name: "idx_city_age".to_string(),
-            collection: "users".to_string(),
+            name: "idx_city_age".into(),
+            collection: "users".into(),
             columns: columns.clone(),
             method: IndexMethodKind::BTree,
             unique: false,
@@ -7354,8 +7325,8 @@ mod tests {
             )
             .unwrap();
         store.register(RegisteredIndex {
-            name: "idx_email".to_string(),
-            collection: "users".to_string(),
+            name: "idx_email".into(),
+            collection: "users".into(),
             columns: vec!["email".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,
@@ -7389,8 +7360,8 @@ mod tests {
     fn test_index_entity_delete_tolerates_missing_index() {
         let store = IndexStore::new();
         store.register(RegisteredIndex {
-            name: "idx_email".to_string(),
-            collection: "users".to_string(),
+            name: "idx_email".into(),
+            collection: "users".into(),
             columns: vec!["email".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,

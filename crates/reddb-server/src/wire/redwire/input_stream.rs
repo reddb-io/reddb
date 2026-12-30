@@ -131,12 +131,11 @@ impl InputStreamRegistry {
         stream_id: u16,
         state: InputStreamState,
     ) -> Result<(), RegisterError> {
-        if stream_id == 0 {
-            return Err(RegisterError::ReservedStreamId);
-        }
-        if self.inner.contains_key(&stream_id) {
-            return Err(RegisterError::StreamInUse);
-        }
+        crate::bail_if!(stream_id == 0, RegisterError::ReservedStreamId);
+        crate::bail_if!(
+            self.inner.contains_key(&stream_id),
+            RegisterError::StreamInUse
+        );
         self.inner.insert(stream_id, state);
         Ok(())
     }
@@ -297,7 +296,7 @@ mod tests {
         let mut reg = InputStreamRegistry::new();
         let lease = StreamLease {
             id: 1,
-            lease_handle: "h".to_string(),
+            lease_handle: "h".into(),
             snapshot_lsn: 10,
             opened_at_ms: 0,
             config: StreamConfig::default(),
@@ -308,7 +307,7 @@ mod tests {
                 InputStreamState::new(
                     StreamLease {
                         id: 2,
-                        lease_handle: "h2".to_string(),
+                        lease_handle: "h2".into(),
                         snapshot_lsn: 10,
                         opened_at_ms: 0,
                         config: StreamConfig::default(),
@@ -331,7 +330,7 @@ mod tests {
                 InputStreamState::new(
                     StreamLease {
                         id: 3,
-                        lease_handle: "h3".to_string(),
+                        lease_handle: "h3".into(),
                         snapshot_lsn: 10,
                         opened_at_ms: 0,
                         config: StreamConfig::default(),

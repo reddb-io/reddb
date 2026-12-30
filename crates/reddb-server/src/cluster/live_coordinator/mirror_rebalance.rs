@@ -84,19 +84,16 @@ impl RangeWriteState {
         version: u64,
     ) -> RedDBResult<TransferDrainGuard> {
         let mut guard = state.lock();
-        if guard
-            .handoff
-            .is_some_and(|(fenced_version, _)| fenced_version >= version)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "range already fenced for handoff".into(),
-            ));
-        }
-        if guard.transfer_draining.is_some_and(|v| v >= version) {
-            return Err(RedDBError::InvalidOperation(
-                "range transfer drain already active".into(),
-            ));
-        }
+        crate::bail_if!(
+            guard
+                .handoff
+                .is_some_and(|(fenced_version, _)| fenced_version >= version),
+            RedDBError::invalid_op("range already fenced for handoff")
+        );
+        crate::bail_if!(
+            guard.transfer_draining.is_some_and(|v| v >= version),
+            RedDBError::invalid_op("range transfer drain already active")
+        );
         guard.transfer_draining = Some(version);
         drop(guard);
         Ok(TransferDrainGuard {
@@ -111,11 +108,10 @@ impl RangeWriteState {
     }
 
     pub(super) fn handoff_revision(&self) -> RedDBResult<u64> {
-        if self.awaiting_acks_count() != 0 {
-            return Err(RedDBError::InvalidOperation(
-                "range writes awaiting mirror acknowledgement".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.awaiting_acks_count() != 0,
+            RedDBError::invalid_op("range writes awaiting mirror acknowledgement")
+        );
         Ok(self.rollbacks)
     }
 
@@ -126,11 +122,10 @@ impl RangeWriteState {
         copied_lsn: u64,
         current_lsn: u64,
     ) -> RedDBResult<()> {
-        if self.handoff_revision()? != revision || copied_lsn != current_lsn {
-            return Err(RedDBError::InvalidOperation(
-                "range changed during handoff".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.handoff_revision()? != revision || copied_lsn != current_lsn,
+            RedDBError::invalid_op("range changed during handoff")
+        );
         self.handoff = Some((version, Instant::now()));
         Ok(())
     }
@@ -163,19 +158,18 @@ impl RangeWriteState {
                     *last = Instant::now();
                     coord.resolve_handoff(range);
                 }
-                return Err(RedDBError::ReadOnly(
-                    "stale ownership epoch during range transfer".into(),
+                return Err(RedDBError::read_only(
+                    "stale ownership epoch during range transfer",
                 ));
             }
             self.handoff = None;
             let _ = coord.prune_superseded_handoff_fence(range);
         }
         if let Some(version) = self.transfer_draining {
-            if range.version().value() <= version {
-                return Err(RedDBError::ReadOnly(
-                    "stale ownership epoch during range transfer".into(),
-                ));
-            }
+            crate::bail_if!(
+                range.version().value() <= version,
+                RedDBError::read_only("stale ownership epoch during range transfer")
+            );
             self.transfer_draining = None;
         }
         let peers = coord.peers.read();
@@ -196,9 +190,10 @@ impl RangeWriteState {
         let mut needed = Self::required_acks(range, policy, addrs.len());
         self.include_pending(range.version().value(), &mut addrs, &mut needed);
         addrs.retain(|addr| !same_grpc_authority(addr, &coord.config.grpc_advertise_addr));
-        if needed > addrs.len() {
-            return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            needed > addrs.len(),
+            RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into())
+        );
         Ok((addrs, needed))
     }
 
@@ -532,8 +527,7 @@ impl LiveClusterCoordinator {
         let range_id = id.value();
         let epoch = range.epoch().value();
         let write_term = term.max(1);
-        let stale =
-            || RedDBError::InvalidOperation("mirror placement or owner watermark changed".into());
+        let stale = || RedDBError::invalid_op("mirror placement or owner watermark changed");
         let mut sent_records = 0u64;
         let mut transient_retries = 0usize;
         let mut round = 0usize;
@@ -544,14 +538,14 @@ impl LiveClusterCoordinator {
             }
             self.sync_from_supervisor_log();
             let cur_lsn = self.local_range_applied_lsn(collection, range_id);
-            if self.catalog.read().range(coll, id) != Some(range)
-                || term != self.supervisor.current_term()
-                || !self.supervisor.has_valid_cluster_lease()
-                || self.supervisor.is_stopped()
-                || cur_lsn < synced_lsn
-            {
-                return Err(stale());
-            }
+            crate::bail_if!(
+                self.catalog.read().range(coll, id) != Some(range)
+                    || term != self.supervisor.current_term()
+                    || !self.supervisor.has_valid_cluster_lease()
+                    || self.supervisor.is_stopped()
+                    || cur_lsn < synced_lsn,
+                stale()
+            );
             if cur_lsn <= synced_lsn.saturating_add(convergence_lag) {
                 break;
             }
@@ -591,9 +585,7 @@ impl LiveClusterCoordinator {
                 };
                 round_rxs.push(rx);
             }
-            if round_rxs.is_empty() {
-                return Err(stale());
-            }
+            crate::bail_if!(round_rxs.is_empty(), stale());
             match await_all_mirror_batches(round_rxs, MIRROR_DELIVERY_TIMEOUT).await {
                 DeltaBatchAwait::Accepted => {
                     sent_records = sent_records.saturating_add(round_records);
@@ -629,9 +621,10 @@ impl LiveClusterCoordinator {
                         %reason,
                         "pre-cutover WAL delta delivery failed; preserving snapshot for retry"
                     );
-                    if transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES {
-                        return Err(stale());
-                    }
+                    crate::bail_if!(
+                        transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES,
+                        stale()
+                    );
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -644,11 +637,9 @@ impl LiveClusterCoordinator {
         req: &ClusterBackfillRangeRequest,
     ) -> RedDBResult<(u64, u64)> {
         self.sync_from_supervisor_log();
-        let coll = CollectionId::new(&req.collection)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let coll = CollectionId::new(&req.collection).map_err(RedDBError::invalid_op)?;
         let id = RangeId::new(req.range_id);
-        let stale =
-            || RedDBError::InvalidOperation("mirror placement or owner watermark changed".into());
+        let stale = || RedDBError::invalid_op("mirror placement or owner watermark changed");
         let range = self
             .catalog
             .read()
@@ -659,19 +650,19 @@ impl LiveClusterCoordinator {
             .peer_info(&req.target_node_id)
             .filter(|p| !p.is_witness && !p.grpc_addr.is_empty())
             .ok_or_else(stale)?;
-        if self.is_member_draining(&target.node_id) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot place hot mirror on draining member `{}`",
-                target.node_id
-            )));
-        }
-        if range.owner() != &self.local_identity
-            || range.version().value() != req.expected_catalog_version
-            || self.range_uses_endpoint(&range, &target.grpc_addr)
-            || !self.supervisor.has_valid_cluster_lease()
-        {
-            return Err(stale());
-        }
+        crate::bail_if!(
+            self.is_member_draining(&target.node_id),
+            InvalidOperation,
+            "cannot place hot mirror on draining member `{}`",
+            target.node_id
+        );
+        crate::bail_if!(
+            range.owner() != &self.local_identity
+                || range.version().value() != req.expected_catalog_version
+                || self.range_uses_endpoint(&range, &target.grpc_addr)
+                || !self.supervisor.has_valid_cluster_lease(),
+            stale()
+        );
         let updated = if req.replace_mirror_id.is_empty() {
             vacant_slot(&range, &target.identity())
         } else {
@@ -685,15 +676,15 @@ impl LiveClusterCoordinator {
         let payload = serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
             range: WireRangeOwnership::from_range(&updated),
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let replacement = Arc::clone(&lock.lock().replacement);
         let _transfer = if req.replace_mirror_id.is_empty() {
             replacement.lock().await
         } else {
-            replacement.try_lock().map_err(|_| {
-                RedDBError::InvalidOperation("mirror replacement already running".into())
-            })?
+            replacement
+                .try_lock()
+                .map_err(|_| RedDBError::invalid_op("mirror replacement already running"))?
         };
         let term = self.supervisor.current_term();
         let write_term = term.max(1);
@@ -704,9 +695,7 @@ impl LiveClusterCoordinator {
         );
         let (mut synced_sent, mut synced_lsn) = match pending {
             Some((version, addr)) if version == req.expected_catalog_version => {
-                if addr != target.grpc_addr {
-                    return Err(stale());
-                }
+                crate::bail_if!(addr != target.grpc_addr, stale());
                 (
                     0,
                     self.local_range_applied_lsn(&req.collection, req.range_id),
@@ -752,13 +741,13 @@ impl LiveClusterCoordinator {
                     let mut state = lock.lock();
                     self.sync_from_supervisor_log();
                     let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
-                    if self.catalog.read().range(&coll, id) != Some(&range)
-                        || term != self.supervisor.current_term()
-                        || !self.supervisor.has_valid_cluster_lease()
-                        || cur_lsn < synced_lsn
-                    {
-                        return Err(stale());
-                    }
+                    crate::bail_if!(
+                        self.catalog.read().range(&coll, id) != Some(&range)
+                            || term != self.supervisor.current_term()
+                            || !self.supervisor.has_valid_cluster_lease()
+                            || cur_lsn < synced_lsn,
+                        stale()
+                    );
                     let mut extra_records = 0u64;
                     let mut rxs = Vec::new();
                     if !resuming_pending && cur_lsn > synced_lsn {
@@ -799,9 +788,7 @@ impl LiveClusterCoordinator {
                             };
                             rxs.push(rx);
                         }
-                        if rxs.is_empty() {
-                            return Err(stale());
-                        }
+                        crate::bail_if!(rxs.is_empty(), stale());
                     }
                     state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
                     (synced_sent.saturating_add(extra_records), cur_lsn, rxs)
@@ -840,9 +827,7 @@ impl LiveClusterCoordinator {
                                 state.pending = None;
                             }
                         }
-                        if is_fenced || attempt + 1 >= CUTOVER_MAX_ATTEMPTS {
-                            return Err(stale());
-                        }
+                        crate::bail_if!(is_fenced || attempt + 1 >= CUTOVER_MAX_ATTEMPTS, stale());
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -854,9 +839,7 @@ impl LiveClusterCoordinator {
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(reply.error));
-        }
+        crate::bail_if!(!reply.committed, RedDBError::Internal(reply.error));
         Ok((final_synced_sent, final_synced_lsn))
     }
 }
@@ -875,7 +858,7 @@ impl LiveClusterCoordinator {
             .or_default()
             .insert(range_id, version);
         reddb_file::control_store::persist_range_handoffs(path, &fences)
-            .map_err(|e| RedDBError::Internal(format!("persist owner fence: {e}")))
+            .map_err(|e| crate::err!(Internal, "persist owner fence: {e}"))
     }
 
     pub(super) fn clear_handoff_fence_if_superseded(
@@ -901,7 +884,7 @@ impl LiveClusterCoordinator {
             }
         }
         reddb_file::control_store::persist_range_handoffs(path, &next)
-            .map_err(|e| RedDBError::Internal(format!("prune owner fence: {e}")))?;
+            .map_err(|e| crate::err!(Internal, "prune owner fence: {e}"))?;
         *fences = next;
         Ok(true)
     }
@@ -991,7 +974,7 @@ mod tests {
         ];
         let config = ClusterConfig::new("cluster", "a", "127.0.0.1:5001", "", "", peers);
         let supervisor = SupervisorNode::new_data(
-            RedDBRuntime::in_memory().expect(""),
+            RedDBRuntime::mem(),
             crate::replication::supervisor::SupervisorConfig::from_failover_profile(
                 "a",
                 "127.0.0.1:5001",
@@ -1105,8 +1088,7 @@ mod tests {
 
     #[test]
     fn only_an_independent_blocked_vacancy_can_overlap_failover() {
-        let (peer, lower, _) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let vacant = lower.update_replicas([node_identity_for_id("node-3")]);
         let mut live = std::collections::HashSet::from(["node-2".to_owned()]);
         assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
@@ -1241,7 +1223,7 @@ mod tests {
         let bulk = LiveClusterCoordinator::bulk_reply(Err(err));
         assert!(!bulk.ok);
         assert_eq!(bulk.error, MIRROR_QUORUM_UNAVAILABLE);
-        let unrelated = RedDBError::Query("invalid column".into());
+        let unrelated = RedDBError::query("invalid column");
         assert_eq!(forward_error(&unrelated), unrelated.to_string());
     }
 
@@ -1478,21 +1460,17 @@ mod tests {
                 ));
             }
             let expected: Vec<u64> = ((base_snapshot_lsn + 1)..=expected_final_lsn).collect();
-            if delivered_lsns.len() != expected.len() {
-                return Err(format!(
+            crate::bail_if!(delivered_lsns.len() != expected.len(), format!(
                     "B-33b oracle violation: promoted with non-contiguous tail (expected {} records {}..={expected_final_lsn}, got {} records: {:?})",
                     expected.len(),
                     base_snapshot_lsn + 1,
                     delivered_lsns.len(),
                     delivered_lsns
                 ));
-            }
             for (idx, (&got, &want)) in delivered_lsns.iter().zip(expected.iter()).enumerate() {
-                if got != want {
-                    return Err(format!(
+                crate::bail_if!(got != want, format!(
                         "B-33b oracle violation: gap/reorder at tail index {idx}: expected lsn={want}, observed lsn={got}"
                     ));
-                }
             }
             Ok(())
         }
@@ -1504,9 +1482,9 @@ mod tests {
             lsn,
             timestamp: 1_700_000_000 + lsn,
             operation: ChangeOperation::Insert,
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             entity_id: lsn,
-            entity_kind: "table_row".to_string(),
+            entity_kind: "table_row".into(),
             entity_bytes: Some(vec![lsn as u8; 16]),
             range_id: Some(1),
             ownership_epoch: Some(epoch),
@@ -2117,15 +2095,15 @@ mod tests {
             let _ = a_transfer.arrive(Point::BeforeCutover)?;
             let mut drain_guard = RangeWriteState::begin_transfer_drain(&lock0, version)
                 .map_err(|err| format!("begin_transfer_drain failed: {err}"))?;
-            if lock0.lock().awaiting_acks_count() != 1 {
-                return Err("expected 1 in-flight ack when transfer drain began".into());
-            }
+            crate::bail_if!(
+                lock0.lock().awaiting_acks_count() != 1,
+                "expected 1 in-flight ack when transfer drain began".into()
+            );
             let decision = a_transfer.arrive(Point::PendingInstalled)?;
-            if lock0.lock().awaiting_acks_count() != 0 {
-                return Err(
-                    "expected 0 in-flight acks after writer dropped PendingRangeAck".into(),
-                );
-            }
+            crate::bail_if!(
+                lock0.lock().awaiting_acks_count() != 0,
+                "expected 0 in-flight acks after writer dropped PendingRangeAck".into()
+            );
             if decision == Decision::FailIo {
                 drop(drain_guard);
             } else {

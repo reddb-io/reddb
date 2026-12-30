@@ -541,7 +541,7 @@ pub(super) mod tests {
 
     #[test]
     fn indexed_paths_match_materialized_ones_with_policies_and_budgets() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.get_or_create_collection("links");
 

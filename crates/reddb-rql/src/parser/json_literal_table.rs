@@ -22,7 +22,7 @@ fn canonical_json_bytes(raw: &str) -> Vec<u8> {
     let parsed = reddb_types::utils::json::parse_json(raw)
         .unwrap_or_else(|err| panic!("parse_json failed for `{}`: {}", raw, err));
     let canonical = reddb_types::serde_json::Value::from(parsed);
-    reddb_types::json::to_vec(&canonical).expect("to_vec must succeed for valid JSON")
+    reddb_types::json::to_vec(&canonical).expect("")
 }
 
 fn assert_bytewise_equivalent(raw: &str) {
@@ -32,7 +32,7 @@ fn assert_bytewise_equivalent(raw: &str) {
         panic!("expected Value::Json for `{}`, got {:?}", raw, v);
     };
     let expected = canonical_json_bytes(raw);
-    assert_eq!(bare_bytes, expected, "bytewise mismatch for `{}`", raw);
+    assert_eq!(bare_bytes, expected);
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn ctx_queue_push() {
 #[test]
 fn err_unbalanced_open_brace() {
     let r = parse(r#"INSERT INTO t (body) VALUES ({"a":1)"#);
-    assert!(r.is_err(), "expected error for unbalanced `{{`");
+    assert!(r.is_err());
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn err_unbalanced_close_brace() {
 #[test]
 fn err_trailing_comma() {
     let r = parse(r#"INSERT INTO t (body) VALUES ({"a":1,})"#);
-    assert!(r.is_err(), "trailing comma must error");
+    assert!(r.is_err());
 }
 
 #[test]
@@ -377,10 +377,7 @@ fn dos_recursion_depth_exceeded() {
     let r = parse(&sql);
     let err = r.expect_err("expected depth-limit error");
     let message = err.to_string();
-    assert!(
-        message.contains("depth") && message.contains("128"),
-        "expected a nesting-depth error naming the limit, got: {message}"
-    );
+    assert!(message.contains("depth") && message.contains("128"));
 }
 
 #[test]

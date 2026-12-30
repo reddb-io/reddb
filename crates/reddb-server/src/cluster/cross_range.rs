@@ -573,9 +573,7 @@ impl ShardOwnershipCatalog {
         &self,
         targets: &[KeyTarget],
     ) -> Result<WriteTransactionPlan, WriteTransactionReject> {
-        if targets.is_empty() {
-            return Err(WriteTransactionReject::Empty);
-        }
+        crate::bail_if!(targets.is_empty(), WriteTransactionReject::Empty);
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| WriteTransactionReject::Unroutable { collection, key })?;
@@ -600,9 +598,7 @@ impl ShardOwnershipCatalog {
         &self,
         targets: &[KeyTarget],
     ) -> Result<ExactClaimPlan, ExactClaimReject> {
-        if targets.is_empty() {
-            return Err(ExactClaimReject::Empty);
-        }
+        crate::bail_if!(targets.is_empty(), ExactClaimReject::Empty);
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| ExactClaimReject::Unroutable { collection, key })?;
@@ -628,16 +624,15 @@ impl ShardOwnershipCatalog {
         targets: &[KeyTarget],
         policy: ReadFanoutPolicy,
     ) -> Result<ReadFanout, ReadFanoutReject> {
-        if targets.is_empty() {
-            return Err(ReadFanoutReject::Empty);
-        }
+        crate::bail_if!(targets.is_empty(), ReadFanoutReject::Empty);
         if let ReadFanoutPolicy::ExplicitFanout { budget, .. } = policy {
-            if targets.len() > budget.max_targets() {
-                return Err(ReadFanoutReject::TargetBudgetExceeded {
+            crate::bail_if!(
+                targets.len() > budget.max_targets(),
+                ReadFanoutReject::TargetBudgetExceeded {
                     requested: targets.len(),
                     max: budget.max_targets(),
-                });
-            }
+                }
+            );
         }
         let resolved = self
             .resolve_targets(targets)
@@ -647,29 +642,32 @@ impl ShardOwnershipCatalog {
         let range_count = distinct_range_count(&resolved);
         let partial_allowed = match policy {
             ReadFanoutPolicy::SingleOwnerOnly => {
-                if owner_count > 1 {
-                    return Err(ReadFanoutReject::FanoutNotExplicit {
+                crate::bail_if!(
+                    owner_count > 1,
+                    ReadFanoutReject::FanoutNotExplicit {
                         owners: distinct_owners(&resolved),
-                    });
-                }
+                    }
+                );
                 false
             }
             ReadFanoutPolicy::ExplicitFanout {
                 budget,
                 allow_partial,
             } => {
-                if owner_count > budget.max_owners() {
-                    return Err(ReadFanoutReject::OwnerBudgetExceeded {
+                crate::bail_if!(
+                    owner_count > budget.max_owners(),
+                    ReadFanoutReject::OwnerBudgetExceeded {
                         requested: owner_count,
                         max: budget.max_owners(),
-                    });
-                }
-                if range_count > budget.max_ranges() {
-                    return Err(ReadFanoutReject::RangeBudgetExceeded {
+                    }
+                );
+                crate::bail_if!(
+                    range_count > budget.max_ranges(),
+                    ReadFanoutReject::RangeBudgetExceeded {
                         requested: range_count,
                         max: budget.max_ranges(),
-                    });
-                }
+                    }
+                );
                 allow_partial
             }
         };
@@ -690,9 +688,7 @@ impl ShardOwnershipCatalog {
         targets: &[KeyTarget],
         snapshot: Option<&GlobalReadWatermark>,
     ) -> Result<ConsistentReadPlan, ConsistentReadReject> {
-        if targets.is_empty() {
-            return Err(ConsistentReadReject::Empty);
-        }
+        crate::bail_if!(targets.is_empty(), ConsistentReadReject::Empty);
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| ConsistentReadReject::Unroutable { collection, key })?;

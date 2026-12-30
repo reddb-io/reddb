@@ -2104,7 +2104,7 @@ mod tests {
 
     fn shape(runtime: &RedDBRuntime, graph: &str) -> (Option<Vec<String>>, Vec<String>) {
         let show = |sql: String| {
-            let records = runtime.exec(&sql).result.records;
+            let records = runtime.rows(&sql);
             let mut rows: Vec<_> = records
                 .iter()
                 .map(|row| {

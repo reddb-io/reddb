@@ -11,11 +11,10 @@ fn page_image(page_id: u32, bytes: &[u8]) -> io::Result<Page> {
         .try_into()
         .map_err(|_| invalid("checkpoint before-image has the wrong page size"))?;
     let page = Page::from_bytes(image);
-    if page.page_id() != page_id {
-        return Err(invalid(
-            "checkpoint before-image has the wrong page identity",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id,
+        invalid("checkpoint before-image has the wrong page identity",)
+    );
     page.verify_checksum()
         .map_err(|error| invalid(&error.to_string()))?;
     page.page_type()
@@ -80,13 +79,13 @@ impl StoreCommitCoordinator {
                     ckpt_epoch,
                     data,
                 } => {
-                    if tx_id != 0
-                        || active_epoch != Some(ckpt_epoch)
-                        || page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-                        || !images.insert(page_id)
-                    {
-                        return Err(invalid("invalid checkpoint before-image ownership"));
-                    }
+                    crate::bail_if!(
+                        tx_id != 0
+                            || active_epoch != Some(ckpt_epoch)
+                            || page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
+                            || !images.insert(page_id),
+                        invalid("invalid checkpoint before-image ownership")
+                    );
                     page_image(page_id, &data)?;
                 }
                 _ => {}
@@ -103,24 +102,24 @@ impl StoreCommitCoordinator {
         if images.is_empty() {
             return Ok(());
         }
-        if images
-            .iter()
-            .any(|page| pending.reserved_pages.contains(&page))
-        {
-            return Err(invalid("checkpoint before-image aliases a new reservation"));
-        }
+        crate::bail_if!(
+            images
+                .iter()
+                .any(|page| pending.reserved_pages.contains(&page)),
+            invalid("checkpoint before-image aliases a new reservation")
+        );
         let published_epoch = store
             .published_ownership_epoch()
             .map_err(|error| invalid(&error.to_string()))?;
-        if published_epoch > pending.epoch {
-            return Err(invalid("checkpoint undo precedes the published epoch"));
-        }
+        crate::bail_if!(
+            published_epoch > pending.epoch,
+            invalid("checkpoint undo precedes the published epoch")
+        );
         if published_epoch == pending.epoch {
-            if images.max() >= Some(header.page_count) {
-                return Err(invalid(
-                    "a published checkpoint changed a page the file does not have",
-                ));
-            }
+            crate::bail_if!(
+                images.max() >= Some(header.page_count),
+                invalid("a published checkpoint changed a page the file does not have",)
+            );
             return Ok(());
         }
         images.remove_range(header.page_count..);

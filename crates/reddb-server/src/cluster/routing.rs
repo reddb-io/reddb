@@ -575,13 +575,10 @@ impl ShardOwnershipCatalog {
         request: &RoutedRequest,
         policy: &RoutingPolicy,
     ) -> RouteDecision {
-        let range = match self.route_shard_key(request.collection(), request.key()) {
-            Some(range) => range,
-            None => {
-                return RouteDecision::Unroutable {
-                    collection: request.collection().clone(),
-                }
-            }
+        let Some(range) = self.route_shard_key(request.collection(), request.key()) else {
+            return RouteDecision::Unroutable {
+                collection: request.collection().clone(),
+            };
         };
 
         if range.role_of(local) == RangeRole::Owner {

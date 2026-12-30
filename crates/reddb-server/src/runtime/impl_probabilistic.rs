@@ -86,7 +86,7 @@ fn sketches_state_collection_contract() -> crate::physical::CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
     crate::physical::CollectionContract {
         name: SKETCHES_STATE_COLLECTION.to_string(),
-        description: Some("Internal replicated state backing red.sketches (ADR 0087)".to_string()),
+        description: Some("Internal replicated state backing red.sketches (ADR 0087)".into()),
         declared_model: crate::catalog::CollectionModel::KV,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
@@ -106,9 +106,7 @@ fn hll_precision_mismatch_error(
     actual_name: &str,
     actual_precision: u8,
 ) -> RedDBError {
-    RedDBError::Query(format!(
-        "HLL {operation} requires matching precision; '{expected_name}' uses precision {expected_precision}, but '{actual_name}' uses precision {actual_precision}"
-    ))
+    crate::err!(Query, "HLL {operation} requires matching precision; '{expected_name}' uses precision {expected_precision}, but '{actual_name}' uses precision {actual_precision}")
 }
 
 enum ProbabilisticReadProjection {
@@ -141,10 +139,7 @@ impl RedDBRuntime {
                 let Some(hll) =
                     crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(entry.bytes)
                 else {
-                    return Err(RedDBError::Internal(format!(
-                        "invalid persisted HLL state for '{}'",
-                        entry.name
-                    )));
+                    crate::bail!(Internal, "invalid persisted HLL state for '{}'", entry.name);
                 };
                 self.mark_sketch_unsaved(PROB_WAL_KIND_HLL, &entry.name);
                 hlls.insert(entry.name, hll);
@@ -167,10 +162,11 @@ impl RedDBRuntime {
                         &entry.bytes,
                     )
                     .ok_or_else(|| {
-                        RedDBError::Internal(format!(
+                        crate::err!(
+                            Internal,
                             "invalid persisted SKETCH state for '{}'",
                             entry.name
-                        ))
+                        )
                     })?;
                 self.mark_sketch_unsaved(PROB_WAL_KIND_SKETCH, &entry.name);
                 sketches.insert(entry.name, sketch);
@@ -192,10 +188,11 @@ impl RedDBRuntime {
                     &entry.bytes,
                 )
                 .ok_or_else(|| {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "invalid persisted FILTER state for '{}'",
                         entry.name
-                    ))
+                    )
                 })?;
                 self.mark_sketch_unsaved(PROB_WAL_KIND_FILTER, &entry.name);
                 filters.insert(entry.name, filter);
@@ -347,7 +344,7 @@ impl RedDBRuntime {
             self.publish_collection_drop(name)?;
             access_rules::remove_stored_collection(&db, name)?;
             db.remove_collection_contract(name)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         tracing::info!(sketches = %old.join(", "), "moved sketches of an older version to red.sketches");
         Ok(())
@@ -631,15 +628,14 @@ impl RedDBRuntime {
             match value {
                 Value::Blob(bytes) => entries.push(ProbabilisticStateEntry { name, bytes }),
                 Value::Text(_) if reject_legacy_hex => {
-                    return Err(RedDBError::Internal(format!(
-                        "legacy hex-encoded {kind} state for '{name}' is rejected after probabilistic state migrated to raw bytes"
-                    )));
+                    crate::bail!(Internal, "legacy hex-encoded {kind} state for '{name}' is rejected after probabilistic state migrated to raw bytes");
                 }
                 Value::Text(data_hex) => {
                     let bytes = hex::decode(data_hex.as_ref()).map_err(|err| {
-                        RedDBError::Internal(format!(
+                        crate::err!(
+                            Internal,
                             "invalid legacy hex-encoded {kind} state for '{name}': {err}"
-                        ))
+                        )
                     })?;
                     entries.push(ProbabilisticStateEntry { name, bytes });
                 }
@@ -708,9 +704,8 @@ impl RedDBRuntime {
         }
         if db.collection_contract(SKETCHES_STATE_COLLECTION).is_none() {
             db.save_collection_contract(sketches_state_collection_contract())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            db.persist_metadata()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
+            db.persist_metadata().map_err(RedDBError::internal)?;
         }
         Ok(())
     }
@@ -784,7 +779,7 @@ impl RedDBRuntime {
                     if own {
                         store
                             .delete(SKETCHES_STATE_COLLECTION, other)
-                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                            .map_err(RedDBError::internal)?;
                     }
                 }
                 Ok(())
@@ -839,7 +834,7 @@ impl RedDBRuntime {
         let (id, records) = self.add_row(collection, kind, false, || {
             store
                 .insert_auto(collection, entity)
-                .map_err(|err| RedDBError::Internal(err.to_string()))
+                .map_err(RedDBError::internal)
         })?;
         self.announce_new_row(collection, kind, id, records)?;
         self.mark_sketch_saved(kind_tag, name);
@@ -916,11 +911,7 @@ impl RedDBRuntime {
                 PROB_FILTER_STATE_PREFIX,
                 state.filters.read().get(name).map(|f| f.as_bytes()),
             ),
-            _ => {
-                return Err(RedDBError::Internal(
-                    "unknown probabilistic WAL kind".into(),
-                ))
-            }
+            _ => return Err(RedDBError::internal("unknown probabilistic WAL kind")),
         };
         if let Some(bytes) = bytes {
             self.append_probabilistic_snapshot_delta(kind, name, bytes.clone())?;
@@ -1006,9 +997,7 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .append_probabilistic_delta_record(kind, operation, name, operands)
-            .map_err(|err| {
-                RedDBError::Internal(format!("append probabilistic WAL delta: {err}"))
-            })?;
+            .map_err(|err| crate::err!(Internal, "append probabilistic WAL delta: {err}"))?;
         self.mark_sketch_unsaved(kind, name);
         Ok(())
     }
@@ -1039,11 +1028,7 @@ impl RedDBRuntime {
                     self.inner.probabilistic.sketches.read().contains_key(&name)
                 }
                 PROB_WAL_KIND_FILTER => self.inner.probabilistic.filters.read().contains_key(&name),
-                _ => {
-                    return Err(RedDBError::Internal(
-                        "unknown probabilistic WAL kind".into(),
-                    ))
-                }
+                _ => return Err(RedDBError::internal("unknown probabilistic WAL kind")),
             };
             if matches!(operation, PROB_WAL_OP_ADD | PROB_WAL_OP_DELETE) && !present {
                 let kind = prob_kind_tag_for_wal_kind(kind).unwrap_or("unknown");
@@ -1052,11 +1037,10 @@ impl RedDBRuntime {
                 ));
                 continue;
             }
-            if operation == PROB_WAL_OP_DROP && !operands.is_empty() {
-                return Err(RedDBError::Internal(
-                    "invalid probabilistic WAL drop".into(),
-                ));
-            }
+            crate::bail_if!(
+                operation == PROB_WAL_OP_DROP && !operands.is_empty(),
+                RedDBError::internal("invalid probabilistic WAL drop")
+            );
             self.apply_replayed_probabilistic_delta(kind, operation, &name, operands)?;
             self.inner.probabilistic.unsaved.lock().insert((kind, name));
         }
@@ -1081,14 +1065,13 @@ impl RedDBRuntime {
         }
         let mut touched = std::collections::BTreeSet::new();
         for (kind, _, name, _) in deltas {
-            if !matches!(
-                kind,
-                PROB_WAL_KIND_HLL | PROB_WAL_KIND_SKETCH | PROB_WAL_KIND_FILTER
-            ) {
-                return Err(RedDBError::Internal(
-                    "unknown probabilistic WAL kind".into(),
-                ));
-            }
+            crate::bail_if!(
+                !matches!(
+                    kind,
+                    PROB_WAL_KIND_HLL | PROB_WAL_KIND_SKETCH | PROB_WAL_KIND_FILTER
+                ),
+                RedDBError::internal("unknown probabilistic WAL kind")
+            );
             touched.insert((kind, name));
         }
         for (kind, name) in touched {
@@ -1109,7 +1092,7 @@ impl RedDBRuntime {
                 let bytes = single_probabilistic_operand(operands, "HLL snapshot")?;
                 let hll = crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(bytes)
                     .ok_or_else(|| {
-                    RedDBError::Internal(format!("invalid WAL HLL snapshot for '{name}'"))
+                    crate::err!(Internal, "invalid WAL HLL snapshot for '{name}'")
                 })?;
                 let mut hlls =
                     probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
@@ -1136,7 +1119,7 @@ impl RedDBRuntime {
                         &bytes,
                     )
                     .ok_or_else(|| {
-                        RedDBError::Internal(format!("invalid WAL SKETCH snapshot for '{name}'"))
+                        crate::err!(Internal, "invalid WAL SKETCH snapshot for '{name}'")
                     })?;
                 let mut sketches = probabilistic_write(
                     &self.inner.probabilistic.sketches,
@@ -1166,9 +1149,7 @@ impl RedDBRuntime {
                 let filter =
                     crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(&bytes)
                         .ok_or_else(|| {
-                            RedDBError::Internal(format!(
-                                "invalid WAL FILTER snapshot for '{name}'"
-                            ))
+                            crate::err!(Internal, "invalid WAL FILTER snapshot for '{name}'")
                         })?;
                 let mut filters = probabilistic_write(
                     &self.inner.probabilistic.filters,
@@ -1208,9 +1189,10 @@ impl RedDBRuntime {
                 filters.remove(name);
             }
             _ => {
-                return Err(RedDBError::Internal(format!(
+                crate::bail!(
+                    Internal,
                     "unknown probabilistic WAL delta kind={kind} operation={operation}"
-                )));
+                );
             }
         }
         Ok(())
@@ -1259,27 +1241,25 @@ impl RedDBRuntime {
                     ProbabilisticReadProjection::Freq { .. } => "sketch",
                     ProbabilisticReadProjection::Contains { .. } => "filter",
                 };
-                Err(RedDBError::Query(format!(
+                Err(crate::err!(
+                    Query,
                     "{} is only supported for {} collections; '{}' is {}",
                     probabilistic_projection_form(projection),
                     expected,
                     query.table,
                     crate::runtime::ddl::polymorphic_resolver::model_name(contract.declared_model)
-                )))
+                ))
             } else {
-                Err(RedDBError::NotFound(format!(
+                Err(crate::err!(
+                    NotFound,
                     "probabilistic collection '{}' not found",
                     query.table
-                )))
+                ))
             };
         };
 
-        if read_projections.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
-                query.table
-            )));
-        }
+        crate::bail_if!(read_projections.is_empty(), Query, "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
+                query.table);
 
         validate_probabilistic_read_kind(&query.table, actual_kind, &read_projections)?;
         let (columns, record) =
@@ -1313,12 +1293,7 @@ impl RedDBRuntime {
         );
         if is_mutation {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-            if self.current_xid().is_some() {
-                return Err(RedDBError::InvalidOperation(
-                    "probabilistic sketch/filter mutations are not supported inside an explicit transaction"
-                        .to_string(),
-                ));
-            }
+            crate::bail_if!(self.current_xid().is_some(), RedDBError::invalid_op("probabilistic sketch/filter mutations are not supported inside an explicit transaction"));
         }
         let store = self.inner.db.snapshot().store();
         let _publication = is_mutation.then(|| store.vault_publication_lock.lock());
@@ -1326,9 +1301,10 @@ impl RedDBRuntime {
         | ProbabilisticCommand::CreateSketch { name, .. }
         | ProbabilisticCommand::CreateFilter { name, .. } = cmd
         {
-            if super::impl_ddl::is_system_schema_name(name) {
-                return Err(RedDBError::Query("system schema is read-only".into()));
-            }
+            crate::bail_if!(
+                super::impl_ddl::is_system_schema_name(name),
+                RedDBError::query("system schema is read-only")
+            );
         }
         if let Some(result) = self.execute_versioned_probabilistic(raw_query, cmd)? {
             return Ok(result);
@@ -1358,29 +1334,28 @@ impl RedDBRuntime {
                             "create",
                         ));
                     }
-                    return Err(RedDBError::Query(format!("HLL '{}' already exists", name)));
+                    crate::bail!(Query, "HLL '{}' already exists", name);
                 }
                 let hll = crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
                     *precision,
                 )
                 .ok_or_else(|| {
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "HLL precision must be between 4 and 18, got {precision}"
-                    ))
+                    )
                 })?;
-                if self
-                    .inner
-                    .db
-                    .snapshot()
-                    .store()
-                    .get_collection(name)
-                    .is_some()
-                {
-                    return Err(RedDBError::InvalidOperation(format!(
-                        "collection '{}' already exists",
-                        name
-                    )));
-                }
+                crate::bail_if!(
+                    self.inner
+                        .db
+                        .snapshot()
+                        .store()
+                        .get_collection(name)
+                        .is_some(),
+                    InvalidOperation,
+                    "collection '{}' already exists",
+                    name
+                );
                 if persist_legacy {
                     self.append_probabilistic_snapshot_delta(
                         PROB_WAL_KIND_HLL,
@@ -1401,7 +1376,7 @@ impl RedDBRuntime {
                 let mut hlls = probabilistic_write(&state.hlls, "probabilistic HLL store");
                 let hll = hlls
                     .get_mut(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("HLL '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", name))?;
                 for elem in elements {
                     hll.add(elem.as_bytes());
                 }
@@ -1430,36 +1405,31 @@ impl RedDBRuntime {
             }
             ProbabilisticCommand::HllCount { names } => {
                 let hlls = probabilistic_read(&state.hlls, "probabilistic HLL store");
-                if names.is_empty() {
-                    return Err(RedDBError::Query(
-                        "HLL COUNT requires at least one HLL name".to_string(),
-                    ));
-                }
+                crate::bail_if!(
+                    names.is_empty(),
+                    RedDBError::query("HLL COUNT requires at least one HLL name")
+                );
                 if names.len() == 1 {
-                    let hll = hlls.get(&names[0]).ok_or_else(|| {
-                        RedDBError::NotFound(format!("HLL '{}' not found", names[0]))
-                    })?;
+                    let hll = hlls
+                        .get(&names[0])
+                        .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", names[0]))?;
                     let count = hll.count();
                     let mut result = UnifiedResult::with_columns(vec!["count".into()]);
                     let mut record = UnifiedRecord::new();
                     record.set("count", Value::UnsignedInteger(count));
                     result.push(record);
-                    Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: QueryMode::Sql,
-                        statement: "hll_count",
-                        engine: "runtime-probabilistic",
+                    Ok(RuntimeQueryResult::select(
+                        raw_query.to_string(),
+                        QueryMode::Sql,
+                        "hll_count",
+                        "runtime-probabilistic",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    })
+                    ))
                 } else {
                     let first_name = &names[0];
-                    let first = hlls.get(first_name).ok_or_else(|| {
-                        RedDBError::NotFound(format!("HLL '{}' not found", first_name))
-                    })?;
+                    let first = hlls
+                        .get(first_name)
+                        .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", first_name))?;
                     let expected_precision = first.precision();
                     let mut merged =
                         crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
@@ -1467,18 +1437,19 @@ impl RedDBRuntime {
                         )
                         .expect("loaded HLL precision is valid");
                     for name in names {
-                        let hll = hlls.get(name).ok_or_else(|| {
-                            RedDBError::NotFound(format!("HLL '{}' not found", name))
-                        })?;
-                        if hll.precision() != expected_precision {
-                            return Err(hll_precision_mismatch_error(
+                        let hll = hlls
+                            .get(name)
+                            .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", name))?;
+                        crate::bail_if!(
+                            hll.precision() != expected_precision,
+                            hll_precision_mismatch_error(
                                 "COUNT",
                                 first_name,
                                 expected_precision,
                                 name,
                                 hll.precision(),
-                            ));
-                        }
+                            )
+                        );
                         merged.merge(hll);
                     }
                     let count = merged.count();
@@ -1486,27 +1457,23 @@ impl RedDBRuntime {
                     let mut record = UnifiedRecord::new();
                     record.set("count", Value::UnsignedInteger(count));
                     result.push(record);
-                    Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: QueryMode::Sql,
-                        statement: "hll_count",
-                        engine: "runtime-probabilistic",
+                    Ok(RuntimeQueryResult::select(
+                        raw_query.to_string(),
+                        QueryMode::Sql,
+                        "hll_count",
+                        "runtime-probabilistic",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    })
+                    ))
                 }
             }
             ProbabilisticCommand::HllMerge { dest, sources } => {
                 let mut hlls = probabilistic_write(&state.hlls, "probabilistic HLL store");
                 let first_src = sources.first().ok_or_else(|| {
-                    RedDBError::Query("HLL MERGE requires at least one source HLL".into())
+                    RedDBError::query("HLL MERGE requires at least one source HLL")
                 })?;
-                let first = hlls.get(first_src).ok_or_else(|| {
-                    RedDBError::NotFound(format!("HLL '{}' not found", first_src))
-                })?;
+                let first = hlls
+                    .get(first_src)
+                    .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", first_src))?;
                 let expected_precision = first.precision();
                 let mut merged =
                     crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
@@ -1516,16 +1483,17 @@ impl RedDBRuntime {
                 for src in sources {
                     let hll = hlls
                         .get(src)
-                        .ok_or_else(|| RedDBError::NotFound(format!("HLL '{}' not found", src)))?;
-                    if hll.precision() != expected_precision {
-                        return Err(hll_precision_mismatch_error(
+                        .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", src))?;
+                    crate::bail_if!(
+                        hll.precision() != expected_precision,
+                        hll_precision_mismatch_error(
                             "MERGE",
                             first_src,
                             expected_precision,
                             src,
                             hll.precision(),
-                        ));
-                    }
+                        )
+                    );
                     merged.merge(hll);
                 }
                 if persist_legacy {
@@ -1557,7 +1525,7 @@ impl RedDBRuntime {
                 let hlls = probabilistic_read(&state.hlls, "probabilistic HLL store");
                 let hll = hlls
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("HLL '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", name))?;
                 let mut result = UnifiedResult::with_columns(vec![
                     "name".into(),
                     "precision".into(),
@@ -1573,17 +1541,13 @@ impl RedDBRuntime {
                     Value::UnsignedInteger(hll.memory_bytes() as u64),
                 );
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "hll_info",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "hll_info",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::DropHll { name, if_exists } => {
                 let mut hlls = probabilistic_write(&state.hlls, "probabilistic HLL store");
@@ -1595,7 +1559,7 @@ impl RedDBRuntime {
                             "drop",
                         ));
                     }
-                    return Err(RedDBError::NotFound(format!("HLL '{}' not found", name)));
+                    crate::bail!(NotFound, "HLL '{}' not found", name);
                 }
                 state
                     .unsaved
@@ -1619,14 +1583,9 @@ impl RedDBRuntime {
                 depth,
                 if_not_exists,
             } => {
-                if width
+                crate::bail_if!(width
                     .checked_mul(*depth)
-                    .is_none_or(|counters| counters > MAX_SKETCH_COUNTERS)
-                {
-                    return Err(RedDBError::Query(format!(
-                        "SKETCH WIDTH x DEPTH must not exceed {MAX_SKETCH_COUNTERS} counters, got {width} x {depth}"
-                    )));
-                }
+                    .is_none_or(|counters| counters > MAX_SKETCH_COUNTERS), Query, "SKETCH WIDTH x DEPTH must not exceed {MAX_SKETCH_COUNTERS} counters, got {width} x {depth}");
                 let mut sketches =
                     probabilistic_write(&state.sketches, "probabilistic sketch store");
                 if sketches.contains_key(name) {
@@ -1637,24 +1596,19 @@ impl RedDBRuntime {
                             "create",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "SKETCH '{}' already exists",
-                        name
-                    )));
+                    crate::bail!(Query, "SKETCH '{}' already exists", name);
                 }
-                if self
-                    .inner
-                    .db
-                    .snapshot()
-                    .store()
-                    .get_collection(name)
-                    .is_some()
-                {
-                    return Err(RedDBError::InvalidOperation(format!(
-                        "collection '{}' already exists",
-                        name
-                    )));
-                }
+                crate::bail_if!(
+                    self.inner
+                        .db
+                        .snapshot()
+                        .store()
+                        .get_collection(name)
+                        .is_some(),
+                    InvalidOperation,
+                    "collection '{}' already exists",
+                    name
+                );
                 let sketch = crate::storage::primitives::count_min_sketch::CountMinSketch::new(
                     *width, *depth,
                 );
@@ -1690,7 +1644,7 @@ impl RedDBRuntime {
                     probabilistic_write(&state.sketches, "probabilistic sketch store");
                 let sketch = sketches
                     .get_mut(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("SKETCH '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", name))?;
                 sketch.add(element.as_bytes(), *count);
                 if persist_legacy {
                     self.append_probabilistic_add_delta(
@@ -1716,44 +1670,40 @@ impl RedDBRuntime {
                 let sketches = probabilistic_read(&state.sketches, "probabilistic sketch store");
                 let sketch = sketches
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("SKETCH '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", name))?;
                 let estimate = sketch.estimate(element.as_bytes());
                 let mut result = UnifiedResult::with_columns(vec!["estimate".into()]);
                 let mut record = UnifiedRecord::new();
                 record.set("estimate", Value::UnsignedInteger(estimate));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "sketch_count",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "sketch_count",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::SketchMerge { dest, sources } => {
                 let mut sketches =
                     probabilistic_write(&state.sketches, "probabilistic sketch store");
-                let first_src = sketches.get(&sources[0]).ok_or_else(|| {
-                    RedDBError::NotFound(format!("SKETCH '{}' not found", sources[0]))
-                })?;
+                let first_src = sketches
+                    .get(&sources[0])
+                    .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", sources[0]))?;
                 let mut merged = crate::storage::primitives::count_min_sketch::CountMinSketch::new(
                     first_src.width(),
                     first_src.depth(),
                 );
                 for src in sources {
-                    let sketch = sketches.get(src).ok_or_else(|| {
-                        RedDBError::NotFound(format!("SKETCH '{}' not found", src))
-                    })?;
-                    if !merged.merge(sketch) {
-                        return Err(RedDBError::Query(format!(
-                            "SKETCH '{}' has incompatible dimensions",
-                            src
-                        )));
-                    }
+                    let sketch = sketches
+                        .get(src)
+                        .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", src))?;
+                    crate::bail_if!(
+                        !merged.merge(sketch),
+                        Query,
+                        "SKETCH '{}' has incompatible dimensions",
+                        src
+                    );
                 }
                 if persist_legacy {
                     self.append_probabilistic_snapshot_delta(
@@ -1784,7 +1734,7 @@ impl RedDBRuntime {
                 let sketches = probabilistic_read(&state.sketches, "probabilistic sketch store");
                 let sketch = sketches
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("SKETCH '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", name))?;
                 let mut result = UnifiedResult::with_columns(vec![
                     "name".into(),
                     "width".into(),
@@ -1802,17 +1752,13 @@ impl RedDBRuntime {
                     Value::UnsignedInteger(sketch.memory_bytes() as u64),
                 );
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "sketch_info",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "sketch_info",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::DropSketch { name, if_exists } => {
                 let mut sketches =
@@ -1825,7 +1771,7 @@ impl RedDBRuntime {
                             "drop",
                         ));
                     }
-                    return Err(RedDBError::NotFound(format!("SKETCH '{}' not found", name)));
+                    crate::bail!(NotFound, "SKETCH '{}' not found", name);
                 }
                 state
                     .unsaved
@@ -1848,11 +1794,11 @@ impl RedDBRuntime {
                 capacity,
                 if_not_exists,
             } => {
-                if *capacity > MAX_FILTER_CAPACITY {
-                    return Err(RedDBError::Query(format!(
-                        "FILTER CAPACITY must not exceed {MAX_FILTER_CAPACITY}, got {capacity}"
-                    )));
-                }
+                crate::bail_if!(
+                    *capacity > MAX_FILTER_CAPACITY,
+                    Query,
+                    "FILTER CAPACITY must not exceed {MAX_FILTER_CAPACITY}, got {capacity}"
+                );
                 let mut filters = probabilistic_write(&state.filters, "probabilistic filter store");
                 if filters.contains_key(name) {
                     if *if_not_exists {
@@ -1862,24 +1808,19 @@ impl RedDBRuntime {
                             "create",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "FILTER '{}' already exists",
-                        name
-                    )));
+                    crate::bail!(Query, "FILTER '{}' already exists", name);
                 }
-                if self
-                    .inner
-                    .db
-                    .snapshot()
-                    .store()
-                    .get_collection(name)
-                    .is_some()
-                {
-                    return Err(RedDBError::InvalidOperation(format!(
-                        "collection '{}' already exists",
-                        name
-                    )));
-                }
+                crate::bail_if!(
+                    self.inner
+                        .db
+                        .snapshot()
+                        .store()
+                        .get_collection(name)
+                        .is_some(),
+                    InvalidOperation,
+                    "collection '{}' already exists",
+                    name
+                );
                 let filter =
                     crate::storage::primitives::cuckoo_filter::CuckooFilter::new(*capacity);
                 if persist_legacy {
@@ -1906,10 +1847,13 @@ impl RedDBRuntime {
                 let mut filters = probabilistic_write(&state.filters, "probabilistic filter store");
                 let filter = filters
                     .get_mut(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("FILTER '{}' not found", name)))?;
-                if !filter.insert(element.as_bytes()) {
-                    return Err(RedDBError::Query(format!("FILTER '{}' is full", name)));
-                }
+                    .ok_or_else(|| crate::err!(NotFound, "FILTER '{}' not found", name))?;
+                crate::bail_if!(
+                    !filter.insert(element.as_bytes()),
+                    Query,
+                    "FILTER '{}' is full",
+                    name
+                );
                 if persist_legacy {
                     self.append_probabilistic_add_delta(
                         PROB_WAL_KIND_FILTER,
@@ -1934,29 +1878,25 @@ impl RedDBRuntime {
                 let filters = probabilistic_read(&state.filters, "probabilistic filter store");
                 let filter = filters
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("FILTER '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "FILTER '{}' not found", name))?;
                 let exists = filter.contains(element.as_bytes());
                 let mut result = UnifiedResult::with_columns(vec!["exists".into()]);
                 let mut record = UnifiedRecord::new();
                 record.set("exists", Value::Boolean(exists));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "filter_check",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "filter_check",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::FilterDelete { name, element } => {
                 let mut filters = probabilistic_write(&state.filters, "probabilistic filter store");
                 let filter = filters
                     .get_mut(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("FILTER '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "FILTER '{}' not found", name))?;
                 let removed = filter.delete(element.as_bytes());
                 if persist_legacy {
                     self.append_probabilistic_delete_delta(
@@ -1986,28 +1926,24 @@ impl RedDBRuntime {
                 let filters = probabilistic_read(&state.filters, "probabilistic filter store");
                 let filter = filters
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("FILTER '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "FILTER '{}' not found", name))?;
                 let mut result = UnifiedResult::with_columns(vec!["count".into()]);
                 let mut record = UnifiedRecord::new();
                 record.set("count", Value::UnsignedInteger(filter.count() as u64));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "filter_count",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "filter_count",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::FilterInfo { name } => {
                 let filters = probabilistic_read(&state.filters, "probabilistic filter store");
                 let filter = filters
                     .get(name)
-                    .ok_or_else(|| RedDBError::NotFound(format!("FILTER '{}' not found", name)))?;
+                    .ok_or_else(|| crate::err!(NotFound, "FILTER '{}' not found", name))?;
                 let mut result = UnifiedResult::with_columns(vec![
                     "name".into(),
                     "count".into(),
@@ -2023,17 +1959,13 @@ impl RedDBRuntime {
                     Value::UnsignedInteger(filter.memory_bytes() as u64),
                 );
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "filter_info",
-                    engine: "runtime-probabilistic",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "filter_info",
+                    "runtime-probabilistic",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             ProbabilisticCommand::DropFilter { name, if_exists } => {
                 let mut filters = probabilistic_write(&state.filters, "probabilistic filter store");
@@ -2045,7 +1977,7 @@ impl RedDBRuntime {
                             "drop",
                         ));
                     }
-                    return Err(RedDBError::NotFound(format!("FILTER '{}' not found", name)));
+                    crate::bail!(NotFound, "FILTER '{}' not found", name);
                 }
                 state
                     .unsaved
@@ -2101,28 +2033,29 @@ fn parse_probabilistic_read_projection(
 }
 
 fn single_probabilistic_operand(mut operands: Vec<Vec<u8>>, context: &str) -> RedDBResult<Vec<u8>> {
-    if operands.len() != 1 {
-        return Err(RedDBError::Internal(format!(
-            "{context} WAL delta expected one operand, got {}",
-            operands.len()
-        )));
-    }
+    crate::bail_if!(
+        operands.len() != 1,
+        Internal,
+        "{context} WAL delta expected one operand, got {}",
+        operands.len()
+    );
     Ok(operands.remove(0))
 }
 
 fn sketch_add_operands(mut operands: Vec<Vec<u8>>) -> RedDBResult<(Vec<u8>, u64)> {
-    if operands.len() != 2 {
-        return Err(RedDBError::Internal(format!(
-            "SKETCH ADD WAL delta expected two operands, got {}",
-            operands.len()
-        )));
-    }
+    crate::bail_if!(
+        operands.len() != 2,
+        Internal,
+        "SKETCH ADD WAL delta expected two operands, got {}",
+        operands.len()
+    );
     let count_bytes = operands.remove(1);
     let count_array: [u8; 8] = count_bytes.as_slice().try_into().map_err(|_| {
-        RedDBError::Internal(format!(
+        crate::err!(
+            Internal,
             "SKETCH ADD WAL delta count expected 8 bytes, got {}",
             count_bytes.len()
-        ))
+        )
     })?;
     Ok((operands.remove(0), u64::from_le_bytes(count_array)))
 }
@@ -2138,15 +2071,15 @@ fn validate_probabilistic_read_kind(
             ProbabilisticReadProjection::Freq { .. } => "sketch",
             ProbabilisticReadProjection::Contains { .. } => "filter",
         };
-        if actual_kind != expected_kind {
-            return Err(RedDBError::Query(format!(
-                "{} is only supported for {} collections; '{}' is {}",
-                probabilistic_projection_form(projection),
-                expected_kind,
-                collection,
-                actual_kind
-            )));
-        }
+        crate::bail_if!(
+            actual_kind != expected_kind,
+            Query,
+            "{} is only supported for {} collections; '{}' is {}",
+            probabilistic_projection_form(projection),
+            expected_kind,
+            collection,
+            actual_kind
+        );
     }
     Ok(())
 }
@@ -2168,9 +2101,9 @@ impl RedDBRuntime {
             match projection {
                 ProbabilisticReadProjection::Cardinality { label } => {
                     let hlls = probabilistic_read(&state.hlls, "probabilistic HLL store");
-                    let hll = hlls.get(collection).ok_or_else(|| {
-                        RedDBError::NotFound(format!("HLL '{}' not found", collection))
-                    })?;
+                    let hll = hlls
+                        .get(collection)
+                        .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", collection))?;
                     columns.push(label.clone());
                     record.set(label, Value::UnsignedInteger(hll.count()));
                 }
@@ -2178,7 +2111,7 @@ impl RedDBRuntime {
                     let sketches =
                         probabilistic_read(&state.sketches, "probabilistic sketch store");
                     let sketch = sketches.get(collection).ok_or_else(|| {
-                        RedDBError::NotFound(format!("SKETCH '{}' not found", collection))
+                        crate::err!(NotFound, "SKETCH '{}' not found", collection)
                     })?;
                     columns.push(label.clone());
                     record.set(
@@ -2189,7 +2122,7 @@ impl RedDBRuntime {
                 ProbabilisticReadProjection::Contains { element, label } => {
                     let filters = probabilistic_read(&state.filters, "probabilistic filter store");
                     let filter = filters.get(collection).ok_or_else(|| {
-                        RedDBError::NotFound(format!("FILTER '{}' not found", collection))
+                        crate::err!(NotFound, "FILTER '{}' not found", collection)
                     })?;
                     columns.push(label.clone());
                     record.set(label, Value::Boolean(filter.contains(element.as_bytes())));
@@ -2243,20 +2176,19 @@ fn projection_function(projection: &Projection) -> Option<(&str, &[Projection])>
 }
 
 fn projection_single_text_arg(function: &str, args: &[Projection]) -> RedDBResult<String> {
-    if args.len() != 1 {
-        return Err(RedDBError::Query(format!(
-            "{function}(...) expects exactly one string literal"
-        )));
-    }
+    crate::bail_if!(
+        args.len() != 1,
+        Query,
+        "{function}(...) expects exactly one string literal"
+    );
     match &args[0] {
         Projection::Column(column) => reddb_rql::projection_literal::literal_text(column)
             .map(ToString::to_string)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("{function}(...) expects a string literal argument"))
-            }),
-        _ => Err(RedDBError::Query(format!(
+            .ok_or_else(|| crate::err!(Query, "{function}(...) expects a string literal argument")),
+        _ => Err(crate::err!(
+            Query,
             "{function}(...) expects a string literal argument"
-        ))),
+        )),
     }
 }
 
@@ -3067,7 +2999,7 @@ mod b148_tests {
 
     #[test]
     fn b148_oversized_create_statements_are_rejected_before_allocation() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for (name, statement, bound) in [
             (
                 "s",

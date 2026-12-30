@@ -330,9 +330,10 @@ impl HttpClient {
             .text()
             .await
             .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
-        if !status.is_success() {
-            return Err(http_err(status, Some(Value::String(text))));
-        }
+        crate::bail_if!(
+            !status.is_success(),
+            http_err(status, Some(Value::String(text)))
+        );
         let mut out = Vec::new();
         for block in text.split("\n\n") {
             let Some(line) = block.lines().find(|line| line.starts_with("data: ")) else {
@@ -430,9 +431,7 @@ async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
             Err(_) => Some(Value::String(text.clone())),
         }
     };
-    if !status.is_success() {
-        return Err(http_err(status, body));
-    }
+    crate::bail_if!(!status.is_success(), http_err(status, body));
     if let Some(Value::Object(map)) = &body {
         if let Some(Value::Bool(false)) = map.get("ok") {
             let msg = map

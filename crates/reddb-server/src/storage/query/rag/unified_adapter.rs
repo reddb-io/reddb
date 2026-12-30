@@ -107,9 +107,8 @@ impl UnifiedStoreAdapter {
             self.store.list_collections()
         };
         for col_name in &collection_names {
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {
@@ -227,9 +226,8 @@ impl UnifiedStoreAdapter {
                 }
             }
 
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {
@@ -358,9 +356,8 @@ impl UnifiedStoreAdapter {
         matches: &mut std::collections::HashSet<EntityId>,
     ) -> Result<(), ExecutionError> {
         for col_name in &self.store.list_collections() {
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {

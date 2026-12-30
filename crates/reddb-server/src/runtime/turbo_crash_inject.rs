@@ -19,7 +19,7 @@ mod test_only {
     pub fn install(
         injector: Option<Arc<dyn TurboCrashInjector>>,
     ) -> Option<Arc<dyn TurboCrashInjector>> {
-        let mut guard = INJECTOR.write().expect("turbo injector lock");
+        let mut guard = INJECTOR.write().expect("");
         std::mem::replace(&mut *guard, injector)
     }
 

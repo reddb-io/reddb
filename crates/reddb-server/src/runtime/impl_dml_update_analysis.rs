@@ -237,9 +237,7 @@ pub(super) fn ordered_update_target_ids(
     let key_count = entity_ids
         .len()
         .checked_mul(order_by.len())
-        .ok_or_else(|| {
-            RedDBError::Query("UPDATE ordering key count exceeds addressable memory".into())
-        })?;
+        .ok_or_else(|| RedDBError::query("UPDATE ordering key count exceeds addressable memory"))?;
     let mut keys = Vec::with_capacity(key_count);
     let mut targets = Vec::with_capacity(entity_ids.len());
     let mut budget_failure = None;
@@ -399,9 +397,7 @@ mod tests {
 
     fn values(runtime: &RedDBRuntime) -> Vec<i64> {
         runtime
-            .exec("SELECT n FROM counters ORDER BY id")
-            .result
-            .records
+            .rows("SELECT n FROM counters ORDER BY id")
             .iter()
             .map(|row| match row.get("n") {
                 Some(Value::Integer(n)) => *n,
@@ -607,7 +603,7 @@ mod tests {
                 })
                 .expect(""));
         }
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         let stored = crate::runtime::record_search::StoredRows::of(&runtime.db(), "ordered_rows");
         let ids = [EntityId::new(1), EntityId::new(2), EntityId::new(3)];
         for (direction, expected) in [("ASC", [3, 2]), ("DESC", [1, 2])] {

@@ -148,9 +148,7 @@ mod tests {
                         expected.map(Value::Integer)
                     );
                     let rows = runtime
-                        .exec(&format!("SELECT key FROM counts WHERE key = '{key}'"))
-                        .result
-                        .records
+                        .rows(&format!("SELECT key FROM counts WHERE key = '{key}'"))
                         .len();
                     assert_eq!(rows, usize::from(expected.is_some()));
                 }
@@ -558,7 +556,7 @@ pub(super) fn increment(
     if !leader {
         return receive
             .recv()
-            .map_err(|_| RedDBError::Internal("counter publication was interrupted".into()))?
+            .map_err(|_| RedDBError::internal("counter publication was interrupted"))?
             .map_err(RedDBError::Internal);
     }
     let _key = row.lock();

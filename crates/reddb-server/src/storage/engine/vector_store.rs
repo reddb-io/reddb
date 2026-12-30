@@ -112,16 +112,15 @@ impl VectorSegment {
         vector: Vec<f32>,
         metadata: MetadataEntry,
     ) -> Result<(), VectorStoreError> {
-        if !self.can_write() {
-            return Err(VectorStoreError::SegmentSealed);
-        }
+        crate::bail_if!(!self.can_write(), VectorStoreError::SegmentSealed);
 
-        if vector.len() != self.dimension {
-            return Err(VectorStoreError::DimensionMismatch {
+        crate::bail_if!(
+            vector.len() != self.dimension,
+            VectorStoreError::DimensionMismatch {
                 expected: self.dimension,
                 got: vector.len(),
-            });
-        }
+            }
+        );
 
         self.bloom.insert(&id.to_le_bytes());
         self.vectors.insert(id, vector);
@@ -146,9 +145,7 @@ impl VectorSegment {
     }
 
     pub fn delete(&mut self, id: VectorId) -> Result<bool, VectorStoreError> {
-        if !self.can_write() {
-            return Err(VectorStoreError::SegmentSealed);
-        }
+        crate::bail_if!(!self.can_write(), VectorStoreError::SegmentSealed);
 
         let existed = self.vectors.remove(&id).is_some();
         if existed {
@@ -231,9 +228,8 @@ impl VectorSegment {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> Vec<SearchResult> {
-        let hnsw = match &self.hnsw_index {
-            Some(h) => h,
-            None => return self.brute_force_search(query, k, filter),
+        let Some(hnsw) = &self.hnsw_index else {
+            return self.brute_force_search(query, k, filter);
         };
 
         let hnsw_results = if let Some(f) = filter {
@@ -327,12 +323,13 @@ impl VectorCollection {
         vector: Vec<f32>,
         metadata: Option<MetadataEntry>,
     ) -> Result<VectorId, VectorStoreError> {
-        if vector.len() != self.dimension {
-            return Err(VectorStoreError::DimensionMismatch {
+        crate::bail_if!(
+            vector.len() != self.dimension,
+            VectorStoreError::DimensionMismatch {
                 expected: self.dimension,
                 got: vector.len(),
-            });
-        }
+            }
+        );
         let segment_id = self.ensure_growing_segment();
         let segment = self.segments.get_mut(&segment_id).unwrap();
 
@@ -353,12 +350,13 @@ impl VectorCollection {
         vector: Vec<f32>,
         metadata: Option<MetadataEntry>,
     ) -> Result<(), VectorStoreError> {
-        if vector.len() != self.dimension {
-            return Err(VectorStoreError::DimensionMismatch {
+        crate::bail_if!(
+            vector.len() != self.dimension,
+            VectorStoreError::DimensionMismatch {
                 expected: self.dimension,
                 got: vector.len(),
-            });
-        }
+            }
+        );
         let segment_id = self.ensure_growing_segment();
         let segment = self.segments.get_mut(&segment_id).unwrap();
 
@@ -416,13 +414,10 @@ impl VectorCollection {
             None => return Ok(false),
         };
 
-        let segment = match self.segments.get_mut(&segment_id) {
-            Some(s) => s,
-            None => return Ok(false),
+        let Some(segment) = self.segments.get_mut(&segment_id) else {
+            return Ok(false);
         };
-        if !segment.can_write() {
-            return Err(VectorStoreError::SegmentSealed);
-        }
+        crate::bail_if!(!segment.can_write(), VectorStoreError::SegmentSealed);
 
         let deleted = segment.delete(id)?;
         if deleted {

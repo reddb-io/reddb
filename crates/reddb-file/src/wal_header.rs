@@ -36,23 +36,21 @@ pub fn encode_marked_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
 }
 
 pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Result<WalFileHeader> {
-    if &header[0..4] != WAL_FILE_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid WAL magic bytes",
-        ));
-    }
+    crate::bail_if!(
+        &header[0..4] != WAL_FILE_MAGIC,
+        io::Error::new(io::ErrorKind::InvalidData, "Invalid WAL magic bytes",)
+    );
 
     let version = header[4];
-    if version != WAL_FILE_VERSION
-        && version != WAL_FILE_VERSION_V2
-        && version != WAL_FILE_VERSION_V4
-    {
-        return Err(io::Error::new(
+    crate::bail_if!(
+        version != WAL_FILE_VERSION
+            && version != WAL_FILE_VERSION_V2
+            && version != WAL_FILE_VERSION_V4,
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Unsupported WAL version: {version}"),
-        ));
-    }
+        )
+    );
 
     Ok(WalFileHeader {
         version,

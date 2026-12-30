@@ -387,7 +387,7 @@ fn graph_policy_changes_invalidate_cached_paths() {
         }
         let query = "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label";
         for _ in 0..2 {
-            assert_eq!(rt.exec(query).result.records.len(), 1);
+            assert_eq!(rt.rows(query).len(), 1);
         }
         rt.exec("DROP POLICY edges ON links");
         let revoked = rt.exec(query);
@@ -398,10 +398,10 @@ fn graph_policy_changes_invalidate_cached_paths() {
             rt.result_cache_metrics()
         );
         rt.exec("CREATE POLICY edges ON EDGES OF links USING (false)");
-        assert!(rt.exec(query).result.records.is_empty());
+        assert!(rt.rows(query).is_empty());
         rt.exec("DROP POLICY edges ON links");
         rt.exec("CREATE POLICY edges ON EDGES OF links USING (true)");
-        assert_eq!(rt.exec(query).result.records.len(), 1);
+        assert_eq!(rt.rows(query).len(), 1);
     }
 }
 

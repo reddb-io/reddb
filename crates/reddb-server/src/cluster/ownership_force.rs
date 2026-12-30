@@ -37,9 +37,7 @@ impl OperatorReason {
     pub fn new(text: impl Into<String>) -> Result<Self, EmptyOperatorReason> {
         let text = text.into();
         let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(EmptyOperatorReason);
-        }
+        crate::bail_if!(trimmed.is_empty(), EmptyOperatorReason);
         Ok(Self(trimmed.to_string()))
     }
 

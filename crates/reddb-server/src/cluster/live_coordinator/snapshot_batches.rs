@@ -49,12 +49,8 @@ impl SnapshotBatchStream {
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
         let size = request.encoded_len();
-        if size > message_limit {
-            return Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk {chunk_index} (1 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
-                request.collection, request.range_id
-            )));
-        }
+        crate::bail_if!(size > message_limit, InvalidOperation, "snapshot {}/{} chunk {chunk_index} (1 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id);
         Ok(())
     }
 }
@@ -105,14 +101,12 @@ impl Iterator for SnapshotBatchStream {
         let size = request.encoded_len();
         if size > self.message_limit {
             self.done = true;
-            return Some(Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {} bytes",
+            return Some(Err(crate::err!(InvalidOperation, "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {} bytes",
                 request.collection,
                 request.range_id,
                 self.chunk_index,
                 fragments.len(),
-                self.message_limit
-            ))));
+                self.message_limit)));
         }
         self.chunk_index += 1;
         self.done = request.snapshot_final;
@@ -132,12 +126,8 @@ pub(super) fn stream(
         request.reset_range_before_apply = true;
         request.snapshot_final = true;
         let size = request.encoded_len();
-        if size > message_limit {
-            return Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk 0 (0 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
-                request.collection, request.range_id
-            )));
-        }
+        crate::bail_if!(size > message_limit, InvalidOperation, "snapshot {}/{} chunk 0 (0 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id);
     } else {
         let mut scratch = Vec::new();
         let mut chunk_index = 0usize;

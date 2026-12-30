@@ -251,11 +251,12 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
     type Transaction = UnavailableTransaction;
 
     fn admit(&self, statement: &QueryExpr) -> Result<()> {
-        if matches!(statement, QueryExpr::Update(_) | QueryExpr::Delete(_)) {
-            return Err(LocalReadError::Unsupported(
+        crate::bail_if!(
+            matches!(statement, QueryExpr::Update(_) | QueryExpr::Delete(_)),
+            LocalReadError::Unsupported(
                 "paged local storage currently supports INSERT mutations only",
-            ));
-        }
+            )
+        );
         Ok(())
     }
 
@@ -289,11 +290,10 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
                     "paged local storage currently supports INSERT mutations only",
                 ));
             };
-            if name.as_ref().is_some_and(|name| name != collection) {
-                return Err(LocalReadError::Unsupported(
-                    "one paged mutation may target only one table",
-                ));
-            }
+            crate::bail_if!(
+                name.as_ref().is_some_and(|name| name != collection),
+                LocalReadError::Unsupported("one paged mutation may target only one table",)
+            );
             name = Some(collection.clone());
             let mut budget = reddb_file::native_value::DecodeBudget::new(RECORD_BYTES_MAX);
             let (entity, metadata) =
@@ -302,26 +302,24 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
                     reddb_file::STORE_VERSION_CURRENT,
                     &mut budget,
                 )?;
-            if metadata.is_some()
-                || entity.logical_id() != entity.id
-                || entity.xmin != 0
-                || entity.xmax != 0
-            {
-                return Err(LocalReadError::Unsupported(
+            crate::bail_if!(
+                metadata.is_some()
+                    || entity.logical_id() != entity.id
+                    || entity.xmin != 0
+                    || entity.xmax != 0,
+                LocalReadError::Unsupported(
                     "paged local INSERT requires committed rows without metadata",
-                ));
-            }
+                )
+            );
             required_capabilities |=
                 crate::storage::entity_codec::required_file_capabilities(&entity);
             records.push((entity.id.raw(), record.clone()));
         }
-        if records.first().map(|(id, _)| *id)
-            != Some(self.store.next_entity_id().map_err(storage_error)?)
-        {
-            return Err(LocalReadError::Unsupported(
-                "paged local storage does not update existing rows yet",
-            ));
-        }
+        crate::bail_if!(
+            records.first().map(|(id, _)| *id)
+                != Some(self.store.next_entity_id().map_err(storage_error)?),
+            LocalReadError::Unsupported("paged local storage does not update existing rows yet",)
+        );
         self.store
             .insert_records(
                 name.as_deref().expect("nonempty actions"),

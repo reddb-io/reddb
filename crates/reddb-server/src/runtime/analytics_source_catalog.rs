@@ -42,8 +42,7 @@ pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSo
 }
 
 fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
-    let sql = reddb_rql::Lexer::try_after_trivia(sql)
-        .map_err(|err| RedDBError::Query(err.to_string()))?;
+    let sql = reddb_rql::Lexer::try_after_trivia(sql).map_err(RedDBError::query)?;
     let trimmed = sql.trim_end().trim_end_matches(';');
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() < 3
@@ -52,16 +51,16 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
     {
         return Ok(None);
     }
-    if !tokens[2].eq_ignore_ascii_case("SOURCE") {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        !tokens[2].eq_ignore_ascii_case("SOURCE"),
+        RedDBError::query(
             "CREATE ANALYTICS is not supported in Analytics v0 — \
              use CREATE METRIC <dotted.path> for the metric-centric \
              catalog, or CREATE ANALYTICS SOURCE … to register a \
              source profile over an ordinary collection \
              (PRD #782 non-goal)"
-                .to_string(),
-        ));
-    }
+        )
+    );
 
     let mut cursor = 3;
     let name = take_ident(&tokens, &mut cursor, "analytics source name")?;
@@ -90,10 +89,11 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
             expect_keyword(&tokens, &mut cursor, "FIELD")?;
             properties_field = Some(take_ident(&tokens, &mut cursor, "properties field")?);
         } else {
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "analytics source DDL has unexpected token '{}'",
                 tokens[cursor]
-            )));
+            );
         }
     }
 
@@ -101,11 +101,11 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
         name,
         collection,
         time_field: time_field
-            .ok_or_else(|| RedDBError::Query("analytics source requires TIME FIELD".into()))?,
+            .ok_or_else(|| RedDBError::query("analytics source requires TIME FIELD"))?,
         event_field: event_field
-            .ok_or_else(|| RedDBError::Query("analytics source requires EVENT FIELD".into()))?,
+            .ok_or_else(|| RedDBError::query("analytics source requires EVENT FIELD"))?,
         actor_field: actor_field
-            .ok_or_else(|| RedDBError::Query("analytics source requires ACTOR FIELD".into()))?,
+            .ok_or_else(|| RedDBError::query("analytics source requires ACTOR FIELD"))?,
         session_field,
         properties_field,
     }))
@@ -130,12 +130,12 @@ pub fn create(
     validate_collection(contracts, &input)?;
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.name == input.name) {
-        return Err(RedDBError::Query(format!(
-            "analytics source '{}' already exists",
-            input.name
-        )));
-    }
+    crate::bail_if!(
+        entries.iter().any(|entry| entry.name == input.name),
+        Query,
+        "analytics source '{}' already exists",
+        input.name
+    );
 
     let profile = AnalyticsSourceProfile {
         name: input.name,
@@ -164,33 +164,33 @@ fn validate_collection(
         .iter()
         .find(|contract| contract.name == input.collection)
     else {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "analytics source backing collection '{}' does not exist",
             input.collection
-        )));
+        );
     };
-    if !matches!(
-        contract.declared_model,
-        CollectionModel::TABLE | CollectionModel::Document
-    ) {
-        return Err(RedDBError::Query(format!(
-            "analytics source backing collection '{}' must be a table or document collection",
-            input.collection
-        )));
-    }
+    crate::bail_if!(
+        !matches!(
+            contract.declared_model,
+            CollectionModel::TABLE | CollectionModel::Document
+        ),
+        Query,
+        "analytics source backing collection '{}' must be a table or document collection",
+        input.collection
+    );
 
     if contract.declared_model == CollectionModel::TABLE {
         for field in required_fields(input) {
-            if !contract
-                .declared_columns
-                .iter()
-                .any(|column| column.name == field)
-            {
-                return Err(RedDBError::Query(format!(
-                    "analytics source field '{field}' does not exist on backing collection '{}'",
-                    input.collection
-                )));
-            }
+            crate::bail_if!(
+                !contract
+                    .declared_columns
+                    .iter()
+                    .any(|column| column.name == field),
+                Query,
+                "analytics source field '{field}' does not exist on backing collection '{}'",
+                input.collection
+            );
         }
     }
     Ok(())
@@ -212,15 +212,14 @@ fn required_fields(input: &CreateAnalyticsSourceProfile) -> Vec<&str> {
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid analytics source {label} '{value}'"
-        )));
-    }
+    crate::bail_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        Query,
+        "invalid analytics source {label} '{value}'"
+    );
     Ok(())
 }
 
@@ -239,16 +238,15 @@ fn expect_keyword(tokens: &[&str], cursor: &mut usize, expected: &str) -> RedDBR
     if consume_keyword(tokens, cursor, expected) {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "analytics source DDL expected {expected}"
-    )))
+    ))
 }
 
 fn take_ident(tokens: &[&str], cursor: &mut usize, label: &str) -> RedDBResult<String> {
     let Some(token) = tokens.get(*cursor) else {
-        return Err(RedDBError::Query(format!(
-            "analytics source DDL expected {label}"
-        )));
+        crate::bail!(Query, "analytics source DDL expected {label}");
     };
     *cursor += 1;
     Ok((*token).to_string())
@@ -372,7 +370,7 @@ mod tests {
             "-- note\r\n",
             " \t/* outer /* inner */ tail */-- more\r\n/**/",
         ] {
-            let rt = crate::RedDBRuntime::in_memory().unwrap();
+            let rt = crate::RedDBRuntime::mem();
             for ddl in [
                 "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
                 CREATE,
@@ -389,7 +387,7 @@ mod tests {
 
     #[test]
     fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
-        let rt = crate::RedDBRuntime::in_memory().unwrap();
+        let rt = crate::RedDBRuntime::mem();
         rt.exec("CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)");
         for prefix in ["/*", "/* outer /* inner */ "] {
             let err = rt.exec_err(&format!("{prefix}{CREATE}"));
@@ -490,7 +488,7 @@ mod tests {
             "SELECT name FROM red.analytics.sources",
             "SELECT name FROM ReD.analytics.sources",
         ] {
-            let rows = rt.exec(sql).result.records;
+            let rows = rt.rows(sql);
             let mut names: Vec<_> = rows
                 .iter()
                 .map(|row| match row.get("name") {

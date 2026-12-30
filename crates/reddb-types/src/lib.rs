@@ -3,6 +3,16 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::cast_possible_truncation)]
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
 pub mod canonical_key;
 pub mod cast_catalog;
 pub mod catalog;

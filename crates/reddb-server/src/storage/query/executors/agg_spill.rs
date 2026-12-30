@@ -401,11 +401,10 @@ where
         }
         let mut buffer = Vec::new();
         for (index, mut groups) in self.partitions.into_iter().enumerate() {
-            if groups.len() > groups_max {
-                return Err(spill_error(SpillError::PartitionTooLarge {
-                    limit: groups_max,
-                }));
-            }
+            crate::bail_if!(
+                groups.len() > groups_max,
+                spill_error(SpillError::PartitionTooLarge { limit: groups_max })
+            );
             for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
                 let mut range_budget = SpillDecodeBudget::new(decode_limit);
                 let budget = batch_budgets
@@ -417,12 +416,13 @@ where
                     batch.bytes
                 };
                 let size = usize::try_from(size).unwrap_or(usize::MAX);
-                if self.mem_limit_bytes > 0 && size > self.mem_limit_bytes {
-                    return Err(spill_error(SpillError::BatchTooLarge {
+                crate::bail_if!(
+                    self.mem_limit_bytes > 0 && size > self.mem_limit_bytes,
+                    spill_error(SpillError::BatchTooLarge {
                         size,
                         limit: self.mem_limit_bytes,
-                    }));
-                }
+                    })
+                );
                 Self::merge_range(batch, index, groups_max, budget, &mut groups, &mut buffer)
                     .map_err(&spill_error)?;
             }
@@ -447,11 +447,10 @@ where
         }
         let mut file = File::open(&batch.path)?;
         let file_bytes = file.metadata()?.len();
-        if file_bytes != batch.bytes {
-            return Err(SpillError::Codec(
-                "spill batch length changed after publication".into(),
-            ));
-        }
+        crate::bail_if!(
+            file_bytes != batch.bytes,
+            SpillError::Codec("spill batch length changed after publication".into(),)
+        );
         file.seek(SeekFrom::Start(range.offset))?;
         if range.bytes <= 512 * 1024 {
             buffer.resize(range.bytes as usize, 0);
@@ -495,9 +494,10 @@ where
                 }
             }
         }
-        if read_spill_header::<_, 1>(&mut reader)?.is_some() {
-            return Err(SpillError::Codec("spill batch has trailing entries".into()));
-        }
+        crate::bail_if!(
+            read_spill_header::<_, 1>(&mut reader)?.is_some(),
+            SpillError::Codec("spill batch has trailing entries".into())
+        );
         Ok(())
     }
 
@@ -644,17 +644,13 @@ impl SpillCodec for AvgState {
         Ok(a + b)
     }
     fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        let sum = match f64::decode(r)? {
-            Some(v) => v,
-            None => return Ok(None),
+        let Some(sum) = f64::decode(r)? else {
+            return Ok(None);
         };
-        let count = match u64::decode(r)? {
-            Some(v) => v,
-            None => {
-                return Err(SpillError::Codec(
-                    "AvgState ended after sum: count missing".to_string(),
-                ))
-            }
+        let Some(count) = u64::decode(r)? else {
+            return Err(SpillError::Codec(
+                "AvgState ended after sum: count missing".to_string(),
+            ));
         };
         Ok(Some(AvgState { sum, count }))
     }

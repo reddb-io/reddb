@@ -16,6 +16,16 @@ use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
 pub mod ai_model_cache;
 pub mod append_only_segment;
 pub mod audit_log;

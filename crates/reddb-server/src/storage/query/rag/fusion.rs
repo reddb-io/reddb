@@ -169,9 +169,8 @@ impl ContextFusion {
     }
 
     fn graph_rerank(&self, context: &mut RetrievalContext) {
-        let store = match &self.store {
-            Some(s) => s,
-            None => return,
+        let Some(store) = &self.store else {
+            return;
         };
         let mut entity_chunks: HashMap<EntityId, Vec<usize>> = HashMap::new();
         for (i, chunk) in context.chunks.iter().enumerate() {

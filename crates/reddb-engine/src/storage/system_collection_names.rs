@@ -50,9 +50,7 @@ pub fn migration_plan<'a>(
     let mut plan = Vec::new();
     for &(legacy, canonical) in LEGACY_NAMES {
         if existing.contains(legacy) {
-            if existing.contains(canonical) {
-                return Err((legacy, canonical));
-            }
+            crate::bail_if!(existing.contains(canonical), (legacy, canonical));
             plan.push((legacy, canonical));
         }
     }

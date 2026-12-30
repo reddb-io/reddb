@@ -45,9 +45,7 @@ pub fn read_varu32(bytes: &[u8], pos: &mut usize) -> Result<u32, DecodeError> {
             return Ok(result);
         }
         shift += 7;
-        if shift >= 35 {
-            return Err(DecodeError("varu32 overflow"));
-        }
+        crate::bail_if!(shift >= 35, DecodeError("varu32 overflow"));
     }
     Err(DecodeError("unexpected eof (varu32)"))
 }
@@ -64,9 +62,7 @@ pub fn read_varu64(bytes: &[u8], pos: &mut usize) -> Result<u64, DecodeError> {
             return Ok(result);
         }
         shift += 7;
-        if shift >= 70 {
-            return Err(DecodeError("varu64 overflow"));
-        }
+        crate::bail_if!(shift >= 70, DecodeError("varu64 overflow"));
     }
     Err(DecodeError("unexpected eof (varu64)"))
 }
@@ -135,25 +131,22 @@ pub fn write_ip(buf: &mut Vec<u8>, addr: &IpAddr) {
 
 #[inline]
 pub fn read_ip(bytes: &[u8], pos: &mut usize) -> Result<IpAddr, DecodeError> {
-    if *pos >= bytes.len() {
-        return Err(DecodeError("unexpected eof (ip tag)"));
-    }
+    crate::bail_if!(*pos >= bytes.len(), DecodeError("unexpected eof (ip tag)"));
     let tag = bytes[*pos];
     *pos += 1;
     match tag {
         0 => {
-            if *pos + 4 > bytes.len() {
-                return Err(DecodeError("unexpected eof (ipv4)"));
-            }
+            crate::bail_if!(*pos + 4 > bytes.len(), DecodeError("unexpected eof (ipv4)"));
             let mut octets = [0u8; 4];
             octets.copy_from_slice(&bytes[*pos..*pos + 4]);
             *pos += 4;
             Ok(IpAddr::V4(Ipv4Addr::from(octets)))
         }
         1 => {
-            if *pos + 16 > bytes.len() {
-                return Err(DecodeError("unexpected eof (ipv6)"));
-            }
+            crate::bail_if!(
+                *pos + 16 > bytes.len(),
+                DecodeError("unexpected eof (ipv6)")
+            );
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&bytes[*pos..*pos + 16]);
             *pos += 16;
@@ -172,9 +165,10 @@ pub fn write_bytes(buf: &mut Vec<u8>, data: &[u8]) {
 #[inline]
 pub fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], DecodeError> {
     let len = read_varu32(bytes, pos)? as usize;
-    if *pos + len > bytes.len() {
-        return Err(DecodeError("unexpected eof (bytes)"));
-    }
+    crate::bail_if!(
+        *pos + len > bytes.len(),
+        DecodeError("unexpected eof (bytes)")
+    );
     let slice = &bytes[*pos..*pos + len];
     *pos += len;
     Ok(slice)
@@ -198,9 +192,7 @@ pub fn write_f64(buf: &mut Vec<u8>, value: f64) {
 
 #[inline]
 pub fn read_f64(bytes: &[u8], pos: &mut usize) -> Result<f64, DecodeError> {
-    if *pos + 8 > bytes.len() {
-        return Err(DecodeError("unexpected eof (f64)"));
-    }
+    crate::bail_if!(*pos + 8 > bytes.len(), DecodeError("unexpected eof (f64)"));
     let mut arr = [0u8; 8];
     arr.copy_from_slice(&bytes[*pos..*pos + 8]);
     *pos += 8;
@@ -214,9 +206,7 @@ pub fn write_f32(buf: &mut Vec<u8>, value: f32) {
 
 #[inline]
 pub fn read_f32(bytes: &[u8], pos: &mut usize) -> Result<f32, DecodeError> {
-    if *pos + 4 > bytes.len() {
-        return Err(DecodeError("unexpected eof (f32)"));
-    }
+    crate::bail_if!(*pos + 4 > bytes.len(), DecodeError("unexpected eof (f32)"));
     let mut arr = [0u8; 4];
     arr.copy_from_slice(&bytes[*pos..*pos + 4]);
     *pos += 4;

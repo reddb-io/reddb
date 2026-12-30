@@ -89,9 +89,10 @@ impl AuthStore {
         target: &UserId,
     ) -> Result<(), String> {
         let action = change.action();
-        if !self.check_user_lifecycle_authz(actor, actor_role, action, target) {
-            return Err(format!("policy denied {action} on user:{target}"));
-        }
+        crate::bail_if!(
+            !self.check_user_lifecycle_authz(actor, actor_role, action, target),
+            format!("policy denied {action} on user:{target}")
+        );
         if !self.iam_authorization_enabled() {
             return Ok(());
         }
@@ -151,9 +152,7 @@ impl AuthStore {
         group: &str,
         action: &str,
     ) -> Result<(), String> {
-        if actor.tenant.is_some() {
-            return Err("groups belong to the whole server; only an administrator without a tenant can change who is in them".to_string());
-        }
+        crate::bail_if!(actor.tenant.is_some(), "groups belong to the whole server; only an administrator without a tenant can change who is in them".to_string());
         if role == Role::Admin && !limits_an_administrator(&self.own_policies(actor)) {
             return Ok(());
         }
@@ -167,14 +166,11 @@ impl AuthStore {
                 policy.id
             ));
         }
-        if policies.is_empty()
+        crate::bail_if!(policies.is_empty()
             && action == "policy:attach"
-            && !self.may_manage(actor, role, action, None)
-        {
-            return Err(format!(
+            && !self.may_manage(actor, role, action, None), format!(
                 "policy denied {action} on policy:*; group `{group}` has no policies yet, but can get any"
             ));
-        }
         Ok(())
     }
 
@@ -208,22 +204,21 @@ impl AuthStore {
                 && !bans.iter().any(|ban| holds(ban))
         };
         let unlimited = target_role == Role::Admin && !limits_an_administrator(&theirs);
-        if (unlimited || target_role > actor_role) && !everything {
-            return Err(format!(
+        crate::bail_if!((unlimited || target_role > actor_role) && !everything, format!(
                 "policy denied policy:attach on policy:*; user:{target} has fewer limits than user:{actor}"
             ));
-        }
         if everything && actor.tenant.is_some() {
             return Ok(());
         }
         for policy in theirs.iter().filter(|policy| has(policy, Effect::Allow)) {
             let shared = bans.is_empty() && mine.iter().any(|own| own.id == policy.id);
-            if !shared && !self.may_manage(actor, actor_role, "policy:attach", Some(policy)) {
-                return Err(format!(
+            crate::bail_if!(
+                !shared && !self.may_manage(actor, actor_role, "policy:attach", Some(policy)),
+                format!(
                     "policy denied policy:attach on policy:{}, which user:{target} holds",
                     policy.id
-                ));
-            }
+                )
+            );
         }
         let ban = bans
             .iter()

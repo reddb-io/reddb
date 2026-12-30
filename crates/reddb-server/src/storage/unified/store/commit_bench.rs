@@ -46,7 +46,7 @@ pub(super) fn probe() -> Option<&'static Probe> {
 }
 
 pub(super) fn add_elapsed(counter: &AtomicU64, start: Instant) {
-    let elapsed = u64::try_from(start.elapsed().as_nanos()).expect("diagnostic duration fits u64");
+    let elapsed = u64::try_from(start.elapsed().as_nanos()).expect("");
     counter.fetch_add(elapsed, Ordering::Relaxed);
 }
 
@@ -109,7 +109,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_bounded_disk_residency(true)
             .with_memory_budget(1 << 30),
     )
-    .expect("open file-backed runtime");
+    .expect("");
     assert!(runtime.stats().paged_mode);
     runtime
 }
@@ -123,33 +123,27 @@ fn child(case_path: &Path) -> ! {
         std::env::var(SERIAL_POINT_UPDATES_ENV).is_ok_and(|value| value == "1"),
         Ordering::Relaxed,
     );
-    let case: Case = serde_json::from_slice(
-        &std::fs::read(case_path.join("case.json")).expect("read case configuration"),
-    )
-    .expect("parse case configuration");
+    let case: Case =
+        serde_json::from_slice(&std::fs::read(case_path.join("case.json")).expect("")).expect("");
     let path = case_path.join("data.rdb");
     let runtime = open(&path);
     for table in 0..case.table_count() {
         let name = case.table_name(table);
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER)"
-            ))
-            .expect("create counters");
+        runtime.exec(&format!(
+            "CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER)"
+        ));
         let rows = (table..SEED_ROWS)
             .step_by(case.table_count())
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {name} (id, n) VALUES {}",
-                rows.join(",")
-            ))
-            .expect("seed counters");
+        runtime.exec(&format!(
+            "INSERT INTO {name} (id, n) VALUES {}",
+            rows.join(",")
+        ));
     }
-    runtime.checkpoint().expect("checkpoint fixture");
+    runtime.checkpoint().expect("");
     let store = runtime.db().store();
-    let coordinator = store.commit.as_ref().expect("active main WAL coordinator");
+    let coordinator = store.commit.as_ref().expect("");
     let initial_syncs = coordinator.fsync_count();
     let probe = PROBE.get_or_init(Probe::default);
     let ready = Barrier::new(case.writers + 1);
@@ -169,11 +163,9 @@ fn child(case_path: &Path) -> ! {
                     ready.wait();
                     for _ in (writer..case.operations).step_by(case.writers) {
                         let start = Instant::now();
-                        let reply = runtime.execute_query(&sql).expect("update counter");
+                        let reply = runtime.exec(&sql);
                         assert_eq!(reply.affected_rows, 1);
-                        samples.push(
-                            u64::try_from(start.elapsed().as_nanos()).expect("sample fits u64"),
-                        );
+                        samples.push(u64::try_from(start.elapsed().as_nanos()).expect(""));
                     }
                     clear_current_connection_id();
                     (id, samples)
@@ -183,11 +175,11 @@ fn child(case_path: &Path) -> ! {
         let start = Instant::now();
         ready.wait();
         for thread in threads {
-            let (id, mut samples) = thread.join().expect("workload writer");
+            let (id, mut samples) = thread.join().expect("");
             acknowledged_per_key[id] += samples.len();
             operation_ns.append(&mut samples);
         }
-        u64::try_from(start.elapsed().as_nanos()).expect("workload duration fits u64")
+        u64::try_from(start.elapsed().as_nanos()).expect("")
     });
     assert_eq!(operation_ns.len(), case.operations);
     let measurement = Measurement {
@@ -198,30 +190,28 @@ fn child(case_path: &Path) -> ! {
             super::commit::StoreCommitCoordinator::resolve_window(&store.config.group_commit)
                 .as_micros(),
         )
-        .expect("diagnostic window fits u64"),
+        .expect(""),
         acknowledged_per_key,
         elapsed_ns,
         operation_ns,
         wal_syncs_total: coordinator.fsync_count() - initial_syncs,
         wal_bytes_before_exit: std::fs::metadata(reddb_file::layout::unified_wal_path(&path))
-            .expect("locate persisted WAL")
+            .expect("")
             .len(),
-        probe: serde_json::to_value(probe).expect("encode probe counters"),
+        probe: serde_json::to_value(probe).expect(""),
     };
     std::fs::write(
         case_path.join("measurement.json"),
-        serde_json::to_vec(&measurement).expect("encode measurement"),
+        serde_json::to_vec(&measurement).expect(""),
     )
-    .expect("save acknowledged operations and metrics");
+    .expect("");
     std::process::exit(CRASH_EXIT);
 }
 
 fn verify(runtime: &RedDBRuntime, case: Case, expected: &[usize]) {
     for table in 0..case.table_count() {
         let name = case.table_name(table);
-        let result = runtime
-            .execute_query(&format!("SELECT id, n FROM {name} ORDER BY id"))
-            .expect("read recovered counters");
+        let result = runtime.exec(&format!("SELECT id, n FROM {name} ORDER BY id"));
         let expected = expected
             .iter()
             .enumerate()
@@ -231,8 +221,8 @@ fn verify(runtime: &RedDBRuntime, case: Case, expected: &[usize]) {
         assert_eq!(rows.len(), expected.len());
         for (record, (id, n)) in rows.iter().zip(expected) {
             let integer = |name| match record.get(name) {
-                Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect("counter fits usize"),
-                Some(Value::Integer(n)) => usize::try_from(*n).expect("counter is nonnegative"),
+                Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect(""),
+                Some(Value::Integer(n)) => usize::try_from(*n).expect(""),
                 other => panic!("expected integer {name}, got {other:?}"),
             };
             assert_eq!((integer("id"), integer("n")), (id, *n));

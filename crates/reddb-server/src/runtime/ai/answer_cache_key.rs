@@ -88,22 +88,16 @@ fn format_seed(s: Option<u64>) -> String {
 }
 
 pub fn parse_ttl(literal: &str) -> Result<Duration, TtlParseError> {
-    if literal.is_empty() {
-        return Err(TtlParseError::Empty);
-    }
+    crate::bail_if!(literal.is_empty(), TtlParseError::Empty);
     let bytes = literal.as_bytes();
     let unit_idx = bytes
         .iter()
         .position(|b| !b.is_ascii_digit())
         .ok_or(TtlParseError::MissingUnit)?;
-    if unit_idx == 0 {
-        return Err(TtlParseError::MissingNumber);
-    }
+    crate::bail_if!(unit_idx == 0, TtlParseError::MissingNumber);
     let (num_part, unit_part) = literal.split_at(unit_idx);
     let n: u64 = num_part.parse().map_err(|_| TtlParseError::InvalidNumber)?;
-    if n == 0 {
-        return Err(TtlParseError::ZeroTtl);
-    }
+    crate::bail_if!(n == 0, TtlParseError::ZeroTtl);
     let secs = match unit_part {
         "s" => n,
         "m" => n.checked_mul(60).ok_or(TtlParseError::Overflow)?,

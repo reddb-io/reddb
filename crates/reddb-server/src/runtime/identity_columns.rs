@@ -41,9 +41,10 @@ pub(crate) fn note_restore(store: &UnifiedStore) -> Result<(), StoreError> {
 }
 
 fn counter_key(column: &ColumnDef) -> RedDBResult<String> {
-    let sequence = column.metadata.get("identity_sequence").ok_or_else(|| {
-        RedDBError::Internal("identity column is missing its sequence metadata".into())
-    })?;
+    let sequence = column
+        .metadata
+        .get("identity_sequence")
+        .ok_or_else(|| RedDBError::internal("identity column is missing its sequence metadata"))?;
     Ok(format!("sql.identity.{sequence}"))
 }
 
@@ -55,8 +56,8 @@ fn counter(store: &UnifiedStore, key: &str) -> RedDBResult<Option<i64>> {
             .ok()
             .filter(|&value| value > 0)
             .map(Some)
-            .ok_or_else(|| RedDBError::Internal("invalid SQL identity counter".into())),
-        _ => Err(RedDBError::Internal("invalid SQL identity counter".into())),
+            .ok_or_else(|| RedDBError::internal("invalid SQL identity counter")),
+        _ => Err(RedDBError::internal("invalid SQL identity counter")),
     }
 }
 
@@ -85,14 +86,14 @@ impl RedDBRuntime {
         columns: &[&ColumnDef],
         row_count: usize,
     ) -> RedDBResult<Vec<SqlIdentityRange>> {
-        if UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot allocate a SQL identity inside an active store publication".into(),
-            ));
-        }
-        let row_count = i64::try_from(row_count).map_err(|_| {
-            RedDBError::Query("identity batch exceeds the sequence capacity".into())
-        })?;
+        crate::bail_if!(
+            UnifiedStore::deferred_store_wal_capture_active(),
+            RedDBError::invalid_op(
+                "cannot allocate a SQL identity inside an active store publication"
+            )
+        );
+        let row_count = i64::try_from(row_count)
+            .map_err(|_| RedDBError::query("identity batch exceeds the sequence capacity"))?;
         let store = self.db().store();
         let _publication = loop {
             let turn = store.vault_publication_lock.lock();
@@ -110,10 +111,11 @@ impl RedDBRuntime {
                 .checked_add(row_count)
                 .filter(|&last| last <= maximum(column))
                 .ok_or_else(|| {
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "identity sequence for '{}' is exhausted",
                         column.name
-                    ))
+                    )
                 })?;
             store.publish_sql_identity_current(&key, last)?;
             ranges.push(SqlIdentityRange {
@@ -303,11 +305,12 @@ impl RedDBRuntime {
         if explicit_maxes.is_empty() {
             return Ok(());
         }
-        if UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot advance a SQL identity inside an active store publication".into(),
-            ));
-        }
+        crate::bail_if!(
+            UnifiedStore::deferred_store_wal_capture_active(),
+            RedDBError::invalid_op(
+                "cannot advance a SQL identity inside an active store publication"
+            )
+        );
         let Some(contract) = self.db().collection_contract_arc(table) else {
             return Ok(());
         };
@@ -371,8 +374,7 @@ mod tests {
                 RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&path).expect(""))
                     .expect(""),
             );
-            rt.execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)")
-                .expect("");
+            rt.exec("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)");
 
             let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
             let (resp, closed) = session.handle(
@@ -380,22 +382,19 @@ mod tests {
             );
             assert!(!closed);
             assert!(resp.contains("\"affected\":3") && !resp.contains("\"error\""));
-            rt.execute_query("INSERT INTO items (name) VALUES ('after_bulk')")
-                .expect("");
+            rt.exec("INSERT INTO items (name) VALUES ('after_bulk')");
             assert_eq!(read_id_for_name(&rt, "items", "after_bulk"), 3_175_706);
             let (resp_lower, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":42,"name":"older"}]}}"#,
             );
             assert!(resp_lower.contains("\"affected\":1") && !resp_lower.contains("\"error\""));
-            rt.execute_query("INSERT INTO items (name) VALUES ('after_lower')")
-                .expect("");
+            rt.exec("INSERT INTO items (name) VALUES ('after_lower')");
             assert_eq!(read_id_for_name(&rt, "items", "after_lower"), 3_175_707);
             let (resp_fail, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":9999999,"name":"rolled_back"},{"id":100,"name":"dup_pk"}]}}"#,
             );
             assert!(resp_fail.contains("\"error\""));
-            rt.execute_query("INSERT INTO items (name) VALUES ('after_failed')")
-                .expect("");
+            rt.exec("INSERT INTO items (name) VALUES ('after_failed')");
             assert_eq!(read_id_for_name(&rt, "items", "after_failed"), 3_175_708);
 
             drop(session);
@@ -418,23 +417,20 @@ mod tests {
     #[test]
     fn bulk_insert_advances_bigserial_and_ignores_non_positive_values() {
         let rt = Arc::new(RedDBRuntime::memory_only().expect(""));
-        rt.execute_query("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, name TEXT)")
-            .expect("");
+        rt.exec("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, name TEXT)");
 
         let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
         let (resp_nonpos, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":0,"name":"zero"},{"id":-7,"name":"neg"}]}}"#,
         );
         assert!(resp_nonpos.contains("\"affected\":2") && !resp_nonpos.contains("\"error\""));
-        rt.execute_query("INSERT INTO events (name) VALUES ('first_gen')")
-            .expect("");
+        rt.exec("INSERT INTO events (name) VALUES ('first_gen')");
         assert_eq!(read_id_for_name(&rt, "events", "first_gen"), 1);
         let (resp_big, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":5000000000,"name":"big"}]}}"#,
         );
         assert!(resp_big.contains("\"affected\":1") && !resp_big.contains("\"error\""));
-        rt.execute_query("INSERT INTO events (name) VALUES ('after_big')")
-            .expect("");
+        rt.exec("INSERT INTO events (name) VALUES ('after_big')");
         assert_eq!(read_id_for_name(&rt, "events", "after_big"), 5_000_000_001);
     }
 }

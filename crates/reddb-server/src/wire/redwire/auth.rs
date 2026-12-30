@@ -49,7 +49,7 @@ pub fn validate_auth_response(
                 }
             }
             AuthOutcome::Authenticated {
-                username: "anonymous".to_string(),
+                username: "anonymous".into(),
                 role: Role::Read,
                 tenant: None,
                 session_id: new_session_id(),
@@ -128,12 +128,10 @@ pub(crate) fn new_session_id_for_scram() -> String {
 
 pub fn parse_jwt(token: &str) -> Result<crate::auth::oauth::DecodedJwt, String> {
     let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "expected 3 dot-separated parts, got {}",
-            parts.len()
-        ));
-    }
+    crate::bail_if!(
+        parts.len() != 3,
+        format!("expected 3 dot-separated parts, got {}", parts.len())
+    );
     let header_bytes =
         base64_url_decode(parts[0]).ok_or_else(|| "header is not valid base64url".to_string())?;
     let payload_bytes =

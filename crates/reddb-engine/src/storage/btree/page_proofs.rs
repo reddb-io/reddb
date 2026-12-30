@@ -291,18 +291,16 @@ fn read_node<P: PageStore>(
     prefix: u32,
     generation: u64,
 ) -> Result<Page, PagerError> {
-    if reference.page_id == 0 {
-        return Err(invalid(0, "missing proof node"));
-    }
+    crate::bail_if!(reference.page_id == 0, invalid(0, "missing proof node"));
     let page = pager.read_page(reference.page_id)?;
     let node_generation = page_proof::node_generation(page.content(), level, prefix);
-    if page.page_id() != reference.page_id
-        || page.page_type()? != PageType::NativeMeta
-        || page.image_digest() != reference.digest
-        || node_generation.is_none_or(|value| value > generation)
-    {
-        return Err(invalid(reference.page_id, "unexpected proof node image"));
-    }
+    crate::bail_if!(
+        page.page_id() != reference.page_id
+            || page.page_type()? != PageType::NativeMeta
+            || page.image_digest() != reference.digest
+            || node_generation.is_none_or(|value| value > generation),
+        invalid(reference.page_id, "unexpected proof node image")
+    );
     Ok(page)
 }
 
@@ -319,18 +317,16 @@ fn read_entry<P: PageStore>(
     generation: u64,
     index: usize,
 ) -> Result<[u8; page_proof::PROOF_REFERENCE_BYTES], PagerError> {
-    if reference.page_id == 0 {
-        return Err(invalid(0, "missing proof node"));
-    }
+    crate::bail_if!(reference.page_id == 0, invalid(0, "missing proof node"));
     pager.with_read_page(reference.page_id, |page| {
         let node_generation = page_proof::node_generation(page.content(), level, prefix);
-        if page.page_id() != reference.page_id
-            || page.page_type()? != PageType::NativeMeta
-            || page.image_digest() != reference.digest
-            || node_generation.is_none_or(|value| value > generation)
-        {
-            return Err(invalid(reference.page_id, "unexpected proof node image"));
-        }
+        crate::bail_if!(
+            page.page_id() != reference.page_id
+                || page.page_type()? != PageType::NativeMeta
+                || page.image_digest() != reference.digest
+                || node_generation.is_none_or(|value| value > generation),
+            invalid(reference.page_id, "unexpected proof node image")
+        );
         let entry = &page.content()[page_proof::entry_range(level, index)];
         let mut result = [0; page_proof::PROOF_REFERENCE_BYTES];
         result[..entry.len()].copy_from_slice(entry);
@@ -350,16 +346,18 @@ fn expected_digest<P: PageStore>(
         let entry = read_entry(pager, reference, level, prefix, root.generation, index)?;
         if level == 0 {
             let digest: [u8; 32] = entry[..32].try_into().expect("leaf digest field");
-            if digest == [0; 32] {
-                return Err(invalid(page_id, "page is outside this tree's ownership"));
-            }
+            crate::bail_if!(
+                digest == [0; 32],
+                invalid(page_id, "page is outside this tree's ownership")
+            );
             return Ok(digest);
         }
         reference = page_proof::decode_reference(&entry)
             .ok_or_else(|| invalid(reference.page_id, "invalid child reference"))?;
-        if reference.page_id == 0 {
-            return Err(invalid(page_id, "page is outside this tree's ownership"));
-        }
+        crate::bail_if!(
+            reference.page_id == 0,
+            invalid(page_id, "page is outside this tree's ownership")
+        );
         prefix = page_proof::child_prefix(prefix, level, index);
     }
     unreachable!("the bounded proof descent reaches its leaf")
@@ -371,12 +369,10 @@ fn verified_page<P: PageStore>(
     page_id: u32,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page(page_id)?;
-    if page.page_id() != page_id || page.image_digest() != expected {
-        return Err(invalid(
-            page_id,
-            "page image differs from its published generation",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id || page.image_digest() != expected,
+        invalid(page_id, "page image differs from its published generation",)
+    );
     Ok(page)
 }
 
@@ -387,12 +383,10 @@ fn verified_page_with_strategy<P: PageStore>(
     strategy: &mut RingBufferContext,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page_with_strategy(page_id, strategy)?;
-    if page.page_id() != page_id || page.image_digest() != expected {
-        return Err(invalid(
-            page_id,
-            "page image differs from its published generation",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id || page.image_digest() != expected,
+        invalid(page_id, "page image differs from its published generation",)
+    );
     Ok(page)
 }
 
@@ -611,12 +605,10 @@ impl ProofState {
     {
         let expected = self.expected(pager, page_id)?;
         pager.with_read_page(page_id, |page| {
-            if page.page_id() != page_id || page.image_digest() != expected {
-                return Err(invalid(
-                    page_id,
-                    "page image differs from its published generation",
-                ));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id || page.image_digest() != expected,
+                invalid(page_id, "page image differs from its published generation",)
+            );
             Ok((read
                 .take()
                 .expect("verified borrowed page callback runs once"))(
@@ -675,11 +667,11 @@ impl<P: PageStore> TreePageStore<P> {
     }
 
     pub(super) fn verified(inner: Arc<P>, root: PageProofRoot) -> Result<Self, PagerError> {
-        if (root.reference.page_id == 0) != (root.reference.digest == [0; 32])
-            || (root.reference.page_id != 0 && root.generation == 0)
-        {
-            return Err(invalid(root.reference.page_id, "invalid sealed root"));
-        }
+        crate::bail_if!(
+            (root.reference.page_id == 0) != (root.reference.digest == [0; 32])
+                || (root.reference.page_id != 0 && root.generation == 0),
+            invalid(root.reference.page_id, "invalid sealed root")
+        );
         inner.enable_deferred_reclamation()?;
         Ok(Self {
             inner,
@@ -690,17 +682,19 @@ impl<P: PageStore> TreePageStore<P> {
     }
 
     pub(super) fn prepare_legacy(&self, pages: &[u32]) -> Result<Self, PagerError> {
-        if self.proof.is_some() {
-            return Err(invalid(0, "legacy preparation requires an unverified tree"));
-        }
+        crate::bail_if!(
+            self.proof.is_some(),
+            invalid(0, "legacy preparation requires an unverified tree")
+        );
         let prepared = Self::verified(Arc::clone(&self.inner), PageProofRoot::default())?;
         {
             let mut state = prepared.proof.as_ref().expect("verified state").write();
             for &id in pages {
                 let page = self.inner.read_page(id)?;
-                if page.page_id() != id {
-                    return Err(invalid(id, "legacy preparation found a misdirected page"));
-                }
+                crate::bail_if!(
+                    page.page_id() != id,
+                    invalid(id, "legacy preparation found a misdirected page")
+                );
                 page.verify_checksum()?;
                 state.set(self.inner.as_ref(), id, page.image_digest())?;
             }
@@ -711,12 +705,10 @@ impl<P: PageStore> TreePageStore<P> {
     }
 
     fn available(&self) -> Result<(), PagerError> {
-        if self.failed.load(AtomicOrdering::Acquire) {
-            return Err(invalid(
-                0,
-                "proof mutation failed; reopen before further access",
-            ));
-        }
+        crate::bail_if!(
+            self.failed.load(AtomicOrdering::Acquire),
+            invalid(0, "proof mutation failed; reopen before further access",)
+        );
         Ok(())
     }
 
@@ -770,9 +762,10 @@ impl<P: PageStore> TreePageStore<P> {
         let res = (|| {
             state.begin_mutation()?;
             for &(page_id, digest) in proofs {
-                if digest == [0; 32] {
-                    return Err(invalid(page_id, "prewritten page missing image digest"));
-                }
+                crate::bail_if!(
+                    digest == [0; 32],
+                    invalid(page_id, "prewritten page missing image digest")
+                );
                 state.known.insert_mut(page_id, digest);
                 state.pending.insert(page_id, digest);
             }
@@ -817,12 +810,10 @@ impl<P: PageStore> TreePageStore<P> {
         let _ownership = self.inner.ownership_guard();
         let state = proof.read();
         if include_data {
-            if !state.sealed {
-                return Err(invalid(
-                    0,
-                    "ownership inventory requires a sealed generation",
-                ));
-            }
+            crate::bail_if!(
+                !state.sealed,
+                invalid(0, "ownership inventory requires a sealed generation",)
+            );
         } else {
             self.available()?;
         }
@@ -834,12 +825,12 @@ impl<P: PageStore> TreePageStore<P> {
         let mut seen = std::collections::HashSet::new();
         let mut pending = vec![(state.root.reference, PROOF_LEVEL_MAX, 0)];
         while let Some((reference, level, prefix)) = pending.pop() {
-            if reference.page_id == 0
-                || reference.page_id >= count
-                || !seen.insert(reference.page_id)
-            {
-                return Err(invalid(reference.page_id, "invalid proof node ownership"));
-            }
+            crate::bail_if!(
+                reference.page_id == 0
+                    || reference.page_id >= count
+                    || !seen.insert(reference.page_id),
+                invalid(reference.page_id, "invalid proof node ownership")
+            );
             let page = read_node(
                 self.inner.as_ref(),
                 reference,
@@ -863,9 +854,10 @@ impl<P: PageStore> TreePageStore<P> {
                 for index in 0..page_proof::PROOF_FANOUT {
                     if page.content()[page_proof::entry_range(level, index)] != [0; 32] {
                         let id = page_proof::child_prefix(prefix, level, index);
-                        if id == 0 || id >= count || !seen.insert(id) {
-                            return Err(invalid(id, "invalid proven data ownership"));
-                        }
+                        crate::bail_if!(
+                            id == 0 || id >= count || !seen.insert(id),
+                            invalid(id, "invalid proven data ownership")
+                        );
                         pages.push(id);
                     }
                 }
@@ -1012,9 +1004,10 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.available()?;
         self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            if page.page_id() != page_id {
-                return Err(invalid(page_id, "write address mismatch"));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id,
+                invalid(page_id, "write address mismatch")
+            );
             page.update_checksum();
             let digest = page.image_digest();
             self.inner.write_page(page_id, page)?;
@@ -1037,9 +1030,10 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.available()?;
         self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            if page.page_id() != page_id {
-                return Err(invalid(page_id, "write address mismatch"));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id,
+                invalid(page_id, "write address mismatch")
+            );
             page.update_checksum();
             let digest = page.image_digest();
             self.inner
@@ -1168,9 +1162,10 @@ mod tests {
             let left = self.fail_read.load(AtomicOrdering::Relaxed);
             if left > 0 {
                 self.fail_read.store(left - 1, AtomicOrdering::Relaxed);
-                if left == 1 {
-                    return Err(PagerError::Io(std::io::Error::other("no answer")));
-                }
+                crate::bail_if!(
+                    left == 1,
+                    PagerError::Io(std::io::Error::other("no answer"))
+                );
             }
             self.pages
                 .lock()

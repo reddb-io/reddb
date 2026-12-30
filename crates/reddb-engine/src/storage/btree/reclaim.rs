@@ -22,11 +22,10 @@ impl<P: PageStore> BTree<P> {
         let pages = self.pager.published_owned_pages()?;
         if let Some(pages) = &pages {
             let root = self.root_page_id();
-            if root != 0 && !pages.contains(&root) {
-                return Err(BTreeError::Corrupted(
-                    "data root is outside its published ownership".into(),
-                ));
-            }
+            crate::bail_if!(
+                root != 0 && !pages.contains(&root),
+                BTreeError::Corrupted("data root is outside its published ownership".into(),)
+            );
         }
         Ok(pages)
     }
@@ -54,11 +53,10 @@ impl<P: PageStore> BTree<P> {
             if id == 0 {
                 continue;
             }
-            if id >= page_count || !seen.insert(id) {
-                return Err(BTreeError::Corrupted(
-                    "invalid retired tree page ownership".into(),
-                ));
-            }
+            crate::bail_if!(
+                id >= page_count || !seen.insert(id),
+                BTreeError::Corrupted("invalid retired tree page ownership".into(),)
+            );
             let page = self.pager.read_page(id)?;
             match page.page_type()? {
                 PageType::BTreeInterior => {
@@ -77,11 +75,10 @@ impl<P: PageStore> BTree<P> {
                     let content = page.content();
                     let next = u32::from_le_bytes(content[..4].try_into().expect("chain header"));
                     let len = u32::from_le_bytes(content[4..8].try_into().expect("chain length"));
-                    if len as usize > crate::storage::overflow::OVERFLOW_PAYLOAD_PER_PAGE {
-                        return Err(BTreeError::Corrupted(
-                            "invalid retired overflow length".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        len as usize > crate::storage::overflow::OVERFLOW_PAYLOAD_PER_PAGE,
+                        BTreeError::Corrupted("invalid retired overflow length".into(),)
+                    );
                     pending.push(next);
                 }
                 _ => {
@@ -93,11 +90,10 @@ impl<P: PageStore> BTree<P> {
             pages.push(id);
         }
         for id in self.pager.proof_pages()? {
-            if !seen.insert(id) {
-                return Err(BTreeError::Corrupted(
-                    "generation proof aliases tree ownership".into(),
-                ));
-            }
+            crate::bail_if!(
+                !seen.insert(id),
+                BTreeError::Corrupted("generation proof aliases tree ownership".into(),)
+            );
             pages.push(id);
         }
         Ok(pages)
@@ -132,11 +128,10 @@ impl<P: PageStore> BTree<P> {
         let mut skipped_depths = Vec::new();
         let mut previous: Option<Vec<u8>> = None;
         while let Some(work) = pending.pop() {
-            if work.id == 0 || work.id >= count || work.depth > 64 || !seen.insert(work.id) {
-                return Err(BTreeError::Corrupted(
-                    "invalid recovery tree ownership".into(),
-                ));
-            }
+            crate::bail_if!(
+                work.id == 0 || work.id >= count || work.depth > 64 || !seen.insert(work.id),
+                BTreeError::Corrupted("invalid recovery tree ownership".into(),)
+            );
             claim(work.id)?;
             let page = match self.pager.read_page(work.id) {
                 Ok(page) => page,
@@ -153,18 +148,16 @@ impl<P: PageStore> BTree<P> {
             match page.page_type()? {
                 PageType::BTreeInterior => {
                     let (keys, children) = read_interior_keys_children(&page)?;
-                    if children.len() != keys.len() + 1
-                        || children.contains(&0)
-                        || keys.windows(2).any(|pair| pair[0] >= pair[1])
-                        || keys.iter().any(|key| {
-                            work.low.as_ref().is_some_and(|low| key < low)
-                                || work.high.as_ref().is_some_and(|high| key >= high)
-                        })
-                    {
-                        return Err(BTreeError::Corrupted(
-                            "invalid recovery interior bounds".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        children.len() != keys.len() + 1
+                            || children.contains(&0)
+                            || keys.windows(2).any(|pair| pair[0] >= pair[1])
+                            || keys.iter().any(|key| {
+                                work.low.as_ref().is_some_and(|low| key < low)
+                                    || work.high.as_ref().is_some_and(|high| key >= high)
+                            }),
+                        BTreeError::Corrupted("invalid recovery interior bounds".into(),)
+                    );
                     for i in (0..children.len()).rev() {
                         pending.push(Work {
                             id: children[i],
@@ -183,51 +176,48 @@ impl<P: PageStore> BTree<P> {
                     }
                 }
                 PageType::BTreeLeaf => {
-                    if leaf_depth.is_some_and(|depth| depth != work.depth) {
-                        return Err(BTreeError::Corrupted(
-                            "inconsistent recovery leaf depth".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        leaf_depth.is_some_and(|depth| depth != work.depth),
+                        BTreeError::Corrupted("inconsistent recovery leaf depth".into(),)
+                    );
                     leaf_depth = Some(work.depth);
                     let bytes = page.content();
                     let next = u32::from_le_bytes(bytes[4..8].try_into().expect("leaf header"));
                     leaves.push((work.id, Some(next)));
                     for index in 0..usize::from(page.cell_count()) {
                         let (key, stored) = read_leaf_cell(&page, index)?;
-                        if work.low.as_ref().is_some_and(|low| &key < low)
-                            || work.high.as_ref().is_some_and(|high| &key >= high)
-                            || previous.as_ref().is_some_and(|old| old >= &key)
-                        {
-                            return Err(BTreeError::Corrupted(
-                                "invalid recovery leaf ordering".into(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            work.low.as_ref().is_some_and(|low| &key < low)
+                                || work.high.as_ref().is_some_and(|high| &key >= high)
+                                || previous.as_ref().is_some_and(|old| old >= &key),
+                            BTreeError::Corrupted("invalid recovery leaf ordering".into(),)
+                        );
                         previous = Some(key.clone());
                         if let Some(mut overflow) = value_layout::pointer_head(&stored) {
                             while overflow != 0 {
-                                if overflow >= count || !seen.insert(overflow) {
-                                    return Err(BTreeError::Corrupted(
+                                crate::bail_if!(
+                                    overflow >= count || !seen.insert(overflow),
+                                    BTreeError::Corrupted(
                                         "invalid recovery overflow ownership".into(),
-                                    ));
-                                }
+                                    )
+                                );
                                 claim(overflow)?;
                                 let page = self.pager.read_page(overflow)?;
-                                if page.page_type()? != PageType::Overflow {
-                                    return Err(BTreeError::Corrupted(
-                                        "invalid recovery overflow page".into(),
-                                    ));
-                                }
+                                crate::bail_if!(
+                                    page.page_type()? != PageType::Overflow,
+                                    BTreeError::Corrupted("invalid recovery overflow page".into(),)
+                                );
                                 let bytes = page.content();
                                 let length = u32::from_le_bytes(
                                     bytes[4..8].try_into().expect("overflow header"),
                                 );
-                                if length as usize
-                                    > crate::storage::overflow::OVERFLOW_PAYLOAD_PER_PAGE
-                                {
-                                    return Err(BTreeError::Corrupted(
+                                crate::bail_if!(
+                                    length as usize
+                                        > crate::storage::overflow::OVERFLOW_PAYLOAD_PER_PAGE,
+                                    BTreeError::Corrupted(
                                         "invalid recovery overflow length".into(),
-                                    ));
-                                }
+                                    )
+                                );
                                 overflow = u32::from_le_bytes(
                                     bytes[..4].try_into().expect("overflow header"),
                                 );
@@ -250,21 +240,18 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-        if leaf_depth.is_none()
-            || skipped_depths
-                .iter()
-                .any(|depth| Some(*depth) != leaf_depth)
-        {
-            return Err(BTreeError::Corrupted(
-                "damaged page is not at proven leaf depth".into(),
-            ));
-        }
+        crate::bail_if!(
+            leaf_depth.is_none()
+                || skipped_depths
+                    .iter()
+                    .any(|depth| Some(*depth) != leaf_depth),
+            BTreeError::Corrupted("damaged page is not at proven leaf depth".into(),)
+        );
         for (i, (_, next)) in leaves.iter().enumerate() {
-            if next.is_some_and(|id| id != leaves.get(i + 1).map_or(0, |leaf| leaf.0)) {
-                return Err(BTreeError::Corrupted(
-                    "invalid recovery forward leaf chain".into(),
-                ));
-            }
+            crate::bail_if!(
+                next.is_some_and(|id| id != leaves.get(i + 1).map_or(0, |leaf| leaf.0)),
+                BTreeError::Corrupted("invalid recovery forward leaf chain".into(),)
+            );
         }
         Ok(skipped)
     }

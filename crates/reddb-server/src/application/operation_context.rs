@@ -79,7 +79,7 @@ impl OperationContext {
         Self {
             xid: None,
             connection_id: None,
-            audit_principal: "anonymous".to_string(),
+            audit_principal: "anonymous".into(),
             authenticated: false,
             request_id: mint_request_id(),
             write_consent: None,
@@ -92,7 +92,7 @@ impl OperationContext {
         Self {
             xid: None,
             connection_id: None,
-            audit_principal: "anonymous".to_string(),
+            audit_principal: "anonymous".into(),
             authenticated: false,
             request_id: request_id.into(),
             write_consent: None,
@@ -105,7 +105,7 @@ impl OperationContext {
         Self {
             xid: None,
             connection_id: None,
-            audit_principal: "anonymous".to_string(),
+            audit_principal: "anonymous".into(),
             authenticated: false,
             request_id: request_id.into(),
             write_consent: Some(consent),
@@ -137,9 +137,8 @@ impl OperationContext {
 
     pub fn require_write_consent(&self) -> Result<&WriteConsent, crate::api::RedDBError> {
         self.write_consent.as_ref().ok_or_else(|| {
-            crate::api::RedDBError::ReadOnly(
-                "operation context is missing WriteConsent — handler must call WriteGate::check"
-                    .to_string(),
+            crate::api::RedDBError::read_only(
+                "operation context is missing WriteConsent — handler must call WriteGate::check",
             )
         })
     }
@@ -204,9 +203,9 @@ mod tests {
     #[test]
     fn factory_builds_the_same_context_for_every_transport() {
         let ctx = OperationContextFactory::build(OperationContextInput {
-            request_id: Some("request-transport".to_string()),
-            principal: Some("acme/alice".to_string()),
-            tenant: Some("acme".to_string()),
+            request_id: Some("request-transport".into()),
+            principal: Some("acme/alice".into()),
+            tenant: Some("acme".into()),
             connection_id: Some(42),
             xid: Some(7),
             ..Default::default()

@@ -6,20 +6,20 @@ use crate::lexer::Token;
 impl<'a> Parser<'a> {
     pub fn parse_config_command(&mut self) -> Result<QueryExpr, ParseError> {
         let operation = self.expect_ident_or_keyword()?.to_ascii_uppercase();
-        if operation != "PUT"
-            && operation != "GET"
-            && operation != "RESOLVE"
-            && operation != "ROTATE"
-            && operation != "DELETE"
-            && operation != "HISTORY"
-            && operation != "LIST"
-            && operation != "WATCH"
-            && operation != "INCR"
-            && operation != "DECR"
-            && operation != "ADD"
-            && operation != "INVALIDATE"
-        {
-            return Err(ParseError::expected(
+        crate::bail_if!(
+            operation != "PUT"
+                && operation != "GET"
+                && operation != "RESOLVE"
+                && operation != "ROTATE"
+                && operation != "DELETE"
+                && operation != "HISTORY"
+                && operation != "LIST"
+                && operation != "WATCH"
+                && operation != "INCR"
+                && operation != "DECR"
+                && operation != "ADD"
+                && operation != "INVALIDATE",
+            ParseError::expected(
                 vec![
                     "PUT",
                     "GET",
@@ -36,16 +36,13 @@ impl<'a> Parser<'a> {
                 ],
                 self.peek(),
                 self.position(),
-            ));
-        }
+            )
+        );
 
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(ParseError::expected(
-                vec!["CONFIG"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("CONFIG")?,
+            ParseError::expected(vec!["CONFIG"], self.peek(), self.position(),)
+        );
 
         let collection = self.parse_config_collection_name()?;
         let key = if operation == "LIST"
@@ -72,7 +69,7 @@ impl<'a> Parser<'a> {
                     self.consume_config_tail()?;
                     return Ok(QueryExpr::ConfigCommand(
                         ConfigCommand::InvalidVolatileOperation {
-                            operation: "TTL/EXPIRE".to_string(),
+                            operation: "TTL/EXPIRE".into(),
                             collection,
                             key: Some(key),
                         },
@@ -110,7 +107,7 @@ impl<'a> Parser<'a> {
                     self.consume_config_tail()?;
                     return Ok(QueryExpr::ConfigCommand(
                         ConfigCommand::InvalidVolatileOperation {
-                            operation: "TTL/EXPIRE".to_string(),
+                            operation: "TTL/EXPIRE".into(),
                             collection,
                             key: Some(key),
                         },
@@ -137,13 +134,14 @@ impl<'a> Parser<'a> {
                 })?,
             })),
             "LIST" => {
-                if key.is_some() {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    key.is_some(),
+                    ParseError::expected(
                         vec!["PREFIX", "LIMIT", "OFFSET"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let (prefix, limit, offset) = self.parse_config_list_tail()?;
                 Ok(QueryExpr::ConfigCommand(ConfigCommand::List {
                     collection,
@@ -168,13 +166,10 @@ impl<'a> Parser<'a> {
                     )
                 };
                 let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-                    if !self.consume_ident_ci("LSN")? {
-                        return Err(ParseError::expected(
-                            vec!["LSN"],
-                            self.peek(),
-                            self.position(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        !self.consume_ident_ci("LSN")?,
+                        ParseError::expected(vec!["LSN"], self.peek(), self.position(),)
+                    );
                     Some(self.parse_float()?.round() as u64)
                 } else {
                     None
@@ -204,13 +199,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_config_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(ParseError::expected(
-                vec!["CONFIG"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("CONFIG")?,
+            ParseError::expected(vec!["CONFIG"], self.peek(), self.position(),)
+        );
         let collection = self.parse_config_collection_name()?;
         let (prefix, limit, offset) = self.parse_config_list_tail()?;
         Ok(QueryExpr::ConfigCommand(ConfigCommand::List {
@@ -222,13 +214,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_config_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("CONFIG")? {
-            return Err(ParseError::expected(
-                vec!["CONFIG"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("CONFIG")?,
+            ParseError::expected(vec!["CONFIG"], self.peek(), self.position(),)
+        );
         let collection = self.parse_config_collection_name()?;
         let (key, prefix) = if self.consume_ident_ci("PREFIX")? {
             (self.expect_ident_or_keyword()?.to_ascii_lowercase(), true)
@@ -236,13 +225,10 @@ impl<'a> Parser<'a> {
             (self.expect_ident_or_keyword()?.to_ascii_lowercase(), false)
         };
         let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(ParseError::expected(
-                    vec!["LSN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("LSN")?,
+                ParseError::expected(vec!["LSN"], self.peek(), self.position(),)
+            );
             Some(self.parse_float()?.round() as u64)
         } else {
             None
@@ -300,13 +286,10 @@ impl<'a> Parser<'a> {
         if !has_with && !has_type && !has_schema {
             return Ok(None);
         }
-        if has_with && !has_type && !has_schema {
-            return Err(ParseError::expected(
-                vec!["TYPE", "SCHEMA"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            has_with && !has_type && !has_schema,
+            ParseError::expected(vec!["TYPE", "SCHEMA"], self.peek(), self.position(),)
+        );
         let raw_type = self.expect_ident_or_keyword()?;
         let Some(value_type) = ConfigValueType::parse(&raw_type) else {
             return Err(ParseError::expected(

@@ -23,7 +23,7 @@ fn admitted_rows_keep_their_index_topology_until_maintenance_finishes() {
             "rehydrate",
             "drop_table",
         ] {
-            let runtime = crate::RedDBRuntime::in_memory().expect("");
+            let runtime = crate::RedDBRuntime::mem();
             runtime.exec("CREATE TABLE topology_records (record_key INT, tenant_key INT)");
             if operation != "create" {
                 runtime
@@ -126,7 +126,7 @@ fn admitted_rows_keep_their_index_topology_until_maintenance_finishes() {
 #[test]
 fn index_backfill_keeps_rows_stable_until_registration() {
     for batch_size in [1, 3] {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE topology_records (record_key INT)");
         let (snapshot_send, snapshot_receive) = mpsc::channel();
         let (release_send, release_receive) = mpsc::channel();
@@ -187,7 +187,7 @@ fn index_backfill_keeps_rows_stable_until_registration() {
 
 #[test]
 fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    let runtime = crate::RedDBRuntime::mem();
     runtime.exec("CREATE TABLE topology_records (record_key INT)");
     runtime.exec("CREATE TABLE other_records (record_key INT)");
     let (admitted_send, admitted_receive) = mpsc::channel();
@@ -233,7 +233,7 @@ fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
 #[test]
 fn concurrent_first_id_inserts_share_one_complete_automatic_index() {
     for batch_size in [1, 3] {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE topology_records (id INT)");
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
@@ -312,7 +312,7 @@ fn denied_admission_releases_topology_for_ddl_and_retry() {
 #[test]
 fn newly_published_unique_index_serializes_waiting_writers_before_storage() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    let runtime = crate::RedDBRuntime::mem();
     runtime.exec("CREATE TABLE topology_records (record_key INT)");
     let (snapshot_send, snapshot_receive) = mpsc::channel();
     let (build_release_send, build_release_receive) = mpsc::channel();

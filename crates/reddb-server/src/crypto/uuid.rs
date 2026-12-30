@@ -40,9 +40,7 @@ impl Uuid {
 
     pub fn parse_str(s: &str) -> Result<Self, UuidParseError> {
         let normalized: String = s.chars().filter(|&c| c != '-').collect();
-        if normalized.len() != 32 {
-            return Err(UuidParseError);
-        }
+        crate::bail_if!(normalized.len() != 32, UuidParseError);
         let mut bytes = [0u8; 16];
         for i in 0..16 {
             bytes[i] = u8::from_str_radix(&normalized[i * 2..i * 2 + 2], 16)

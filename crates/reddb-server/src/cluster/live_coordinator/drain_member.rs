@@ -70,7 +70,7 @@ fn classify_proposal_rejection(context: &str, reply_error: String) -> RedDBError
         || lower.contains("leadership changed")
         || lower.contains("persist control-plane")
     {
-        RedDBError::Internal(format!("{context}: {reply_error}"))
+        crate::err!(Internal, "{context}: {reply_error}")
     } else {
         RedDBError::InvalidOperation(reply_error)
     }
@@ -234,17 +234,16 @@ impl LiveClusterCoordinator {
 
     pub async fn begin_drain_member(self: &Arc<Self>, node_id: &str) -> RedDBResult<()> {
         let node_id = node_id.trim();
-        if node_id.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "drain requires a non-empty `node_id`".into(),
-            ));
-        }
+        crate::bail_if!(
+            node_id.is_empty(),
+            RedDBError::invalid_op("drain requires a non-empty `node_id`")
+        );
         self.sync_from_supervisor_log();
-        if !self.peers.read().contains_key(node_id) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "member `{node_id}` is not a cluster member"
-            )));
-        }
+        crate::bail_if!(
+            !self.peers.read().contains_key(node_id),
+            InvalidOperation,
+            "member `{node_id}` is not a cluster member"
+        );
         if self.is_member_draining(node_id) {
             return Ok(());
         }
@@ -252,24 +251,22 @@ impl LiveClusterCoordinator {
         let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
         let max_placed_rf = self.max_placed_replication_factor();
         validate_drain_feasibility(&views, node_id, max_placed_rf, spread_key)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+            .map_err(RedDBError::invalid_op)?;
 
         let event = ClusterCatalogEvent::BeginDrainMember {
             node_id: node_id.to_owned(),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize BeginDrainMember: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize BeginDrainMember: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(classify_proposal_rejection(
-                "BeginDrainMember rejected",
-                reply.error,
-            ));
-        }
+        crate::bail_if!(
+            !reply.committed,
+            classify_proposal_rejection("BeginDrainMember rejected", reply.error,)
+        );
         self.wait_for_cp_index(reply.index).await?;
         Ok(())
     }
@@ -496,35 +493,32 @@ impl LiveClusterCoordinator {
 
     pub async fn remove_drained_member(self: &Arc<Self>, node_id: &str) -> RedDBResult<()> {
         let node_id = node_id.trim();
-        if node_id.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "remove_drained_member requires a non-empty `node_id`".into(),
-            ));
-        }
+        crate::bail_if!(
+            node_id.is_empty(),
+            RedDBError::invalid_op("remove_drained_member requires a non-empty `node_id`")
+        );
         self.sync_from_supervisor_log();
         {
             let mut membership = self.membership_catalog_snapshot();
             let catalog = self.catalog.read();
             commit_drain_removal(&node_identity_for_id(node_id), &mut membership, &catalog)
-                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                .map_err(RedDBError::invalid_op)?;
         }
 
         let event = ClusterCatalogEvent::RemoveMember {
             node_id: node_id.to_owned(),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize RemoveMember: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize RemoveMember: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(classify_proposal_rejection(
-                "RemoveMember rejected",
-                reply.error,
-            ));
-        }
+        crate::bail_if!(
+            !reply.committed,
+            classify_proposal_rejection("RemoveMember rejected", reply.error,)
+        );
         self.wait_for_cp_index(reply.index).await?;
         Ok(())
     }
@@ -536,11 +530,10 @@ impl LiveClusterCoordinator {
         reason: &str,
     ) -> RedDBResult<ForceRemoveAudit> {
         let node_id = node_id.trim();
-        if node_id.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "force_remove_member requires a non-empty `node_id`".into(),
-            ));
-        }
+        crate::bail_if!(
+            node_id.is_empty(),
+            RedDBError::invalid_op("force_remove_member requires a non-empty `node_id`")
+        );
         let operator_label = if operator.trim().is_empty() {
             "admin"
         } else {
@@ -551,15 +544,15 @@ impl LiveClusterCoordinator {
             node_identity_for_id(node_id),
             reason,
         )
-        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        .map_err(RedDBError::invalid_op)?;
 
         for attempt in 0..MAX_FORCE_REMOVE_RETRIES {
             self.sync_from_supervisor_log();
-            if !self.peers.read().contains_key(node_id) {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "member `{node_id}` is not a cluster member"
-                )));
-            }
+            crate::bail_if!(
+                !self.peers.read().contains_key(node_id),
+                InvalidOperation,
+                "member `{node_id}` is not a cluster member"
+            );
 
             let membership = self.membership_catalog_snapshot();
             let catalog_snap = self.catalog.read().clone();
@@ -586,9 +579,8 @@ impl LiveClusterCoordinator {
                 promoted_ranges,
                 replica_drops,
             };
-            let payload = serde_json::to_vec(&event).map_err(|err| {
-                RedDBError::Internal(format!("serialize ForceRemoveMember: {err}"))
-            })?;
+            let payload = serde_json::to_vec(&event)
+                .map_err(|err| crate::err!(Internal, "serialize ForceRemoveMember: {err}"))?;
             let reply = self
                 .supervisor
                 .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -639,9 +631,10 @@ impl LiveClusterCoordinator {
             return Ok(audit);
         }
 
-        Err(RedDBError::Internal(format!(
+        Err(crate::err!(
+            Internal,
             "force_remove_member for `{node_id}` exhausted retries on concurrent catalog changes"
-        )))
+        ))
     }
 
     pub fn drain_member_blocking(self: &Arc<Self>, node_id: &str) -> RedDBResult<LiveDrainReport> {
@@ -863,21 +856,22 @@ impl LiveClusterCoordinator {
             self.handle_backfill_range(req).await
         } else {
             let owner_id = node_id_from_identity(range.owner());
-            let owner = self.peer_info(&owner_id).ok_or_else(|| {
-                RedDBError::InvalidOperation(format!("unknown range owner `{owner_id}`"))
-            })?;
+            let owner = self
+                .peer_info(&owner_id)
+                .ok_or_else(|| crate::err!(InvalidOperation, "unknown range owner `{owner_id}`"))?;
             self.supervisor
                 .send_backfill_range_rpc(&owner.grpc_addr, req, BACKFILL_TIMEOUT)
                 .await
                 .map_err(RedDBError::Internal)?
         };
-        if !reply.ok || !reply.mirror_replaced {
-            return Err(RedDBError::InvalidOperation(if reply.error.is_empty() {
+        crate::bail_if!(
+            !reply.ok || !reply.mirror_replaced,
+            RedDBError::InvalidOperation(if reply.error.is_empty() {
                 format!("mirror replacement for {coll}/{rid} did not commit")
             } else {
                 reply.error
-            }));
-        }
+            })
+        );
         self.wait_for_range_version(coll, rid, expected_next_version)
             .await
     }
@@ -887,18 +881,16 @@ impl LiveClusterCoordinator {
             range: WireRangeOwnership::from_range(updated),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize UpdateRange: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(classify_proposal_rejection(
-                "UpdateRange rejected",
-                reply.error,
-            ));
-        }
+        crate::bail_if!(
+            !reply.committed,
+            classify_proposal_rejection("UpdateRange rejected", reply.error,)
+        );
         self.wait_for_cp_index(reply.index).await
     }
 
@@ -909,12 +901,12 @@ impl LiveClusterCoordinator {
             if self.applied_cp_index.load(Ordering::Acquire) >= target_index {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(RedDBError::Internal(format!(
-                    "control-plane entry {target_index} committed \
+            crate::bail_if!(
+                Instant::now() >= deadline,
+                Internal,
+                "control-plane entry {target_index} committed \
                      but local catalog did not catch up"
-                )));
-            }
+            );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -936,12 +928,12 @@ impl LiveClusterCoordinator {
             {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(RedDBError::Internal(format!(
-                    "range {coll}/{rid} update committed \
+            crate::bail_if!(
+                Instant::now() >= deadline,
+                Internal,
+                "range {coll}/{rid} update committed \
                      but local catalog did not advance to v{min_version}"
-                )));
-            }
+            );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -984,7 +976,7 @@ mod tests {
             cfg = cfg.with_spread_key(level);
         }
         let sup = SupervisorNode::new_data(
-            RedDBRuntime::in_memory().expect(""),
+            RedDBRuntime::mem(),
             SupervisorConfig::from_failover_profile(
                 specs[0].0,
                 "http://127.0.0.1:57000",

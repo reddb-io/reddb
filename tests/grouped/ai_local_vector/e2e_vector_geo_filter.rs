@@ -123,9 +123,7 @@ fn geo_query(limit: usize) -> String {
 }
 
 fn hit_names(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| match record.get("content") {
             Some(Value::Text(value)) => value.to_string(),

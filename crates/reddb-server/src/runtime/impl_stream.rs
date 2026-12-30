@@ -236,14 +236,14 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract_arc(stream)
-            .ok_or_else(|| RedDBError::NotFound(format!("stream '{stream}' not found")))?;
-        if contract.declared_model != crate::catalog::CollectionModel::Stream {
-            return Err(RedDBError::InvalidOperation(format!(
-                "collection '{}' has model '{}', expected 'stream'",
-                stream,
-                contract.declared_model.core_name()
-            )));
-        }
+            .ok_or_else(|| crate::err!(NotFound, "stream '{stream}' not found"))?;
+        crate::bail_if!(
+            contract.declared_model != crate::catalog::CollectionModel::Stream,
+            InvalidOperation,
+            "collection '{}' has model '{}', expected 'stream'",
+            stream,
+            contract.declared_model.core_name()
+        );
         Ok(contract)
     }
 
@@ -253,14 +253,15 @@ impl RedDBRuntime {
         query: &CreateStreamQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".into()));
-        }
-        if query.partitions == 0 || query.partitions > STREAM_PARTITIONS_MAX {
-            return Err(RedDBError::Query(format!(
-                "stream partitions must be between 1 and {STREAM_PARTITIONS_MAX}"
-            )));
-        }
+        crate::bail_if!(
+            super::impl_ddl::is_system_schema_name(&query.name),
+            RedDBError::query("system schema is read-only")
+        );
+        crate::bail_if!(
+            query.partitions == 0 || query.partitions > STREAM_PARTITIONS_MAX,
+            Query,
+            "stream partitions must be between 1 and {STREAM_PARTITIONS_MAX}"
+        );
 
         let db = self.inner.db.snapshot();
         let store = db.store();
@@ -272,16 +273,13 @@ impl RedDBRuntime {
                     "create",
                 ));
             }
-            return Err(RedDBError::Query(format!(
-                "stream '{}' already exists",
-                query.name
-            )));
+            crate::bail!(Query, "stream '{}' already exists", query.name);
         }
         self.refuse_name_of_a_view(&query.name)?;
 
         store
             .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         stream_storage_index::prepare_stream_store(store.as_ref(), &query.name)?;
 
         let config = StreamConfig {
@@ -298,9 +296,8 @@ impl RedDBRuntime {
             config,
         );
         db.save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        db.persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
+        db.persist_metadata().map_err(RedDBError::internal)?;
         self.definition_changed(&query.name);
 
         Ok(RuntimeQueryResult::ok_message(
@@ -326,17 +323,13 @@ impl RedDBRuntime {
         let mut cfg = contract.effective_stream_config();
 
         if let Some(new_partitions) = query.partitions {
-            if new_partitions < cfg.partitions {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "cannot decrease partitions on stream '{}' from {} to {} (partition count is monotonically increasing)",
-                    query.name, cfg.partitions, new_partitions
-                )));
-            }
-            if new_partitions > STREAM_PARTITIONS_MAX {
-                return Err(RedDBError::Query(format!(
-                    "stream partitions must be between 1 and {STREAM_PARTITIONS_MAX}"
-                )));
-            }
+            crate::bail_if!(new_partitions < cfg.partitions, InvalidOperation, "cannot decrease partitions on stream '{}' from {} to {} (partition count is monotonically increasing)",
+                    query.name, cfg.partitions, new_partitions);
+            crate::bail_if!(
+                new_partitions > STREAM_PARTITIONS_MAX,
+                Query,
+                "stream partitions must be between 1 and {STREAM_PARTITIONS_MAX}"
+            );
             cfg.partitions = new_partitions;
         }
         if let Some(retention_ms) = query.retention_ms {
@@ -364,9 +357,8 @@ impl RedDBRuntime {
 
         let db = self.inner.db.snapshot();
         db.save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        db.persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
+        db.persist_metadata().map_err(RedDBError::internal)?;
         self.definition_changed(&query.name);
 
         Ok(RuntimeQueryResult::ok_message(
@@ -1092,9 +1084,9 @@ impl RedDBRuntime {
             let entity = entities_to_insert
                 .pop()
                 .expect("invariant: checked len == 1");
-            let id = store.insert_auto(stream, entity).map_err(|err| {
-                RedDBError::Internal(format!("append to stream '{stream}': {err}"))
-            })?;
+            let id = store
+                .insert_auto(stream, entity)
+                .map_err(|err| crate::err!(Internal, "append to stream '{stream}': {err}"))?;
             let (partition, offset) = entity_coords[0];
             self.inner.stream_coordinator.record_appended_entities(
                 store.as_ref(),
@@ -1104,9 +1096,7 @@ impl RedDBRuntime {
         } else {
             let ids = store
                 .bulk_insert(stream, entities_to_insert)
-                .map_err(|err| {
-                    RedDBError::Internal(format!("append to stream '{stream}': {err}"))
-                })?;
+                .map_err(|err| crate::err!(Internal, "append to stream '{stream}': {err}"))?;
             let indexed: Vec<(u32, u64, EntityId)> = entity_coords
                 .into_iter()
                 .zip(ids)
@@ -1189,18 +1179,14 @@ impl RedDBRuntime {
             validate_partition(stream, p, cfg.partitions)?;
         }
         if let Some(wait) = wait_ms {
-            if self.current_xid().is_some() {
-                return Err(RedDBError::InvalidOperation(
+            crate::bail_if!(
+                self.current_xid().is_some(),
+                RedDBError::invalid_op(
                     "STREAM READ ... WAIT is not supported inside an explicit transaction"
-                        .to_string(),
-                ));
-            }
+                )
+            );
             let max_wait = self.stream_max_wait_ms();
-            if wait > max_wait {
-                return Err(RedDBError::Query(format!(
-                    "STREAM READ WAIT {wait}ms exceeds configured limit stream.max_wait_ms ({max_wait}ms)"
-                )));
-            }
+            crate::bail_if!(wait > max_wait, Query, "STREAM READ WAIT {wait}ms exceeds configured limit stream.max_wait_ms ({max_wait}ms)");
         }
         let resolved_latest_starts: Option<BTreeMap<u32, u64>> =
             if from == Some(StreamOffsetSpec::Latest) {
@@ -2201,11 +2187,7 @@ impl RedDBRuntime {
 }
 
 fn validate_partition(stream: &str, partition: u32, total_partitions: u32) -> RedDBResult<()> {
-    if partition >= total_partitions {
-        return Err(RedDBError::Query(format!(
-            "partition {partition} out of range for stream '{stream}' (partitions: 0..{total_partitions})"
-        )));
-    }
+    crate::bail_if!(partition >= total_partitions, Query, "partition {partition} out of range for stream '{stream}' (partitions: 0..{total_partitions})");
     Ok(())
 }
 

@@ -21,19 +21,15 @@ fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
                 .with_storage_profile(
                     crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
                 )
-                .expect("profile"),
+                .expect(""),
         )
     })?;
-    runtime
-        .background_tasks
-        .as_ref()
-        .expect("workers")
-        .shutdown();
+    runtime.background_tasks.as_ref().expect("").shutdown();
     Ok(runtime)
 }
 
 fn seed(path: &Path) {
-    let runtime = open(path).expect("healthy fixture");
+    let runtime = open(path).expect("");
     for sql in [
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
         "CREATE TABLE records (id INT, payload TEXT)",
@@ -45,9 +41,7 @@ fn seed(path: &Path) {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    runtime
-        .graceful_shutdown(false)
-        .expect("durable checkpoint");
+    runtime.graceful_shutdown(false).expect("");
 }
 
 fn collection_root(path: &Path, collection: &str) -> (u32, Page) {
@@ -60,76 +54,72 @@ fn collection_root(path: &Path, collection: &str) -> (u32, Page) {
             ..PagerConfig::default()
         },
     )
-    .expect("read fixture roots");
-    let catalog = pager.read_manifest_page().expect("catalog");
+    .expect("");
+    let catalog = pager.read_manifest_page().expect("");
     let header = reddb_file::decode_native_paged_metadata_header(catalog.content())
-        .expect("catalog header")
-        .expect("native catalog");
+        .expect("")
+        .expect("");
     let mut position = reddb_file::METADATA_HEADER_BYTES;
     let root = (0..header.collection_count)
         .map(|_| {
             reddb_file::decode_native_paged_collection_root(catalog.content(), &mut position)
-                .expect("collection root")
+                .expect("")
         })
         .find(|root| root.collection == collection)
-        .expect("fixture collection")
+        .expect("")
         .root_page;
-    let page = pager.read_page(root).expect("healthy collection leaf");
-    assert_eq!(page.page_type().expect("page type"), PageType::BTreeLeaf);
-    page.verify_checksum().expect("fixture checksum");
+    let page = pager.read_page(root).expect("");
+    assert_eq!(page.page_type().expect(""), PageType::BTreeLeaf);
+    page.verify_checksum().expect("");
     (root, page)
 }
 
 fn replace_page(path: &Path, destination: u32, image: &Page) {
-    image
-        .verify_checksum()
-        .expect("injected image must have a valid checksum");
+    image.verify_checksum().expect("");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .expect("fault target");
+        .expect("");
     file.seek(SeekFrom::Start(u64::from(destination) * PAGE_SIZE as u64))
-        .expect("page offset");
-    file.write_all(image.as_bytes())
-        .expect("replace persisted page");
-    file.sync_all().expect("persist fault");
+        .expect("");
+    file.write_all(image.as_bytes()).expect("");
+    file.sync_all().expect("");
 }
 
 fn authorize_current_dwb(path: &Path, frame: &[u8]) {
     use reddb_file::{file_format as f, PAGED_SUPERBLOCK_SLOT_SIZE};
-    let bytes = std::fs::read(path).expect("fixture headers");
-    let selected = reddb_file::select_paged_superblock(&bytes).expect("valid fixture superblock");
+    let bytes = std::fs::read(path).expect("");
+    let selected = reddb_file::select_paged_superblock(&bytes).expect("");
     let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
     let mut image = [0; PAGED_SUPERBLOCK_SLOT_SIZE];
     image.copy_from_slice(&bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE]);
     let authority = f::DwbPublication {
         phase: f::DwbPhase::Ready,
-        frame_bytes: u32::try_from(frame.len()).expect("bounded fixture frame"),
+        frame_bytes: u32::try_from(frame.len()).expect(""),
         digest: f::dwb_frame_digest(frame),
     };
-    f::set_database_header_dwb_publication(&mut image, Some(authority))
-        .expect("known-current authority");
+    f::set_database_header_dwb_publication(&mut image, Some(authority)).expect("");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .expect("fixture header writer");
+        .expect("");
     for step in 1..=reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
         let copy = (selected.copy_index + step) % reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT;
         reddb_file::seal_paged_superblock_slot(&mut image, copy, selected.generation + step as u64)
-            .expect("fixture header seal");
+            .expect("");
         file.seek(SeekFrom::Start(reddb_file::paged_superblock_slot_offset(
             copy,
         )))
-        .expect("header offset");
-        file.write_all(&image).expect("persist fixture authority");
-        file.sync_all().expect("durable fixture authority");
+        .expect("");
+        file.write_all(&image).expect("");
+        file.sync_all().expect("");
     }
 }
 
 fn assert_authoritative_read_rejected(path: &Path, reason: &str) {
-    let before = std::fs::read(path).expect("preserve source evidence");
+    let before = std::fs::read(path).expect("");
     let wal_path = reddb_file::layout::unified_wal_path(path);
-    let wal_before = std::fs::read(&wal_path).expect("preserve WAL evidence");
+    let wal_before = std::fs::read(&wal_path).expect("");
     let error = match open(path) {
         Err(error) => error,
         Ok(runtime) => match runtime.execute_query("SELECT id, payload FROM records ORDER BY id") {
@@ -140,31 +130,21 @@ fn assert_authoritative_read_rejected(path: &Path, reason: &str) {
             ),
         },
     };
-    assert!(error.to_string().contains(reason), "{reason}: {error}");
-    assert!(
-        std::fs::read(path).expect("unchanged corrupt source") == before,
-        "rejected {reason} recovery changed the source evidence"
-    );
-    assert_eq!(std::fs::read(wal_path).expect("unchanged WAL"), wal_before);
+    assert!(error.to_string().contains(reason));
+    assert!(std::fs::read(path).expect("") == before);
+    assert_eq!(std::fs::read(wal_path).expect(""), wal_before);
 }
 
 fn assert_healthy_rows(runtime: &RedDBRuntime) {
-    let by_id = runtime
-        .execute_query("SELECT payload FROM records WHERE id = 1")
-        .expect("cold HASH read");
+    let by_id = runtime.exec("SELECT payload FROM records WHERE id = 1");
     assert_eq!(by_id.result.records.len(), 1);
     assert_eq!(
         by_id.result.records[0].get("payload"),
         Some(&Value::text("original"))
     );
     let by_payload = runtime
-        .execute_query(
-            "SELECT id, payload FROM records WHERE payload >= 'a' AND payload < 'z' ORDER BY id",
-        )
-        .expect("cold BTREE read");
-    let scan = runtime
-        .execute_query("SELECT id, payload FROM records ORDER BY id")
-        .expect("scan");
+        .exec("SELECT id, payload FROM records WHERE payload >= 'a' AND payload < 'z' ORDER BY id");
+    let scan = runtime.exec("SELECT id, payload FROM records ORDER BY id");
     for result in [&by_payload, &scan] {
         assert_eq!(result.result.records.len(), 2);
         for (record, (id, payload)) in result
@@ -179,7 +159,7 @@ fn assert_healthy_rows(runtime: &RedDBRuntime) {
     }
     assert!(runtime
         .verify_persisted_indexes("records")
-        .expect("index integrity")
+        .expect("")
         .is_empty());
 }
 
@@ -223,7 +203,7 @@ fn complete_dwb_repairs_misdirected_and_future_lsn_home_pages() {
 
 #[test]
 fn checksum_valid_misdirected_collection_page_is_rejected() {
-    let directory = tempfile::tempdir().expect("isolated database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("misdirected.rdb");
     seed(&path);
     let (root, _) = collection_root(&path, "records");
@@ -247,7 +227,7 @@ fn checksum_valid_future_page_lsn_is_rejected() {
 
 #[test]
 fn checksum_valid_old_catalog_contents_are_rejected_by_the_superblock() {
-    let directory = tempfile::tempdir().expect("isolated catalog generations");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("stale-catalog.rdb");
     seed(&path);
     let old = {
@@ -260,17 +240,13 @@ fn checksum_valid_old_catalog_contents_are_rejected_by_the_superblock() {
                 ..PagerConfig::default()
             },
         )
-        .expect("prior catalog");
-        pager.read_manifest_page().expect("prior root image")
+        .expect("");
+        pager.read_manifest_page().expect("")
     };
     {
-        let runtime = open(&path).expect("healthy writer");
-        runtime
-            .execute_query("INSERT INTO records (id,payload) VALUES (3,'confirmed')")
-            .expect("confirmed new row");
-        runtime
-            .graceful_shutdown(false)
-            .expect("publish newer catalog");
+        let runtime = open(&path).expect("");
+        runtime.exec("INSERT INTO records (id,payload) VALUES (3,'confirmed')");
+        runtime.graceful_shutdown(false).expect("");
     }
     let root = {
         let pager = Pager::open(
@@ -282,8 +258,8 @@ fn checksum_valid_old_catalog_contents_are_rejected_by_the_superblock() {
                 ..PagerConfig::default()
             },
         )
-        .expect("current catalog");
-        let page = pager.read_manifest_page().expect("current root");
+        .expect("");
+        let page = pager.read_manifest_page().expect("");
         let mut old_at_current_address = Page::new(PageType::Header, page.page_id());
         old_at_current_address
             .content_mut()
@@ -304,12 +280,10 @@ fn checksum_valid_catalog_continuation_change_is_rejected() {
     {
         let runtime = open(&path).expect("");
         for table in 0..48 {
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE table_{table}_{} (id INT)",
-                    "x".repeat(224)
-                ))
-                .expect("");
+            runtime.exec(&format!(
+                "CREATE TABLE table_{table}_{} (id INT)",
+                "x".repeat(224)
+            ));
         }
         runtime.graceful_shutdown(false).expect("");
     }
@@ -338,7 +312,7 @@ fn checksum_valid_catalog_continuation_change_is_rejected() {
 
 #[test]
 fn checksum_valid_old_image_of_reused_collection_page_is_rejected() {
-    let directory = tempfile::tempdir().expect("isolated database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("stale.rdb");
     let (root, old_image) = reused_collection_page(&path);
     replace_page(&path, root, &old_image);
@@ -386,33 +360,23 @@ fn reused_collection_page(path: &Path) -> (u32, Page) {
     let (old_root, old_image) = collection_root(path, "records");
     let mut previous = BTreeMap::from([(old_root, old_image)]);
     for generation in 1..=64 {
-        let runtime = open(path).expect("healthy writer");
+        let runtime = open(path).expect("");
         let payload = format!("committed-{generation}");
-        runtime
-            .execute_query(&format!(
-                "UPDATE records SET payload = '{payload}' WHERE id = 1"
-            ))
-            .expect("committed MVCC update");
-        let updated = runtime
-            .execute_query("SELECT payload FROM records WHERE id = 1")
-            .expect("updated HASH lookup");
+        runtime.exec(&format!(
+            "UPDATE records SET payload = '{payload}' WHERE id = 1"
+        ));
+        let updated = runtime.exec("SELECT payload FROM records WHERE id = 1");
         assert_eq!(updated.result.records.len(), 1);
         assert_eq!(
             updated.result.records[0].get("payload"),
             Some(&Value::text(payload.as_str()))
         );
-        runtime
-            .graceful_shutdown(false)
-            .expect("publish newer generation");
+        runtime.graceful_shutdown(false).expect("");
         drop(runtime);
         let (root, current) = collection_root(path, "records");
         if let Some(old_image) = previous.insert(root, current.clone()) {
             assert_eq!(old_image.page_id(), root);
-            assert_ne!(
-                current.as_bytes(),
-                old_image.as_bytes(),
-                "fixture must change the page"
-            );
+            assert_ne!(current.as_bytes(), old_image.as_bytes());
             return (root, old_image);
         }
     }

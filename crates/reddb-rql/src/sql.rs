@@ -1741,12 +1741,13 @@ pub fn parse_frontend(input: &str) -> Result<FrontendStatement, ParseError> {
 
 pub(crate) fn finish_frontend(mut parser: Parser<'_>) -> Result<FrontendStatement, ParseError> {
     let statement = parser.parse_frontend_statement()?;
-    if !parser.check(&Token::Eof) {
-        return Err(ParseError::new(
+    crate::bail_if!(
+        !parser.check(&Token::Eof),
+        ParseError::new(
             format!("Unexpected token after query: {:?}", parser.current.token),
             parser.position(),
-        ));
-    }
+        )
+    );
     Ok(statement)
 }
 
@@ -2020,13 +2021,10 @@ impl<'a> Parser<'a> {
             ));
         }
         if self.consume_ident_ci("REPEATABLE")? {
-            if !self.consume_ident_ci("READ")? {
-                return Err(ParseError::expected(
-                    vec!["READ"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("READ")?,
+                ParseError::expected(vec!["READ"], self.peek(), self.position(),)
+            );
             return Ok(IsolationLevel::SnapshotIsolation);
         }
         if self.consume_ident_ci("SNAPSHOT")? {
@@ -2077,13 +2075,10 @@ impl<'a> Parser<'a> {
             return Ok(QueryExpr::Table(query));
         }
 
-        if !self.consume_ident_ci("BACKFILL")? {
-            return Err(ParseError::expected(
-                vec!["BACKFILL", "STATUS"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("BACKFILL")?,
+            ParseError::expected(vec!["BACKFILL", "STATUS"], self.peek(), self.position(),)
+        );
 
         if self.consume_ident_ci("STATUS")? {
             let collection = self.parse_collection_name()?;
@@ -2711,13 +2706,10 @@ impl<'a> Parser<'a> {
             return self.parse_rank_after_rank(false);
         }
         if head.eq_ignore_ascii_case("APPROX") || head.eq_ignore_ascii_case("APPROXIMATE") {
-            if !self.consume_ident_ci("RANK")? {
-                return Err(ParseError::expected(
-                    vec!["RANK"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("RANK")?,
+                ParseError::expected(vec!["RANK"], self.peek(), self.position(),)
+            );
             return self.parse_rank_after_rank(true);
         }
         if head.eq_ignore_ascii_case("ZRANK") {
@@ -2750,13 +2742,14 @@ impl<'a> Parser<'a> {
             let lo = self.parse_positive_u64_slot("rank range lower bound")?;
             self.expect(Token::To)?;
             let hi = self.parse_positive_u64_slot("rank range upper bound")?;
-            if hi < lo {
-                return Err(ParseError::value_out_of_range(
+            crate::bail_if!(
+                hi < lo,
+                ParseError::value_out_of_range(
                     "rank range upper bound",
                     "must be greater than or equal to the lower bound",
                     self.position(),
-                ));
-            }
+                )
+            );
             self.expect(Token::In)?;
             let ranking = self.expect_ident()?;
             return Ok(QueryExpr::RankRange(RankRangeQuery { ranking, lo, hi }));
@@ -2783,13 +2776,14 @@ impl<'a> Parser<'a> {
         let ranking = self.expect_ident()?;
         let start = self.parse_u64_slot("ZRANGE start")?;
         let stop = self.parse_u64_slot("ZRANGE stop")?;
-        if stop < start {
-            return Err(ParseError::value_out_of_range(
+        crate::bail_if!(
+            stop < start,
+            ParseError::value_out_of_range(
                 "ZRANGE stop",
                 "must be greater than or equal to start",
                 self.position(),
-            ));
-        }
+            )
+        );
         let _with_scores = self.consume_ident_ci("WITHSCORES")?;
         Ok(QueryExpr::RankRange(RankRangeQuery {
             ranking,
@@ -2800,25 +2794,19 @@ impl<'a> Parser<'a> {
 
     fn parse_positive_u64_slot(&mut self, field: &'static str) -> Result<u64, ParseError> {
         let value = self.parse_u64_slot(field)?;
-        if value == 0 {
-            return Err(ParseError::value_out_of_range(
-                field,
-                "must be a positive integer",
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            value == 0,
+            ParseError::value_out_of_range(field, "must be a positive integer", self.position(),)
+        );
         Ok(value)
     }
 
     fn parse_u64_slot(&mut self, field: &'static str) -> Result<u64, ParseError> {
         let pos = self.position();
-        if matches!(self.peek(), Token::Minus | Token::Dash) {
-            return Err(ParseError::value_out_of_range(
-                field,
-                "must be an unsigned integer",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            matches!(self.peek(), Token::Minus | Token::Dash),
+            ParseError::value_out_of_range(field, "must be an unsigned integer", pos,)
+        );
         let raw = self.parse_integer()?;
         u64::try_from(raw)
             .map_err(|_| ParseError::value_out_of_range(field, "must be an unsigned integer", pos))
@@ -2875,13 +2863,10 @@ impl<'a> Parser<'a> {
             });
         }
         if head.eq_ignore_ascii_case("CHERRY") {
-            if !self.consume_ident_ci("PICK")? {
-                return Err(ParseError::expected(
-                    vec!["PICK"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("PICK")?,
+                ParseError::expected(vec!["PICK"], self.peek(), self.position(),)
+            );
             return Ok(VcsCommand::CherryPick {
                 commit: self.parse_vcs_atom("commit")?,
             });
@@ -2892,21 +2877,15 @@ impl<'a> Parser<'a> {
             });
         }
         if head.eq_ignore_ascii_case("RESOLVE") {
-            if !self.consume_ident_ci("CONFLICT")? {
-                return Err(ParseError::expected(
-                    vec!["CONFLICT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("CONFLICT")?,
+                ParseError::expected(vec!["CONFLICT"], self.peek(), self.position(),)
+            );
             let key = self.parse_string()?;
-            if !self.consume(&Token::Using)? {
-                return Err(ParseError::expected(
-                    vec!["USING"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume(&Token::Using)?,
+                ParseError::expected(vec!["USING"], self.peek(), self.position(),)
+            );
             let resolution = if self.consume_ident_ci("OURS")? {
                 VcsConflictResolution::Ours
             } else if self.consume_ident_ci("THEIRS")? {
@@ -2941,23 +2920,17 @@ impl<'a> Parser<'a> {
 
     fn parse_fork_store_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?;
-        if !self.consume_ident_ci("STORE")? {
-            return Err(ParseError::expected(
-                vec!["STORE"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("STORE")?,
+            ParseError::expected(vec!["STORE"], self.peek(), self.position(),)
+        );
         self.expect(Token::As)?;
         let name = self.expect_ident()?;
         let at_lsn = if self.consume_ident_ci("AT")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(ParseError::expected(
-                    vec!["LSN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("LSN")?,
+                ParseError::expected(vec!["LSN"], self.peek(), self.position(),)
+            );
             Some(self.parse_u64_slot("fork LSN")?)
         } else {
             None
@@ -2967,13 +2940,10 @@ impl<'a> Parser<'a> {
 
     fn parse_promote_fork_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?;
-        if !self.consume_ident_ci("FORK")? {
-            return Err(ParseError::expected(
-                vec!["FORK"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("FORK")?,
+            ParseError::expected(vec!["FORK"], self.peek(), self.position(),)
+        );
         let name = self.expect_ident()?;
         Ok(SqlCommand::PromoteFork(PromoteForkQuery { name }))
     }
@@ -3024,51 +2994,44 @@ impl<'a> Parser<'a> {
             let mut retention_duration_ms: Option<u64> = None;
             if self.check(&Token::With) {
                 self.advance()?;
-                if !self.consume(&Token::Retention)? && !self.consume_ident_ci("RETENTION")? {
-                    return Err(ParseError::expected(
-                        vec!["RETENTION"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !materialized {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    !self.consume(&Token::Retention)? && !self.consume_ident_ci("RETENTION")?,
+                    ParseError::expected(vec!["RETENTION"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !materialized,
+                    ParseError::new(
                         "WITH RETENTION is only valid on \
                                  CREATE MATERIALIZED VIEW"
                             .to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let value = self.parse_float()?;
                 let unit_mult = self.parse_duration_unit()?;
                 retention_duration_ms = Some((value * unit_mult).round() as u64);
             }
-            if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
-                return Err(ParseError::expected(
-                    vec!["AS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume(&Token::As)? && !self.consume_ident_ci("AS")?,
+                ParseError::expected(vec!["AS"], self.peek(), self.position(),)
+            );
             let body = self.parse_sql_command()?.into_query_expr();
             let mut refresh_every_ms: Option<u64> = None;
             if self.check(&Token::Refresh) {
-                if !materialized {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    !materialized,
+                    ParseError::new(
                         "REFRESH EVERY is only valid on \
                                  CREATE MATERIALIZED VIEW"
                             .to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 self.advance()?;
-                if !self.consume_ident_ci("EVERY")? {
-                    return Err(ParseError::expected(
-                        vec!["EVERY"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("EVERY")?,
+                    ParseError::expected(vec!["EVERY"], self.peek(), self.position(),)
+                );
                 let value = self.parse_float()?;
                 let unit_mult = self.parse_duration_unit()?;
                 refresh_every_ms = Some((value * unit_mult).round() as u64);
@@ -3083,13 +3046,10 @@ impl<'a> Parser<'a> {
                 retention_duration_ms,
             }));
         }
-        if or_replace || materialized {
-            return Err(ParseError::expected(
-                vec!["VIEW"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            or_replace || materialized,
+            ParseError::expected(vec!["VIEW"], self.peek(), self.position(),)
+        );
 
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("USER")) {
             let stmt = self.parse_create_user_statement()?;
@@ -3670,13 +3630,10 @@ impl<'a> Parser<'a> {
                         if_exists,
                     }));
                 }
-                if materialized {
-                    return Err(ParseError::expected(
-                        vec!["VIEW"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    materialized,
+                    ParseError::expected(vec!["VIEW"], self.peek(), self.position(),)
+                );
 
                 if self.consume_ident_ci("FORK")? {
                     let if_exists = self.match_if_exists()?;
@@ -3993,20 +3950,15 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => {
                 self.advance()?;
-                if self.consume_ident_ci("BACKFILL")? {
-                    return Err(ParseError::new(
+                crate::bail_if!(self.consume_ident_ci("BACKFILL")?, ParseError::new(
                         "EVENTS BACKFILL STATUS is not implemented; EVENTS BACKFILL runtime is available but durable progress tracking is not"
                             .to_string(),
                         self.position(),
                     ));
-                }
-                if !self.consume_ident_ci("STATUS")? {
-                    return Err(ParseError::expected(
-                        vec!["STATUS"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("STATUS")?,
+                    ParseError::expected(vec!["STATUS"], self.peek(), self.position(),)
+                );
 
                 let mut query = TableQuery::new("red.subscriptions");
                 let collection = match self.peek().clone() {
@@ -4177,13 +4129,10 @@ impl<'a> Parser<'a> {
             Token::Ident(name) if name.eq_ignore_ascii_case("SHOW") => {
                 self.advance()?;
                 if self.consume(&Token::Create)? || self.consume_ident_ci("CREATE")? {
-                    if !(self.consume(&Token::Table)? || self.consume_ident_ci("TABLE")?) {
-                        return Err(ParseError::expected(
-                            vec!["TABLE"],
-                            self.peek(),
-                            self.position(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        !(self.consume(&Token::Table)? || self.consume_ident_ci("TABLE")?),
+                        ParseError::expected(vec!["TABLE"], self.peek(), self.position(),)
+                    );
                     let collection = self.parse_dotted_admin_path(false)?;
                     let mut query = TableQuery::new("red.show_create");
                     query.filter = Some(Filter::compare(
@@ -4202,13 +4151,10 @@ impl<'a> Parser<'a> {
                         None
                     };
                     let as_json = if self.consume(&Token::As)? || self.consume(&Token::Format)? {
-                        if !self.consume(&Token::Json)? {
-                            return Err(ParseError::expected(
-                                vec!["JSON"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            !self.consume(&Token::Json)?,
+                            ParseError::expected(vec!["JSON"], self.peek(), self.position(),)
+                        );
                         true
                     } else {
                         false
@@ -4217,13 +4163,10 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("COLLECTIONS")? {
                     let mut query = TableQuery::new("red.collections");
                     let include_internal = if self.consume_ident_ci("INCLUDING")? {
-                        if !self.consume_ident_ci("INTERNAL")? {
-                            return Err(ParseError::expected(
-                                vec!["INTERNAL"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            !self.consume_ident_ci("INTERNAL")?,
+                            ParseError::expected(vec!["INTERNAL"], self.peek(), self.position(),)
+                        );
                         true
                     } else {
                         false
@@ -4249,13 +4192,10 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("QUEUES")? {
                     let mut query = TableQuery::new("red.queues");
                     let include_internal = if self.consume_ident_ci("INCLUDING")? {
-                        if !self.consume_ident_ci("INTERNAL")? {
-                            return Err(ParseError::expected(
-                                vec!["INTERNAL"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            !self.consume_ident_ci("INTERNAL")?,
+                            ParseError::expected(vec!["INTERNAL"], self.peek(), self.position(),)
+                        );
                         true
                     } else {
                         false
@@ -4273,13 +4213,10 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("STREAMS")? {
                     let mut query = TableQuery::new("red.streams");
                     let include_internal = if self.consume_ident_ci("INCLUDING")? {
-                        if !self.consume_ident_ci("INTERNAL")? {
-                            return Err(ParseError::expected(
-                                vec!["INTERNAL"],
-                                self.peek(),
-                                self.position(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            !self.consume_ident_ci("INTERNAL")?,
+                            ParseError::expected(vec!["INTERNAL"], self.peek(), self.position(),)
+                        );
                         true
                     } else {
                         false
@@ -4370,7 +4307,7 @@ impl<'a> Parser<'a> {
                             Some(Filter::Compare {
                                 field: FieldRef::TableColumn {
                                     table: String::new(),
-                                    column: "collection".to_string(),
+                                    column: "collection".into(),
                                 },
                                 op: CompareOp::Eq,
                                 value: Value::text(collection),

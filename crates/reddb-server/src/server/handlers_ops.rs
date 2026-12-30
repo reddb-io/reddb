@@ -10,48 +10,41 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         #[cfg(not(target_family = "wasm"))]
         if self.has_cluster_coordinator() {
-            return Err(RedDBError::InvalidOperation(
-                "this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query".to_string(),
-            ));
+            return Err(RedDBError::invalid_op("this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query"));
         }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
             ..Default::default()
         }))?;
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if crate::runtime::is_system_schema_name(name) {
-            return Err(RedDBError::Query("system schema is read-only".into()));
-        }
+        crate::bail_if!(
+            crate::runtime::is_system_schema_name(name),
+            RedDBError::query("system schema is read-only")
+        );
         self.refuse_name_of_a_view(name)?;
         self.db()
             .store()
             .create_collection(name)
-            .map_err(|error| RedDBError::InvalidOperation(format!("{error:?}")))?;
+            .map_err(|error| crate::err!(InvalidOperation, "{error:?}"))?;
         if let Some(default_ttl_ms) = default_ttl_ms {
             self.db()
                 .set_collection_default_ttl_ms(name, default_ttl_ms);
         }
-        self.db()
-            .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.db().persist_metadata().map_err(RedDBError::internal)?;
         self.publish_definition(name)
     }
 
     pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
         let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
         let statement = format!("DROP COLLECTION \"{quoted}\"");
-        let parsed = reddb_rql::parser::parse(&statement)
-            .map_err(|error| RedDBError::Query(error.to_string()))?;
-        if !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name) {
-            return Err(RedDBError::Query(
-                "collection name cannot be used in DROP COLLECTION".to_string(),
-            ));
-        }
+        let parsed = reddb_rql::parser::parse(&statement).map_err(RedDBError::query)?;
+        crate::bail_if!(
+            !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name),
+            RedDBError::query("collection name cannot be used in DROP COLLECTION")
+        );
         self.execute_client_query(&statement)?;
         self.db().clear_collection_default_ttl_ms(name);
-        self.db()
-            .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+        self.db().persist_metadata().map_err(RedDBError::internal)
     }
 
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
@@ -665,18 +658,15 @@ impl RedDBServer {
         }
         let mut snapshot = self.runtime.catalog();
         self.runtime.leave_out_row_counts(&mut snapshot);
-        let descriptor = match snapshot.collections.iter().find(|c| c.name == name) {
-            Some(d) => d,
-            None => {
-                return json_response(
-                    404,
-                    crate::json!({
-                        "ok": false,
-                        "error": "not_found_or_not_visible",
-                        "collection": name.to_string(),
-                    }),
-                );
-            }
+        let Some(descriptor) = snapshot.collections.iter().find(|c| c.name == name) else {
+            return json_response(
+                404,
+                crate::json!({
+                    "ok": false,
+                    "error": "not_found_or_not_visible",
+                    "collection": name.to_string(),
+                }),
+            );
         };
         let contract = self.runtime.db().collection_contract(name);
         let default_ttl_ms = self.runtime.db().collection_default_ttl_ms(name);
@@ -1058,7 +1048,7 @@ mod b146_tests {
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let store = runtime.db().store();
             store.create_collection("keep").expect("");
             for name in [

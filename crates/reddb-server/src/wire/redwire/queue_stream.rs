@@ -593,7 +593,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_binary_queue_push_credit_subscribe_ack_refill_and_cancel() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = Arc::new(RedDBRuntime::mem());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
         let addr = listener.local_addr().expect("");
         let rt_srv = Arc::clone(&rt);
@@ -758,7 +758,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_read_count_zero_validates_group_without_claiming_messages() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE");
         rt.exec("QUEUE GROUP CREATE qzero workers");
         rt.exec("QUEUE PUSH qzero 'stay-ready'");

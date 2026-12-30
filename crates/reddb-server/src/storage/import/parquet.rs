@@ -25,7 +25,7 @@ impl Default for ParquetConfig {
             columns: None,
             id_field: None,
             embedding_field: None,
-            collection: "parquet_import".to_string(),
+            collection: "parquet_import".into(),
             max_rows: None,
             batch_size: 10000,
         }
@@ -103,21 +103,19 @@ impl ParquetReader {
         let mut magic_start = [0u8; 4];
         file.read_exact(&mut magic_start)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
-        if magic_start != PARQUET_MAGIC {
-            return Err(ParquetError::Format(
-                "Invalid Parquet magic at start".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            magic_start != PARQUET_MAGIC,
+            ParquetError::Format("Invalid Parquet magic at start".to_string(),)
+        );
         file.seek(SeekFrom::End(-4))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut magic_end = [0u8; 4];
         file.read_exact(&mut magic_end)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
-        if magic_end != PARQUET_MAGIC {
-            return Err(ParquetError::Format(
-                "Invalid Parquet magic at end".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            magic_end != PARQUET_MAGIC,
+            ParquetError::Format("Invalid Parquet magic at end".to_string(),)
+        );
         file.seek(SeekFrom::End(-8))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut footer_len_bytes = [0u8; 4];
@@ -441,7 +439,7 @@ mod tests {
             0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         let col = ColumnMeta {
-            name: "test".to_string(),
+            name: "test".into(),
             ptype: ParquetType::Int32,
             offset: 0,
             size: 12,
@@ -461,7 +459,7 @@ mod tests {
         let val: f32 = 2.5;
         let data = val.to_le_bytes().to_vec();
         let col = ColumnMeta {
-            name: "test".to_string(),
+            name: "test".into(),
             ptype: ParquetType::Float,
             offset: 0,
             size: 4,

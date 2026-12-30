@@ -516,7 +516,7 @@ fn storage_refuses_a_password_that_is_not_hashed() {
     for in_memory in [true, false] {
         let dir = tempfile::tempdir().expect("");
         let runtime = if in_memory {
-            RedDBRuntime::in_memory().expect("")
+            RedDBRuntime::mem()
         } else {
             open(dir.path(), true).0
         };

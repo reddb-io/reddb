@@ -504,7 +504,7 @@ mod tests {
     use crate::RedDBRuntime;
 
     fn runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]

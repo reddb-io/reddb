@@ -88,7 +88,7 @@ fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
 
 #[tokio::test]
 async fn bulk_stream_rows_success_emits_no_response_frame() {
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     runtime.exec("CREATE TABLE target (id INT, name TEXT)");
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
 
@@ -134,7 +134,7 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
 
 #[tokio::test]
 async fn bulk_stream_rows_error_still_emits_error_frame() {
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
 
     let server_task = tokio::spawn(async move {
@@ -173,7 +173,7 @@ async fn disconnected_session_cancels_blocking_query_and_releases_execution_perm
     const CORRELATION_ID: u64 = u64::MAX - 41;
     let _serial = BLOCKING_GATE_SERIAL.lock().await;
 
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     runtime.configure_execution_admission(1, 0, 1_000);
     let admission = runtime.execution_admission();
     let server_runtime = std::sync::Arc::clone(&runtime);
@@ -218,7 +218,7 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
     const DEADLINE_MS: u64 = 1_000;
     const WAIT_MS: u64 = 2 * DEADLINE_MS;
 
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     runtime.configure_execution_admission(4, 4, DEADLINE_MS);
     runtime.exec("CREATE QUEUE idle_jobs");
     let server_runtime = std::sync::Arc::clone(&runtime);
@@ -268,7 +268,7 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
     let _serial = BLOCKING_GATE_SERIAL.lock().await;
 
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     runtime.configure_execution_admission(4, 4, 100);
     let server_runtime = std::sync::Arc::clone(&runtime);
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
@@ -311,7 +311,7 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
 async fn live_queue_wait_times_out_on_schedule_beside_a_ticketed_sql_wait() {
     const LIVE_WAIT_MS: u64 = 300;
 
-    let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+    let runtime = std::sync::Arc::new(RedDBRuntime::mem());
     runtime.configure_execution_admission(4, 4, 100);
     runtime.exec("CREATE QUEUE shared_jobs");
     let server_runtime = std::sync::Arc::clone(&runtime);

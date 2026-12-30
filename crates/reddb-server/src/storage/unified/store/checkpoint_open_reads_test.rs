@@ -26,9 +26,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(i64, i64)> {
         other => panic!("{sql}: {other:?}"),
     };
     let mut rows: Vec<_> = runtime
-        .exec(sql)
-        .result
-        .records
+        .rows(sql)
         .iter()
         .map(|record| (integer(record.get("id")), integer(record.get("score"))))
         .collect();

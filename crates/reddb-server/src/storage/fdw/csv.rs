@@ -20,12 +20,11 @@ fn table_location<'a>(
         .map(|state| state.base_path.as_path())
         .ok_or_else(|| FdwError::MissingOption("base_path".to_string()))?;
     let path = Path::new(table_options.require("path")?);
-    if path
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(outside_base_path(path));
-    }
+    crate::bail_if!(
+        path.components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)),
+        outside_base_path(path)
+    );
     Ok((base, path))
 }
 
@@ -34,15 +33,11 @@ fn resolve_table_file(base: &Path, path: &Path) -> Result<PathBuf, FdwError> {
         .map_err(|error| FdwError::Io(format!("open the server's base_path: {error}")))?;
     let file = std::fs::canonicalize(base.join(path))
         .map_err(|error| FdwError::Io(format!("read '{}': {error}", path.display())))?;
-    if !file.starts_with(&base) {
-        return Err(outside_base_path(path));
-    }
-    if !file.is_file() {
-        return Err(FdwError::Custom(format!(
-            "'{}' is not a regular file",
-            path.display()
-        )));
-    }
+    crate::bail_if!(!file.starts_with(&base), outside_base_path(path));
+    crate::bail_if!(
+        !file.is_file(),
+        FdwError::Custom(format!("'{}' is not a regular file", path.display()))
+    );
     Ok(file)
 }
 
@@ -69,9 +64,10 @@ impl ForeignDataWrapper for CsvForeignWrapper {
         options: &FdwOptions,
     ) -> Result<Option<std::sync::Arc<dyn WrapperState>>, FdwError> {
         let base_path = options.require("base_path")?;
-        if base_path.trim().is_empty() {
-            return Err(FdwError::MissingOption("base_path".to_string()));
-        }
+        crate::bail_if!(
+            base_path.trim().is_empty(),
+            FdwError::MissingOption("base_path".to_string())
+        );
         Ok(Some(std::sync::Arc::new(CsvServerState {
             base_path: PathBuf::from(base_path),
         })))

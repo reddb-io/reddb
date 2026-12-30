@@ -78,9 +78,10 @@ pub fn encode_bulk_binary_payload(
 ) -> Result<Vec<u8>, BulkBinaryError> {
     write_len_u16(collection.len(), "collection")?;
     write_len_u16(columns.len(), "columns")?;
-    if rows.len() > u32::MAX as usize {
-        return Err(BulkBinaryError::RowCountOverflow);
-    }
+    crate::bail_if!(
+        rows.len() > u32::MAX as usize,
+        BulkBinaryError::RowCountOverflow
+    );
     let mut out = Vec::with_capacity(64 + rows.len() * columns.len() * 16);
     write_string_u16(&mut out, collection, "collection")?;
     out.extend_from_slice(&(columns.len() as u16).to_le_bytes());
@@ -89,12 +90,13 @@ pub fn encode_bulk_binary_payload(
     }
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     for row in rows {
-        if row.len() != columns.len() {
-            return Err(BulkBinaryError::RowWidthMismatch {
+        crate::bail_if!(
+            row.len() != columns.len(),
+            BulkBinaryError::RowWidthMismatch {
                 got: row.len(),
                 expected: columns.len(),
-            });
-        }
+            }
+        );
         for value in row {
             encode_value(&mut out, value);
         }
@@ -107,9 +109,7 @@ pub fn decode_bulk_binary_payload(
     flavor: BulkBinaryFlavor,
 ) -> Result<BulkBinaryPayload, BulkBinaryError> {
     let mut pos = 0;
-    if payload.len() < 6 {
-        return Err(BulkBinaryError::PayloadTooShort(flavor));
-    }
+    crate::bail_if!(payload.len() < 6, BulkBinaryError::PayloadTooShort(flavor));
     let coll_len = read_u16(
         payload,
         &mut pos,
@@ -143,16 +143,15 @@ pub fn decode_bulk_binary_payload(
         )?);
     }
     let nrows = read_u32(payload, &mut pos, BulkBinaryError::MissingRowCount(flavor))? as usize;
-    if ncols == 0 {
-        return Err(BulkBinaryError::RowWidthMismatch {
+    crate::bail_if!(
+        ncols == 0,
+        BulkBinaryError::RowWidthMismatch {
             got: 0,
             expected: 1,
-        });
-    }
+        }
+    );
     let remaining = payload.len().saturating_sub(pos);
-    if nrows > remaining / ncols {
-        return Err(BulkBinaryError::RowCountOverflow);
-    }
+    crate::bail_if!(nrows > remaining / ncols, BulkBinaryError::RowCountOverflow);
     let mut rows = Vec::with_capacity(nrows);
     for _ in 0..nrows {
         let mut values = Vec::with_capacity(ncols);
@@ -197,9 +196,10 @@ fn write_string_u16(
 }
 
 fn write_len_u16(len: usize, field: &'static str) -> Result<(), BulkBinaryError> {
-    if len > u16::MAX as usize {
-        return Err(BulkBinaryError::LengthOverflow(field));
-    }
+    crate::bail_if!(
+        len > u16::MAX as usize,
+        BulkBinaryError::LengthOverflow(field)
+    );
     Ok(())
 }
 
@@ -233,9 +233,7 @@ fn read_bytes<'a>(
     err: BulkBinaryError,
 ) -> Result<&'a [u8], BulkBinaryError> {
     let end = pos.saturating_add(len);
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)

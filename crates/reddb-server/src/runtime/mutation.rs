@@ -14,7 +14,7 @@ use reddb_types::Value;
 pub(crate) fn entity_write_error(error: crate::storage::StoreError) -> RedDBError {
     match error {
         crate::storage::StoreError::TooLargeToReplicate { .. } => error.into(),
-        other => RedDBError::Internal(format!("{other:?}")),
+        other => crate::err!(Internal, "{other:?}"),
     }
 }
 
@@ -758,15 +758,15 @@ impl<'rt> MutationEngine<'rt> {
         collection: &str,
         fields: &[(String, Value)],
     ) -> RedDBResult<()> {
-        if !self.proposed_row_passes_policy(
-            collection,
-            fields,
-            reddb_rql::ast::PolicyAction::Insert,
-        )? {
-            return Err(RedDBError::Query(format!(
-                "insert into collection '{collection}' denied by row-level security"
-            )));
-        }
+        crate::bail_if!(
+            !self.proposed_row_passes_policy(
+                collection,
+                fields,
+                reddb_rql::ast::PolicyAction::Insert,
+            )?,
+            Query,
+            "insert into collection '{collection}' denied by row-level security"
+        );
         Ok(())
     }
 
@@ -1030,7 +1030,7 @@ impl<'rt> MutationEngine<'rt> {
                             id,
                             rollback_before.as_ref(),
                         );
-                        return Err(RedDBError::Internal(format!("{err:?}")));
+                        crate::bail!(Internal, "{err:?}");
                     }
                 }
             }
@@ -1204,12 +1204,12 @@ impl<'rt> MutationEngine<'rt> {
             .store
             .bulk_insert(collection, entities)
             .map_err(entity_write_error)?;
-        if ids.len() != rows {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {rows} rows",
-                ids.len()
-            )));
-        }
+        crate::bail_if!(
+            ids.len() != rows,
+            Internal,
+            "bulk_insert returned {} ids for {rows} rows",
+            ids.len()
+        );
         Ok(ids)
     }
 
@@ -1522,7 +1522,7 @@ impl<'rt> MutationEngine<'rt> {
             return;
         }
         let descriptor = super::index_store::RegisteredIndex {
-            name: "idx_id".to_string(),
+            name: "idx_id".into(),
             collection: collection.to_string(),
             columns,
             method: super::index_store::IndexMethodKind::Hash,
@@ -1569,18 +1569,12 @@ pub(crate) fn enforce_tenant_fields(
                 if let Some(active) = active_tenant.as_deref() {
                     let explicit =
                         crate::runtime::impl_dml_support::dotted_tenant_text(value, tail)?;
-                    if explicit.as_deref() != Some(active) {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )));
-                    }
+                    crate::bail_if!(explicit.as_deref() != Some(active), Query, "tenant discriminator '{tenant_column}' must match active tenant '{active}'");
                 }
             }
             Some((_, value)) => {
                 let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
+                    crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
                 };
                 *value = crate::runtime::impl_dml_support::merge_dotted_tenant(
                     value.clone(),
@@ -1590,9 +1584,7 @@ pub(crate) fn enforce_tenant_fields(
             }
             None => {
                 let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
+                    crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
                 };
                 fields.push((
                     root.to_string(),
@@ -1616,18 +1608,14 @@ pub(crate) fn enforce_tenant_fields(
                 match &fields[index].1 {
                     Value::Text(value) if value.as_ref() == active => {}
                     _ => {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )))
+                        crate::bail!(Query, "tenant discriminator '{tenant_column}' must match active tenant '{active}'")
                     }
                 }
             }
         }
         None => {
             let Some(active) = active_tenant.as_deref() else {
-                return Err(RedDBError::Query(format!(
-                    "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                )));
+                crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
             };
             fields.push((tenant_column, Value::text(active)));
         }
@@ -1714,13 +1702,13 @@ impl crate::RedDBRuntime {
         if ids.is_empty() {
             return Ok(());
         }
-        if ids.len() != lsns.len() {
-            return Err(RedDBError::Internal(format!(
-                "insert event emission expected {} LSNs, got {}",
-                ids.len(),
-                lsns.len()
-            )));
-        }
+        crate::bail_if!(
+            ids.len() != lsns.len(),
+            Internal,
+            "insert event emission expected {} LSNs, got {}",
+            ids.len(),
+            lsns.len()
+        );
 
         let subscriptions =
             self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Insert);
@@ -1983,7 +1971,7 @@ pub(crate) fn backfill_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     let bytes = crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode backfill event payload: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "encode backfill event payload: {err}"))?;
     Ok((event_id, bytes))
 }
 
@@ -2031,7 +2019,7 @@ fn insert_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode insert event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode insert event payload: {err}"))
 }
 
 fn deterministic_event_id(collection: &str, id: &str, lsn: u64, op: &str) -> String {
@@ -2463,7 +2451,7 @@ fn update_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode update event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode update event payload: {err}"))
 }
 
 pub(crate) fn emit_truncate_event_for_collection(
@@ -2569,7 +2557,7 @@ fn truncate_event_payload(collection: &str, lsn: u64, entities_count: u64) -> Re
         JsonValue::Number(entities_count as f64),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode truncate event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode truncate event payload: {err}"))
 }
 
 fn collection_dropped_event_payload(
@@ -2610,9 +2598,8 @@ fn collection_dropped_event_payload(
         "final_entities_count".to_string(),
         JsonValue::Number(final_entities_count as f64),
     );
-    crate::json::to_vec(&JsonValue::Object(object)).map_err(|err| {
-        RedDBError::Internal(format!("encode collection_dropped event payload: {err}"))
-    })
+    crate::json::to_vec(&JsonValue::Object(object))
+        .map_err(|err| crate::err!(Internal, "encode collection_dropped event payload: {err}"))
 }
 
 fn delete_event_payload(
@@ -2659,7 +2646,7 @@ fn delete_event_payload(
     );
     object.insert("after".to_string(), JsonValue::Null);
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode delete event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode delete event payload: {err}"))
 }
 
 #[cfg(test)]

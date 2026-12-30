@@ -50,11 +50,10 @@ impl RedDBEngine {
     }
 
     pub fn with_options(options: RedDBOptions) -> RedDBResult<Self> {
-        if options.mode == StorageMode::InMemory {
-            return Err(RedDBError::InvalidConfig(
-                "use RedDBRuntime for a database in memory".into(),
-            ));
-        }
+        crate::bail_if!(
+            options.mode == StorageMode::InMemory,
+            RedDBError::invalid_config("use RedDBRuntime for a database in memory")
+        );
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -107,7 +106,7 @@ impl RedDBEngine {
         let db = self
             .db
             .as_ref()
-            .ok_or_else(|| RedDBError::InvalidConfig("in-memory mode".into()))?;
+            .ok_or_else(|| RedDBError::invalid_config("in-memory mode"))?;
         Ok(db.begin()?)
     }
 

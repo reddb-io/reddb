@@ -53,19 +53,18 @@ pub fn create(store: &UnifiedStore, req: &CreateRankingRequest) -> RedDBResult<R
     validate_identifier(&req.name, "ranking name")?;
     validate_identifier(&req.table, "ranking table")?;
     validate_identifier(&req.column, "ranking column")?;
-    if req.top_k == 0 {
-        return Err(RedDBError::Query(
-            "ranking TOP must be greater than zero".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        req.top_k == 0,
+        RedDBError::query("ranking TOP must be greater than zero")
+    );
 
     let mut entries = load(store);
-    if entries.iter().any(|entry| entry.name == req.name) {
-        return Err(RedDBError::Query(format!(
-            "ranking '{}' already exists",
-            req.name
-        )));
-    }
+    crate::bail_if!(
+        entries.iter().any(|entry| entry.name == req.name),
+        Query,
+        "ranking '{}' already exists",
+        req.name
+    );
 
     let descriptor = RankingDescriptor {
         name: req.name.clone(),
@@ -89,15 +88,14 @@ pub fn get(store: &UnifiedStore, name: &str) -> Option<RankingDescriptor> {
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
-        )));
-    }
+    crate::bail_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        Query,
+        "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
+    );
     Ok(())
 }
 
@@ -132,20 +130,23 @@ fn parse_create_ranking_unfiltered(sql: &str) -> Option<RedDBResult<CreateRankin
 
 fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingRequest> {
     let err = |msg: &str| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "invalid CREATE RANKING: {msg}; expected \
              CREATE RANKING <name> ON <table> (<column> [ASC|DESC]) [TOP <k>]"
-        ))
+        )
     };
 
     let name = tokens.get(2).ok_or_else(|| err("missing ranking name"))?;
-    if !tokens.get(3).is_some_and(|t| eq(t, "ON")) {
-        return Err(err("expected ON after ranking name"));
-    }
+    crate::bail_if!(
+        !tokens.get(3).is_some_and(|t| eq(t, "ON")),
+        err("expected ON after ranking name")
+    );
     let table = tokens.get(4).ok_or_else(|| err("missing table name"))?;
-    if tokens.get(5).is_none_or(|t| t != "(") {
-        return Err(err("expected '(' before score column"));
-    }
+    crate::bail_if!(
+        tokens.get(5).is_none_or(|t| t != "("),
+        err("expected '(' before score column")
+    );
     let column = tokens.get(6).ok_or_else(|| err("missing score column"))?;
     let mut idx = 7;
     let mut descending = true;
@@ -158,24 +159,24 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
             idx += 1;
         }
     }
-    if tokens.get(idx).is_none_or(|t| t != ")") {
-        return Err(err("expected ')' after score column"));
-    }
+    crate::bail_if!(
+        tokens.get(idx).is_none_or(|t| t != ")"),
+        err("expected ')' after score column")
+    );
     idx += 1;
     let mut top_k = DEFAULT_TOP_K;
     if let Some(top) = tokens.get(idx) {
-        if !eq(top, "TOP") {
-            return Err(err("unexpected token after ')'"));
-        }
+        crate::bail_if!(!eq(top, "TOP"), err("unexpected token after ')'"));
         let k_str = tokens
             .get(idx + 1)
             .ok_or_else(|| err("missing TOP value"))?;
         top_k = k_str
             .parse::<u64>()
             .map_err(|_| err("TOP value must be a positive integer"))?;
-        if tokens.get(idx + 2).is_some() {
-            return Err(err("trailing tokens after TOP value"));
-        }
+        crate::bail_if!(
+            tokens.get(idx + 2).is_some(),
+            err("trailing tokens after TOP value")
+        );
     }
 
     Ok(CreateRankingRequest {
@@ -201,18 +202,13 @@ pub fn parse_rank_of(sql: &str) -> Option<RedDBResult<RankOfRequest>> {
     if tokens.len() < 2 || !eq(&tokens[0], "RANK") || !eq(&tokens[1], "OF") {
         return None;
     }
-    let err =
-        || RedDBError::Query("invalid RANK OF: expected RANK OF <id> IN <ranking-name>".into());
+    let err = || RedDBError::query("invalid RANK OF: expected RANK OF <id> IN <ranking-name>");
     let result = (|| {
         let id_str = tokens.get(2).ok_or_else(err)?;
         let entity_id = id_str.parse::<u64>().map_err(|_| err())?;
-        if !tokens.get(3).is_some_and(|t| eq(t, "IN")) {
-            return Err(err());
-        }
+        crate::bail_if!(!tokens.get(3).is_some_and(|t| eq(t, "IN")), err());
         let ranking = tokens.get(4).ok_or_else(err)?;
-        if tokens.get(5).is_some() {
-            return Err(err());
-        }
+        crate::bail_if!(tokens.get(5).is_some(), err());
         Ok(RankOfRequest {
             entity_id,
             ranking: ranking.clone(),
@@ -227,31 +223,19 @@ pub fn parse_rank_range(sql: &str) -> Option<RedDBResult<RankRangeRequest>> {
         return None;
     }
     let err = || {
-        RedDBError::Query(
-            "invalid RANK RANGE: expected RANK RANGE <lo> TO <hi> IN <ranking-name>".to_string(),
-        )
+        RedDBError::query("invalid RANK RANGE: expected RANK RANGE <lo> TO <hi> IN <ranking-name>")
     };
     let result = (|| {
         let lo_str = tokens.get(2).ok_or_else(err)?;
         let lo = lo_str.parse::<u64>().map_err(|_| err())?;
-        if lo == 0 {
-            return Err(err());
-        }
-        if !tokens.get(3).is_some_and(|t| eq(t, "TO")) {
-            return Err(err());
-        }
+        crate::bail_if!(lo == 0, err());
+        crate::bail_if!(!tokens.get(3).is_some_and(|t| eq(t, "TO")), err());
         let hi_str = tokens.get(4).ok_or_else(err)?;
         let hi = hi_str.parse::<u64>().map_err(|_| err())?;
-        if hi < lo {
-            return Err(err());
-        }
-        if !tokens.get(5).is_some_and(|t| eq(t, "IN")) {
-            return Err(err());
-        }
+        crate::bail_if!(hi < lo, err());
+        crate::bail_if!(!tokens.get(5).is_some_and(|t| eq(t, "IN")), err());
         let ranking = tokens.get(6).ok_or_else(err)?;
-        if tokens.get(7).is_some() {
-            return Err(err());
-        }
+        crate::bail_if!(tokens.get(7).is_some(), err());
         Ok(RankRangeRequest {
             lo,
             hi,
@@ -273,20 +257,14 @@ pub fn parse_approx_rank_of(sql: &str) -> Option<RedDBResult<ApproxRankOfRequest
         return None;
     }
     let err = || {
-        RedDBError::Query(
-            "invalid APPROX RANK OF: expected APPROX RANK OF <id> IN <ranking-name>".to_string(),
-        )
+        RedDBError::query("invalid APPROX RANK OF: expected APPROX RANK OF <id> IN <ranking-name>")
     };
     let result = (|| {
         let id_str = tokens.get(3).ok_or_else(err)?;
         let entity_id = id_str.parse::<u64>().map_err(|_| err())?;
-        if !tokens.get(4).is_some_and(|t| eq(t, "IN")) {
-            return Err(err());
-        }
+        crate::bail_if!(!tokens.get(4).is_some_and(|t| eq(t, "IN")), err());
         let ranking = tokens.get(5).ok_or_else(err)?;
-        if tokens.get(6).is_some() {
-            return Err(err());
-        }
+        crate::bail_if!(tokens.get(6).is_some(), err());
         Ok(ApproxRankOfRequest {
             entity_id,
             ranking: ranking.clone(),
@@ -323,9 +301,8 @@ pub fn save_sketch(
 }
 
 fn load(store: &UnifiedStore) -> Vec<RankingDescriptor> {
-    let raw = match read_latest_registry_json(store) {
-        Some(raw) => raw,
-        None => return Vec::new(),
+    let Some(raw) = read_latest_registry_json(store) else {
+        return Vec::new();
     };
     let Ok(parsed) = parse_json(&raw) else {
         return Vec::new();
@@ -457,9 +434,9 @@ mod tests {
         assert_eq!(
             req,
             CreateRankingRequest {
-                name: "top_players".to_string(),
-                table: "players".to_string(),
-                column: "score".to_string(),
+                name: "top_players".into(),
+                table: "players".into(),
+                column: "score".into(),
                 descending: true,
                 top_k: 50,
             }
@@ -506,7 +483,7 @@ mod tests {
             req,
             RankOfRequest {
                 entity_id: 42,
-                ranking: "top_players".to_string(),
+                ranking: "top_players".into(),
             }
         );
     }
@@ -535,7 +512,7 @@ mod tests {
             RankRangeRequest {
                 lo: 100,
                 hi: 110,
-                ranking: "top_players".to_string(),
+                ranking: "top_players".into(),
             }
         );
     }
@@ -578,7 +555,7 @@ mod tests {
             req,
             ApproxRankOfRequest {
                 entity_id: 7,
-                ranking: "top_players".to_string(),
+                ranking: "top_players".into(),
             }
         );
     }

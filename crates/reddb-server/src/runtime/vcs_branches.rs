@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn failed_opt_in_restores_rows_and_setting() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE items (value INT)");
         runtime.exec("INSERT INTO items (value) VALUES (1)");
         let store = runtime.db().store();
@@ -96,27 +96,18 @@ mod tests {
                 runtime.exec(create);
                 runtime.vcs_set_versioned("items", true).expect("");
                 runtime.exec(seed);
-                before = runtime.exec(query).result.records[0]
-                    .get(field)
-                    .unwrap()
-                    .clone();
+                before = runtime.rows(query)[0].get(field).unwrap().clone();
                 runtime
                     .db()
                     .store()
                     .test_fail_deferred_wal_append
                     .store(true, std::sync::atomic::Ordering::Release);
                 assert!(runtime.execute_query(mutation).is_err());
-                assert_eq!(
-                    runtime.exec(query).result.records[0].get(field),
-                    Some(&before)
-                );
+                assert_eq!(runtime.rows(query)[0].get(field), Some(&before));
                 runtime.checkpoint().expect("");
             }
             let runtime = RedDBRuntime::with_options(options()).expect("");
-            assert_eq!(
-                runtime.exec(query).result.records[0].get(field),
-                Some(&before)
-            );
+            assert_eq!(runtime.rows(query)[0].get(field), Some(&before));
         }
     }
 
@@ -143,11 +134,7 @@ mod tests {
             assert!(runtime
                 .execute_query("QUEUE READ items GROUP workers CONSUMER c COUNT 1")
                 .is_err());
-            assert!(runtime
-                .exec("QUEUE PENDING items GROUP workers")
-                .result
-                .records
-                .is_empty());
+            assert!(runtime.rows("QUEUE PENDING items GROUP workers").is_empty());
             let delivery = runtime.exec("QUEUE READ items GROUP workers CONSUMER c COUNT 1");
             let Some(Value::Text(id)) = delivery.result.records[0].get("message_id") else {
                 panic!()
@@ -161,25 +148,11 @@ mod tests {
                 runtime.scan_collection("items", None, 10).expect("").total,
                 1
             );
-            assert_eq!(
-                runtime
-                    .exec("QUEUE PENDING items GROUP workers")
-                    .result
-                    .records
-                    .len(),
-                1
-            );
+            assert_eq!(runtime.rows("QUEUE PENDING items GROUP workers").len(), 1);
             runtime.checkpoint().expect("");
         }
         let runtime = RedDBRuntime::with_options(options()).expect("");
-        assert_eq!(
-            runtime
-                .exec("QUEUE PENDING items GROUP workers")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.rows("QUEUE PENDING items GROUP workers").len(), 1);
         runtime.exec(&format!("QUEUE ACK items GROUP workers '{message_id}'"));
         assert_eq!(
             runtime.scan_collection("items", None, 10).expect("").total,
@@ -189,7 +162,7 @@ mod tests {
 
     #[test]
     fn failed_head_publication_restores_branch_view_and_reference() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let connection = 8401;
         crate::runtime::execution_context::set_current_connection_id(connection);
         runtime.exec("CREATE TABLE items (value INT)");
@@ -261,7 +234,7 @@ mod tests {
 
     #[test]
     fn failed_divergent_merge_restores_versions_and_commit_metadata() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let connection = 8402;
         crate::runtime::execution_context::set_current_connection_id(connection);
         runtime.exec("CREATE TABLE items (id INT, a INT, b INT)");
@@ -320,15 +293,12 @@ mod tests {
                 .head_commit,
             Some(target.hash)
         );
-        let before = runtime.exec("SELECT a,b FROM items").result.records;
+        let before = runtime.rows("SELECT a,b FROM items");
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].get("a"), Some(&Value::Integer(1)));
         assert_eq!(before[0].get("b"), Some(&Value::Integer(3)));
         assert!(merge().expect("").conflicts.is_empty());
-        let after = runtime
-            .exec("SELECT a,b FROM items WHERE id = 1")
-            .result
-            .records;
+        let after = runtime.rows("SELECT a,b FROM items WHERE id = 1");
         assert_eq!(after[0].get("a"), Some(&Value::Integer(2)));
         assert_eq!(after[0].get("b"), Some(&Value::Integer(3)));
         assert_eq!(runtime.scan_collection("items", None, 10).unwrap().total, 2);
@@ -349,7 +319,7 @@ mod tests {
                 runtime.execute_query(
                     "INSERT INTO items NODE (label,node_type) VALUES ('partial','Person')",
                 )?;
-                Err(RedDBError::Query("injected callback failure".into()))
+                Err(RedDBError::query("injected callback failure"))
             });
             assert!(result.is_err());
             assert_eq!(
@@ -368,7 +338,7 @@ mod tests {
 }
 
 fn decode_epochs(value: &Value) -> RedDBResult<BTreeMap<u64, Snapshot>> {
-    let invalid = || RedDBError::Internal("vcs: invalid branch lineage".into());
+    let invalid = || RedDBError::internal("vcs: invalid branch lineage");
     let Value::Array(entries) = value else {
         return Err(invalid());
     };
@@ -387,34 +357,32 @@ fn decode_epochs(value: &Value) -> RedDBResult<BTreeMap<u64, Snapshot>> {
             let Value::UnsignedInteger(pending) = item else {
                 return Err(invalid());
             };
-            if *pending == 0 || *pending > *xid {
-                return Err(invalid());
-            }
+            crate::bail_if!(*pending == 0 || *pending > *xid, invalid());
             in_progress.insert(*pending);
         }
-        if epochs
-            .insert(
-                *epoch,
-                Snapshot {
-                    xid: *xid,
-                    in_progress,
-                },
-            )
-            .is_some()
-        {
-            return Err(invalid());
-        }
+        crate::bail_if!(
+            epochs
+                .insert(
+                    *epoch,
+                    Snapshot {
+                        xid: *xid,
+                        in_progress,
+                    },
+                )
+                .is_some(),
+            invalid()
+        );
     }
     Ok(epochs)
 }
 
 pub(super) fn commit_view(store: &UnifiedStore, hash: &str) -> RedDBResult<BranchReadView> {
     let entity = load_commit_entity(store, hash)?
-        .ok_or_else(|| RedDBError::NotFound(format!("commit `{hash}` not found")))?;
+        .ok_or_else(|| crate::err!(NotFound, "commit `{hash}` not found"))?;
     let row = entity
         .data
         .as_row()
-        .ok_or_else(|| RedDBError::Internal("vcs: invalid commit".into()))?;
+        .ok_or_else(|| RedDBError::internal("vcs: invalid commit"))?;
     let epochs = match row.get_field("branch_lineage") {
         Some(value) => decode_epochs(value)?,
         None => BTreeMap::from([(0, commit_snapshot_from_row(row)?)]),
@@ -440,7 +408,7 @@ pub(super) fn load_view(store: &UnifiedStore, branch: &str) -> RedDBResult<Optio
         }
         let decoded = row
             .get_field("ancestors")
-            .ok_or_else(|| RedDBError::Internal("vcs: missing branch ancestors".into()))
+            .ok_or_else(|| RedDBError::internal("vcs: missing branch ancestors"))
             .and_then(decode_epochs);
         match decoded {
             Ok(epochs) => {
@@ -630,11 +598,10 @@ pub(super) fn stage_head(
 
 pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) -> RedDBResult<()> {
     let snapshot = runtime.snapshot_manager().fresh_snapshot_of_active();
-    if !snapshot.in_progress.is_empty() {
-        return Err(RedDBError::InvalidOperation(
-            "finish active transactions before moving branch history".into(),
-        ));
-    }
+    crate::bail_if!(
+        !snapshot.in_progress.is_empty(),
+        RedDBError::invalid_op("finish active transactions before moving branch history")
+    );
     let mut live = runtime.vcs_commit_read_context(head)?;
     live.snapshot = snapshot.clone();
     live.branch = Some(Arc::new(live_view(runtime, connection, &snapshot)?));
@@ -649,11 +616,11 @@ pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) 
             dirty = snapshot_sees_entity(&live, entity) != snapshot_sees_entity(&committed, entity);
             !dirty
         })?;
-        if dirty {
-            return Err(RedDBError::InvalidOperation(format!(
-                "commit changes in `{collection}` before merging"
-            )));
-        }
+        crate::bail_if!(
+            dirty,
+            InvalidOperation,
+            "commit changes in `{collection}` before merging"
+        );
     }
     Ok(())
 }
@@ -661,30 +628,29 @@ pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) 
 pub(super) fn ensure_entity_history_supported(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let store = runtime.db().store();
     for collection in versioned_collections(&store)? {
-        if runtime
-            .db()
-            .collection_contract(&collection)
-            .is_some_and(|contract| {
-                !matches!(
-                    contract.declared_model,
-                    crate::catalog::CollectionModel::TABLE
-                        | crate::catalog::CollectionModel::Document
-                        | crate::catalog::CollectionModel::GRAPH
-                        | crate::catalog::CollectionModel::Vector
-                        | crate::catalog::CollectionModel::KV
-                        | crate::catalog::CollectionModel::TIME_SERIES
-                        | crate::catalog::CollectionModel::CONFIG
-                        | crate::catalog::CollectionModel::METRICS
-                        | crate::catalog::CollectionModel::VAULT
-                        | crate::catalog::CollectionModel::Queue
-                        | crate::catalog::CollectionModel::Stream
-                )
-            })
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "applying data for `{collection}` is not implemented"
-            )));
-        }
+        crate::bail_if!(
+            runtime
+                .db()
+                .collection_contract(&collection)
+                .is_some_and(|contract| {
+                    !matches!(
+                        contract.declared_model,
+                        crate::catalog::CollectionModel::TABLE
+                            | crate::catalog::CollectionModel::Document
+                            | crate::catalog::CollectionModel::GRAPH
+                            | crate::catalog::CollectionModel::Vector
+                            | crate::catalog::CollectionModel::KV
+                            | crate::catalog::CollectionModel::TIME_SERIES
+                            | crate::catalog::CollectionModel::CONFIG
+                            | crate::catalog::CollectionModel::METRICS
+                            | crate::catalog::CollectionModel::VAULT
+                            | crate::catalog::CollectionModel::Queue
+                            | crate::catalog::CollectionModel::Stream
+                    )
+                }),
+            InvalidOperation,
+            "applying data for `{collection}` is not implemented"
+        );
     }
     Ok(())
 }
@@ -707,8 +673,8 @@ pub(super) fn live_view(
             epochs: BTreeMap::new(),
         },
         None => {
-            return Err(RedDBError::InvalidOperation(
-                "legacy branch must be checked out before access".into(),
+            return Err(RedDBError::invalid_op(
+                "legacy branch must be checked out before access",
             ))
         }
     };
@@ -802,29 +768,24 @@ impl RedDBRuntime {
         ensure_no_pending_merge(&store, connection)?;
         let (branch, _) = load_workset(&store, connection)?
             .unwrap_or_else(|| (vc::DEFAULT_BRANCH_REF.into(), None));
-        if !branch.starts_with(vc::BRANCH_REF_PREFIX) {
-            return Err(RedDBError::ReadOnly(
-                "versioned writes require a branch checkout".into(),
-            ));
-        }
+        crate::bail_if!(
+            !branch.starts_with(vc::BRANCH_REF_PREFIX),
+            RedDBError::read_only("versioned writes require a branch checkout")
+        );
         let epoch = match load_view(&store, &branch)? {
             Some(view) => Ok(Some(view.writer_epoch)),
             None if branch == vc::DEFAULT_BRANCH_REF => Ok(Some(0)),
-            None => Err(RedDBError::InvalidOperation(
-                "branch has no writer epoch".into(),
-            )),
+            None => Err(RedDBError::invalid_op("branch has no writer epoch")),
         }?;
         if let Some(context) = super::super::execution_context::capture_current_snapshot() {
-            if Arc::ptr_eq(&context.manager, &self.snapshot_manager())
-                && context
-                    .branch
-                    .as_ref()
-                    .is_some_and(|view| Some(view.writer_epoch) != epoch)
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "branch changed during statement; retry the statement".into(),
-                ));
-            }
+            crate::bail_if!(
+                Arc::ptr_eq(&context.manager, &self.snapshot_manager())
+                    && context
+                        .branch
+                        .as_ref()
+                        .is_some_and(|view| Some(view.writer_epoch) != epoch),
+                RedDBError::invalid_op("branch changed during statement; retry the statement")
+            );
         }
         Ok(epoch)
     }

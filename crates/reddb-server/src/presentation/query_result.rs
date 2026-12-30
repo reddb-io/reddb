@@ -958,17 +958,13 @@ mod tests {
                 Value::Secret(vec![1, 2, 3]),
             ],
         );
-        let runtime_result = RuntimeQueryResult {
-            query: "SELECT * FROM extended".into(),
-            mode: QueryMode::Sql,
-            statement: "select",
-            engine: "unified",
+        let runtime_result = RuntimeQueryResult::select(
+            "SELECT * FROM extended".into(),
+            QueryMode::Sql,
+            "select",
+            "unified",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        };
+        );
         let reply = proto_reply(runtime_result, &None, &None);
         let parsed: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
         let records = parsed["records"].as_array().expect("");

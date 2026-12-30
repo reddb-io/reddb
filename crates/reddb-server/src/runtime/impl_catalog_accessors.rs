@@ -37,12 +37,11 @@ impl RedDBRuntime {
             .inner
             .pool
             .lock()
-            .map_err(|e| RedDBError::Internal(format!("connection pool lock poisoned: {e}")))?;
-        if uses_pool_slot && pool.pooled_active >= self.inner.pool_config.max_connections {
-            return Err(RedDBError::Internal(
-                "connection pool exhausted".to_string(),
-            ));
-        }
+            .map_err(|e| crate::err!(Internal, "connection pool lock poisoned: {e}"))?;
+        crate::bail_if!(
+            uses_pool_slot && pool.pooled_active >= self.inner.pool_config.max_connections,
+            RedDBError::internal("connection pool exhausted")
+        );
 
         let id = if let Some(id) = pool.idle.pop() {
             id
@@ -94,16 +93,14 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract_arc(collection)
-            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
-        if !contract.append_only
-            || contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || crate::runtime::is_system_schema_name(&contract.name)
-            || self.db().store().pager().is_none()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "row compaction requires a paged append-only SQL collection".into(),
-            ));
-        }
+            .ok_or_else(|| crate::err!(NotFound, "collection '{collection}'"))?;
+        crate::bail_if!(
+            !contract.append_only
+                || contract.declared_model != crate::catalog::CollectionModel::TABLE
+                || crate::runtime::is_system_schema_name(&contract.name)
+                || self.db().store().pager().is_none(),
+            RedDBError::invalid_op("row compaction requires a paged append-only SQL collection")
+        );
         self.checkpoint_and_publish(Some(&contract.name))
     }
 
@@ -306,7 +303,7 @@ impl RedDBRuntime {
                 }
                 .emit_global();
                 crate::telemetry::operator_event::OperatorEvent::WalFsyncFailed {
-                    path: "<flush_local_only>".to_string(),
+                    path: "<flush_local_only>".into(),
                     error: msg.clone(),
                 }
                 .emit_global();
@@ -336,9 +333,7 @@ impl RedDBRuntime {
             {
                 self.checkpoint_local_metadata_cut(deferral)?;
             } else {
-                self.db()
-                    .persist_metadata()
-                    .map_err(|err| RedDBError::Engine(err.to_string()))?;
+                self.db().persist_metadata().map_err(RedDBError::engine)?;
             }
         }
         checkpoint_phase(started, "complete");
@@ -349,14 +344,14 @@ impl RedDBRuntime {
         if self.inner.db.snapshot().remote_backend.is_none() {
             return Ok(());
         }
-        if matches!(
-            self.inner.write_gate.role(),
-            crate::replication::ReplicationRole::Replica { .. }
-        ) {
-            return Err(RedDBError::ReadOnly(format!(
-                "replica cannot publish remote data — {action} blocked"
-            )));
-        }
+        crate::bail_if!(
+            matches!(
+                self.inner.write_gate.role(),
+                crate::replication::ReplicationRole::Replica { .. }
+            ),
+            ReadOnly,
+            "replica cannot publish remote data — {action} blocked"
+        );
         match self.inner.write_gate.lease_state() {
             crate::runtime::write_gate::LeaseGateState::NotHeld => {
                 self.inner.audit_log.record(
@@ -366,9 +361,10 @@ impl RedDBRuntime {
                     "err: writer lease not held",
                     crate::json::Value::Null,
                 );
-                Err(RedDBError::ReadOnly(format!(
+                Err(crate::err!(
+                    ReadOnly,
                     "writer lease not held — {action} blocked (serverless fence)"
-                )))
+                ))
             }
             _ => Ok(()),
         }
@@ -397,13 +393,13 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .upload_checkpoint_to_remote_backend(snapshot.path())
-                .map_err(|err| RedDBError::Engine(err.to_string()));
+                .map_err(RedDBError::engine);
         }
         self.inner
             .db
             .snapshot()
             .upload_to_remote_backend()
-            .map_err(|err| RedDBError::Engine(err.to_string()))
+            .map_err(RedDBError::engine)
     }
 
     pub(crate) fn capture_serverless_snapshot(
@@ -430,17 +426,14 @@ impl RedDBRuntime {
                     }
                     output.sync_all()
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?
+                .map_err(RedDBError::internal)?;
         } else {
             let db = self.db();
             let path = db.path().ok_or_else(|| {
-                RedDBError::InvalidOperation(
-                    "serverless snapshots require persistent local storage".into(),
-                )
+                RedDBError::invalid_op("serverless snapshots require persistent local storage")
             })?;
-            std::fs::copy(path, snapshot.path())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            std::fs::copy(path, snapshot.path()).map_err(RedDBError::internal)?;
         }
         Ok(snapshot)
     }
@@ -450,7 +443,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .run_maintenance()
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn scan_collection(
@@ -1018,7 +1011,7 @@ mod security_boundary_tests {
 
     #[test]
     fn typed_entity_boundary_filters_before_pagination_and_hides_foreign_ids() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
         runtime.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
@@ -1036,7 +1029,7 @@ mod security_boundary_tests {
         let bundle = SnapshotBundle {
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
-            tenant: Some("acme".to_string()),
+            tenant: Some("acme".into()),
             ..Default::default()
         };
         with_snapshot_bundle(&bundle, || {
@@ -1058,7 +1051,7 @@ mod security_boundary_tests {
                 .is_none());
             assert!(matches!(
                 runtime.patch_entity(PatchEntityInput {
-                    collection: "docs".to_string(),
+                    collection: "docs".into(),
                     id: foreign_id,
                     payload: crate::json::Value::Object(Default::default()),
                     operations: Vec::new(),
@@ -1067,7 +1060,7 @@ mod security_boundary_tests {
             ));
             let deleted = runtime
                 .delete_entity(DeleteEntityInput {
-                    collection: "docs".to_string(),
+                    collection: "docs".into(),
                     id: foreign_id,
                 })
                 .expect("");
@@ -1079,7 +1072,7 @@ mod security_boundary_tests {
 
     #[test]
     fn scan_collection_pages_the_mvcc_view_across_rollback() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE docs (id INT, body TEXT)");
         runtime.exec("INSERT INTO docs (id, body) VALUES (1, 'kept')");
 
@@ -1099,7 +1092,7 @@ mod security_boundary_tests {
 
     #[test]
     fn typed_entity_boundary_uses_model_specific_rls_policies() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for query in [
             "CREATE GRAPH links",
             "INSERT INTO links NODE (label,node_type,visible) VALUES ('shown','Item',true)",
@@ -1159,7 +1152,7 @@ mod security_boundary_tests {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                let runtime = RedDBRuntime::in_memory().expect("");
+                let runtime = RedDBRuntime::mem();
                 runtime
                     .exec(
                         "CREATE TABLE b128_masked (id INTEGER PRIMARY KEY, secret TEXT MASKED WITH DEFAULT)",
@@ -1335,9 +1328,7 @@ pub(super) mod checkpoint_cut_test {
         assert_eq!(output.status.code(), Some(72));
         let db = RedDBRuntime::with_options(options(&path)).unwrap();
         let mut ids: Vec<_> = db
-            .exec("SELECT id FROM changes")
-            .result
-            .records
+            .rows("SELECT id FROM changes")
             .into_iter()
             .map(|r| {
                 r.get("id")
@@ -1432,7 +1423,7 @@ pub(super) mod checkpoint_cut_test {
                     .expect("physical header");
                 assert_eq!(header.sequence, physical.superblock.sequence);
             }
-            let rows = db.exec("SELECT v FROM late_rows").result.records;
+            let rows = db.rows("SELECT v FROM late_rows");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
             let counts = db.exec("SKETCH COUNT late_counts 'red'");

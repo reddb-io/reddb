@@ -30,15 +30,13 @@ impl RedDBRuntime {
             self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
             self.assert_remote_write_allowed("admin/backup")?;
             if let Some(problem) = self.online_backup_problem() {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "no backup was made: {problem}"
-                )));
+                crate::bail!(InvalidOperation, "no backup was made: {problem}");
             }
             let started = std::time::Instant::now();
             if let Some(primary) = self.primary_replication() {
                 primary
                     .complete_logical_spool()
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             let (snapshot, snapshot_payload, current_lsn, _log_hold) = {
                 let store = self.inner.db.snapshot().store();
@@ -89,7 +87,7 @@ impl RedDBRuntime {
                     snapshot.snapshot_id,
                     &snapshot_prefix,
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 let snapshot_place = backend.local_path(&snapshot_key).map_or_else(
                     || format!("{}: {snapshot_key}", backend.name()),
                     |path| path.display().to_string(),
@@ -136,7 +134,7 @@ impl RedDBRuntime {
                     crate::storage::wal::publish_snapshot_manifest(backend.as_ref(), &manifest)
                         .map(|_| ())
                 }
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 let prev_segment_hash = self.config_string("timeline.last_segment_hash", "");
                 let prev_hash_arg = if prev_segment_hash.is_empty() {
                     None
@@ -151,15 +149,11 @@ impl RedDBRuntime {
                         .and_then(|spool| spool.oldest_lsn().ok().flatten())
                         .or_else(|| primary.wal_buffer.oldest_lsn())
                         .unwrap_or(last_archived_lsn);
-                    if last_archived_lsn > 0 && last_archived_lsn < oldest.saturating_sub(1) {
-                        return Err(RedDBError::Internal(format!(
-                            "logical WAL gap detected: last_archived_lsn={last_archived_lsn}, oldest_available_lsn={oldest}"
-                        )));
-                    }
+                    crate::bail_if!(last_archived_lsn > 0 && last_archived_lsn < oldest.saturating_sub(1), Internal, "logical WAL gap detected: last_archived_lsn={last_archived_lsn}, oldest_available_lsn={oldest}");
                     let mut records = if let Some(spool) = &primary.logical_wal_spool {
                         spool
                             .read_since(last_archived_lsn, usize::MAX)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?
+                            .map_err(RedDBError::internal)?
                     } else {
                         primary.wal_buffer.read_since(last_archived_lsn, usize::MAX)
                     };
@@ -175,7 +169,7 @@ impl RedDBRuntime {
                         &records,
                         prev_hash_arg,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                     {
                         if let Err(error) = self.prune_archived_replication_log(meta.lsn_end) {
                             tracing::warn!(%error, "failed to clean up the replication log after a backup");
@@ -210,7 +204,7 @@ impl RedDBRuntime {
                     wal_prefix,
                 };
                 crate::storage::wal::publish_backup_head(backend.as_ref(), &head_key, &head)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 self.inner.db.snapshot().store().set_config_tree(
                     "timeline",
                     &crate::json!({

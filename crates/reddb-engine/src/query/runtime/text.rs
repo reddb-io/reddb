@@ -149,9 +149,7 @@ fn split_part_text<'a>(
     delimiter: &str,
     position: i64,
 ) -> Result<&'a str, &'static str> {
-    if position == 0 {
-        return Err("field position must not be zero");
-    }
+    crate::bail_if!(position == 0, "field position must not be zero");
     if delimiter.is_empty() {
         return Ok(if matches!(position, -1 | 1) { text } else { "" });
     }

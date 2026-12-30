@@ -4,11 +4,9 @@ use super::Role;
 pub const ENFORCEMENT_MODE_CONFIG_KEY: &str = "policy.enforcement_mode";
 
 pub(crate) fn check_setting(key: &str) -> Result<(), String> {
-    if key.eq_ignore_ascii_case(ENFORCEMENT_MODE_CONFIG_KEY) {
-        return Err(format!(
+    crate::bail_if!(key.eq_ignore_ascii_case(ENFORCEMENT_MODE_CONFIG_KEY), format!(
             "`{ENFORCEMENT_MODE_CONFIG_KEY}` can't be set this way; use MIGRATE POLICY MODE TO 'policy_only'"
         ));
-    }
     Ok(())
 }
 

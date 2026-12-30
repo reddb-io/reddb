@@ -251,8 +251,8 @@ pub(super) fn create_returning_id(
     if !vault && atomic_available(runtime, &collection)? {
         engine = engine.for_keyed_write(previous);
     } else if previous.is_some() {
-        return Err(RedDBError::InvalidOperation(
-            "collection contract changed during keyed replacement; retry the write".into(),
+        return Err(RedDBError::invalid_op(
+            "collection contract changed during keyed replacement; retry the write",
         ));
     }
     let (result, pending) = engine.apply_with_deferred_wal(
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn replacement_refuses_changed_contract_without_deleting_previous() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("KV PUT changed.item = 'original'");
         let (_, previous) = runtime.get_kv("changed", "item").expect("").expect("");
         let mut contract = runtime.db().collection_contract("changed").expect("");
@@ -335,9 +335,7 @@ mod tests {
 
     fn rows_of(runtime: &RedDBRuntime, key: &str) -> Vec<Value> {
         runtime
-            .exec(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
-            .result
-            .records
+            .rows(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
             .iter()
             .map(|record| record.get("value").expect("").clone())
             .collect()

@@ -384,9 +384,8 @@ mod tests {
                 return ExpiryDecision::Expired;
             }
         }
-        let h = match hard {
-            None => return ExpiryDecision::Fresh,
-            Some(v) => v,
+        let Some(h) = hard else {
+            return ExpiryDecision::Fresh;
         };
         if now <= h {
             return ExpiryDecision::Fresh;

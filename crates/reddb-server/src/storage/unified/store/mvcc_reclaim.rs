@@ -496,11 +496,12 @@ impl UnifiedStore {
                                 cursor.cold_finished = true;
                                 break;
                             };
-                            if length != 17 || projection[16] > 1 {
-                                return Err(StoreError::Serialization(
+                            crate::bail_if!(
+                                length != 17 || projection[16] > 1,
+                                StoreError::Serialization(
                                     "invalid GC visibility projection".into(),
-                                ));
-                            }
+                                )
+                            );
                             let position = cursor
                                 .cold_after
                                 .get_or_insert_with(|| Vec::with_capacity(25));
@@ -741,7 +742,7 @@ mod tests {
     }
 
     fn fixture() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
         runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime
@@ -826,9 +827,7 @@ mod tests {
         assert!(cursor.finished());
         assert_eq!(
             runtime
-                .exec("SELECT n FROM reclaim_rows WHERE id = 2")
-                .result
-                .records
+                .rows("SELECT n FROM reclaim_rows WHERE id = 2")
                 .len(),
             1
         );
@@ -867,10 +866,7 @@ mod tests {
         assert!(cursor.finished());
         assert_eq!(total, 128);
         assert_eq!(
-            runtime
-                .exec("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
-                .result
-                .records[0]
+            runtime.rows("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")[0]
                 .get("n")
                 .expect("")
                 .to_string(),
@@ -952,7 +948,7 @@ mod tests {
                 queue.resident_bytes()
             );
             assert_eq!(
-                runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
+                runtime.rows("QUEUE LEN reclaim_events")[0].get("len"),
                 Some(&Value::UnsignedInteger(1))
             );
         }
@@ -969,7 +965,7 @@ mod tests {
         );
         assert_eq!(drain(), 0);
         assert_eq!(
-            runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
+            runtime.rows("QUEUE LEN reclaim_events")[0].get("len"),
             Some(&Value::UnsignedInteger(4))
         );
     }
@@ -1027,7 +1023,7 @@ mod tests {
         snapshots.rollback(pending_delete);
         assert_eq!(reclaim(), 0);
         assert_eq!(
-            runtime.exec("QUEUE LEN retained_queue").result.records[0].get("len"),
+            runtime.rows("QUEUE LEN retained_queue")[0].get("len"),
             Some(&Value::UnsignedInteger(3))
         );
     }

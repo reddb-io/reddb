@@ -321,24 +321,24 @@ impl RedDBRuntime {
         use crate::replication::CommitPolicy;
         match policy {
             CommitPolicy::Local | CommitPolicy::AckN(0) => Ok(()),
-            CommitPolicy::RemoteWal => Err(RedDBError::InvalidConfig(
-                "remote_wal commit acknowledgement is not implemented".into(),
+            CommitPolicy::RemoteWal => Err(RedDBError::invalid_config(
+                "remote_wal commit acknowledgement is not implemented",
             )),
-            CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::InvalidConfig(
-                "ack_n exceeds the supported replica quorum size".into(),
+            CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::invalid_config(
+                "ack_n exceeds the supported replica quorum size",
             )),
             #[cfg(not(target_family = "wasm"))]
             _ if self.cluster_coordinator().is_some() => Ok(()),
-            _ if self.primary_replication().is_none() => Err(RedDBError::InvalidConfig(
-                "synchronous commit policy requires a replication primary".into(),
+            _ if self.primary_replication().is_none() => Err(RedDBError::invalid_config(
+                "synchronous commit policy requires a replication primary",
             )),
             CommitPolicy::Quorum
                 if self
                     .quorum_coordinator()
                     .is_none_or(|q| q.config().is_async()) =>
             {
-                Err(RedDBError::InvalidConfig(
-                    "quorum commit policy requires a synchronous quorum configuration".into(),
+                Err(RedDBError::invalid_config(
+                    "quorum commit policy requires a synchronous quorum configuration",
                 ))
             }
             _ => Ok(()),
@@ -391,11 +391,9 @@ pub(super) fn reject_incomparable_commit_policies(
     next: crate::replication::CommitPolicy,
 ) -> RedDBResult<()> {
     use crate::replication::CommitPolicy;
-    if matches!((prior, next), (CommitPolicy::AckN(n), CommitPolicy::Quorum) | (CommitPolicy::Quorum, CommitPolicy::AckN(n)) if n > 0)
-    {
-        return Err(RedDBError::InvalidConfig(
-            "cannot mix AckN and Quorum commit requirements".into(),
-        ));
-    }
+    crate::bail_if!(
+        matches!((prior, next), (CommitPolicy::AckN(n), CommitPolicy::Quorum) | (CommitPolicy::Quorum, CommitPolicy::AckN(n)) if n > 0),
+        RedDBError::invalid_config("cannot mix AckN and Quorum commit requirements")
+    );
     Ok(())
 }

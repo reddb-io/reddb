@@ -19,7 +19,7 @@ fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
     use crate::application::vcs::{Author, CreateCommitInput};
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     set_current_connection_id(89001);
     runtime.exec("CREATE GRAPH graph_publication");
     runtime
@@ -66,9 +66,7 @@ fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
         assert!(result.result.records.is_empty());
         assert_eq!(
             runtime
-                .exec("SELECT score FROM graph_publication WHERE label = 'later'")
-                .result
-                .records
+                .rows("SELECT score FROM graph_publication WHERE label = 'later'")
                 .len(),
             1
         );
@@ -102,9 +100,7 @@ fn graph_autocommit_wal_failure_hides_insert_after_recovery() {
             .to_string()
             .contains("injected deferred WAL append failure"));
         assert!(runtime
-            .exec("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
-            .result
-            .records
+            .rows("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
             .is_empty());
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
         runtime.checkpoint().unwrap();
@@ -113,24 +109,22 @@ fn graph_autocommit_wal_failure_hides_insert_after_recovery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     set_current_connection_id(89003);
     assert!(runtime
-        .exec("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
-        .result
-        .records
+        .rows("SELECT * FROM graph_failed_insert WHERE label = 'failed'")
         .is_empty());
     clear_current_connection_id();
 }
 
 #[test]
 fn graph_autocommit_joins_existing_wal_capture() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     runtime.exec("CREATE GRAPH graph_nested_capture");
     runtime
         .vcs_set_versioned("graph_nested_capture", true)
         .unwrap();
     runtime.exec("SET CONFIG runtime.result_cache.enabled = true");
     let query = "SELECT * FROM graph_nested_capture WHERE label = 'nested'";
-    assert!(runtime.exec(query).result.records.is_empty());
-    assert!(runtime.exec(query).result.records.is_empty());
+    assert!(runtime.rows(query).is_empty());
+    assert!(runtime.rows(query).is_empty());
     runtime
         .with_deferred_store_wal_for_dml(true, || {
             let result = runtime.execute_query(
@@ -139,18 +133,18 @@ fn graph_autocommit_joins_existing_wal_capture() {
             let xid = runtime.graph_insert_xid().expect("");
             assert!(runtime.snapshot_manager().is_active(xid));
             assert_eq!(
-                runtime.exec(query).result.records.len(),
+                runtime.rows(query).len(),
                 1);
             result
         })
         .unwrap();
     assert!(runtime.graph_insert_xid().is_none());
-    assert_eq!(runtime.exec(query).result.records.len(), 1);
+    assert_eq!(runtime.rows(query).len(), 1);
 }
 
 #[test]
 fn graph_autocommit_outer_wal_failure_rolls_back_graph_writer() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     runtime.exec("CREATE GRAPH graph_outer_failure");
     runtime
         .vcs_set_versioned("graph_outer_failure", true)
@@ -173,17 +167,13 @@ fn graph_autocommit_outer_wal_failure_rolls_back_graph_writer() {
     assert!(runtime.graph_insert_xid().is_none());
     assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
     assert!(runtime
-        .exec("SELECT * FROM graph_outer_failure WHERE label = 'failed'")
-        .result
-        .records
+        .rows("SELECT * FROM graph_outer_failure WHERE label = 'failed'")
         .is_empty());
     runtime
         .exec("INSERT INTO graph_outer_failure NODE (label, node_type) VALUES ('retry', 'person')");
     assert_eq!(
         runtime
-            .exec("SELECT * FROM graph_outer_failure WHERE label = 'retry'")
-            .result
-            .records
+            .rows("SELECT * FROM graph_outer_failure WHERE label = 'retry'")
             .len(),
         1
     );
@@ -192,7 +182,7 @@ fn graph_autocommit_outer_wal_failure_rolls_back_graph_writer() {
 #[test]
 fn graph_autocommit_rejects_another_connections_wal_capture() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     set_current_connection_id(89004);
     runtime.exec("CREATE GRAPH graph_other_connection");
     runtime
@@ -210,16 +200,14 @@ fn graph_autocommit_rejects_another_connections_wal_capture() {
         .expect_err("a connection must not use another connection's WAL capture");
     assert!(error.to_string().contains("unrelated WAL capture"));
     assert!(runtime
-        .exec("SELECT * FROM graph_other_connection WHERE label = 'other'")
-        .result
-        .records
+        .rows("SELECT * FROM graph_other_connection WHERE label = 'other'")
         .is_empty());
     clear_current_connection_id();
 }
 
 #[test]
 fn graph_transaction_can_join_existing_wal_capture() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     runtime.exec("CREATE GRAPH graph_nested_transaction");
     runtime
         .vcs_set_versioned("graph_nested_transaction", true)
@@ -233,9 +221,7 @@ fn graph_transaction_can_join_existing_wal_capture() {
     runtime.exec("COMMIT");
     assert_eq!(
         runtime
-            .exec("SELECT * FROM graph_nested_transaction WHERE label = 'nested'")
-            .result
-            .records
+            .rows("SELECT * FROM graph_nested_transaction WHERE label = 'nested'")
             .len(),
         1
     );
@@ -243,7 +229,7 @@ fn graph_transaction_can_join_existing_wal_capture() {
 
 #[test]
 fn autocommit_update_preserves_row_during_version_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
     seed(&runtime, "table");
     let (paused_tx, paused_rx) = mpsc::channel();
@@ -277,7 +263,7 @@ fn autocommit_update_preserves_row_during_version_publication() {
 
 #[test]
 fn deferred_update_wal_failure_preserves_indexed_preimage() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
     seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
@@ -304,7 +290,7 @@ fn deferred_update_wal_failure_preserves_indexed_preimage() {
 #[test]
 fn incomplete_autocommit_update_restores_indexed_preimage() {
     for phase in [1, 2] {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         seed(&runtime, "table");
         create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
@@ -319,17 +305,13 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
         assert_eq!(
             runtime
-                .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-                .result
-                .records
+                .rows("SELECT * FROM mutation_records WHERE record_key = 1")
                 .len(),
             1
         );
         assert_eq!(
             runtime
-                .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-                .result
-                .records
+                .rows("SELECT * FROM mutation_records WHERE record_key = 2")
                 .len(),
             0
         );
@@ -526,17 +508,13 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
                 .contains("injected row publication failure"));
             assert_eq!(
                 runtime
-                    .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-                    .result
-                    .records
+                    .rows("SELECT * FROM mutation_records WHERE record_key = 1")
                     .len(),
                 1
             );
             assert_eq!(
                 runtime
-                    .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-                    .result
-                    .records
+                    .rows("SELECT * FROM mutation_records WHERE record_key = 2")
                     .len(),
                 0
             );
@@ -545,17 +523,13 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
         let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened
-                .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-                .result
-                .records
+                .rows("SELECT * FROM mutation_records WHERE record_key = 1")
                 .len(),
             1
         );
         assert_eq!(
             reopened
-                .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-                .result
-                .records
+                .rows("SELECT * FROM mutation_records WHERE record_key = 2")
                 .len(),
             0
         );
@@ -564,7 +538,7 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
 
 #[test]
 fn deferred_update_rejects_competing_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
     seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
@@ -592,9 +566,7 @@ fn deferred_update_rejects_competing_publication() {
     if first.is_err() {
         assert_eq!(
             runtime
-                .exec("SELECT * FROM mutation_records WHERE record_key = 3")
-                .result
-                .records
+                .rows("SELECT * FROM mutation_records WHERE record_key = 3")
                 .len(),
             1
         );
@@ -603,7 +575,7 @@ fn deferred_update_rejects_competing_publication() {
 
 #[test]
 fn native_insert_keeps_indexed_reads_visible_during_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let (published_send, published_receive) = mpsc::channel();
@@ -629,9 +601,7 @@ fn native_insert_keeps_indexed_reads_visible_during_publication() {
         });
         published_receive.recv_timeout(TIMEOUT).expect("");
         let observed = runtime
-            .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-            .result
-            .records
+            .rows("SELECT * FROM mutation_records WHERE record_key = 2")
             .len();
         release_send.send(()).expect("");
         writer.join().expect("").expect("");
@@ -641,7 +611,7 @@ fn native_insert_keeps_indexed_reads_visible_during_publication() {
 
 #[test]
 fn native_patch_keeps_indexed_reads_visible_during_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let (published_send, published_receive) = mpsc::channel();
@@ -661,9 +631,7 @@ fn native_patch_keeps_indexed_reads_visible_during_publication() {
         let writer = scope.spawn(|| mutate(&runtime, "native_patch", id));
         published_receive.recv_timeout(TIMEOUT).expect("");
         let observed = runtime
-            .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-            .result
-            .records
+            .rows("SELECT * FROM mutation_records WHERE record_key = 2")
             .len();
         release_send.send(()).expect("");
         writer.join().expect("").expect("");
@@ -673,7 +641,7 @@ fn native_patch_keeps_indexed_reads_visible_during_publication() {
 
 #[test]
 fn native_patch_marks_the_storage_index_publication_window() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let seen = Arc::new(AtomicBool::new(false));
@@ -694,7 +662,7 @@ fn native_patch_marks_the_storage_index_publication_window() {
 
 #[test]
 fn native_delete_marks_the_storage_index_publication_window() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let seen = Arc::new(AtomicBool::new(false));
@@ -715,8 +683,8 @@ fn native_delete_marks_the_storage_index_publication_window() {
 
 #[test]
 fn index_publication_guard_is_scoped_to_one_database() {
-    let first = RedDBRuntime::in_memory().expect("");
-    let second = RedDBRuntime::in_memory().expect("");
+    let first = RedDBRuntime::mem();
+    let second = RedDBRuntime::mem();
     let first_index = first.index_store_ref();
     let second_index = second.index_store_ref();
     let initial_generation = second_index.indexed_mutation_generation();
@@ -738,7 +706,7 @@ fn index_publication_guard_is_scoped_to_one_database() {
 
 #[test]
 fn index_publication_guard_is_scoped_to_one_collection() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let index = runtime.index_store_ref();
     let other_generation = index.indexed_mutation_generation_for("other");
     {
@@ -771,7 +739,7 @@ fn index_publication_guard_is_scoped_to_one_collection() {
 
 #[test]
 fn index_rebuild_and_drop_guard_partial_topology_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let rebuild_seen = Arc::new(AtomicBool::new(false));
@@ -806,7 +774,7 @@ fn index_rebuild_and_drop_guard_partial_topology_publication() {
 
 #[test]
 fn rollback_guards_the_index_undo_window() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     runtime.exec("BEGIN");
@@ -829,7 +797,7 @@ fn rollback_guards_the_index_undo_window() {
 
 #[test]
 fn deferred_delete_guards_commit_and_index_publication() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     let seen = Arc::new(AtomicBool::new(false));
@@ -881,7 +849,7 @@ fn seed(runtime: &RedDBRuntime, model: &str) -> EntityId {
             runtime
                 .create_node(CreateNodeInput {
                     collection: COLLECTION.to_string(),
-                    label: "seed".to_string(),
+                    label: "seed".into(),
                     properties: vec![("record_key".to_string(), reddb_types::Value::Integer(1))],
                     ..Default::default()
                 })
@@ -996,7 +964,7 @@ fn index_backfill_cannot_miss_update_or_delete() {
                 ]
             };
             for &operation in operations {
-                let runtime = RedDBRuntime::in_memory().expect("");
+                let runtime = RedDBRuntime::mem();
                 let id = seed(&runtime, model);
                 eprintln!("backfill: {model}/{operation}, native DDL={native_ddl}");
                 let (snapshot_send, snapshot_receive) = mpsc::channel();
@@ -1036,9 +1004,7 @@ fn index_backfill_cannot_miss_update_or_delete() {
                     if model != "node" {
                         assert_eq!(
                             runtime
-                                .exec("SELECT * FROM mutation_records WHERE record_key = 2")
-                                .result
-                                .records
+                                .rows("SELECT * FROM mutation_records WHERE record_key = 2")
                                 .len(),
                             1
                         );
@@ -1051,9 +1017,7 @@ fn index_backfill_cannot_miss_update_or_delete() {
                         .is_empty());
                 } else {
                     assert!(runtime
-                        .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-                        .result
-                        .records
+                        .rows("SELECT * FROM mutation_records WHERE record_key = 1")
                         .is_empty());
                 }
                 assert!(!completed_early);
@@ -1072,7 +1036,7 @@ fn topology_changes_wait_between_mutation_storage_and_index_maintenance() {
         "native_delete",
     ] {
         for ddl_operation in ["create", "drop", "rebuild"] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let id = seed(&runtime, "table");
             create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
             let (published_send, published_receive) = mpsc::channel();
@@ -1103,7 +1067,7 @@ fn topology_changes_wait_between_mutation_storage_and_index_maintenance() {
                             .execute_drop_index(
                                 "DROP INDEX mutation_lookup ON mutation_records",
                                 &reddb_rql::ast::DropIndexQuery {
-                                    name: "mutation_lookup".to_string(),
+                                    name: "mutation_lookup".into(),
                                     table: COLLECTION.to_string(),
                                     if_exists: false,
                                 },
@@ -1146,7 +1110,7 @@ fn mutation_releases_topology_before_event_boundary() {
         "sql_delete",
         "native_delete",
     ] {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         let id = seed(&runtime, "table");
         let weak_runtime = Arc::downgrade(&runtime);
         let fired = Arc::new(AtomicBool::new(false));
@@ -1173,7 +1137,7 @@ fn mutation_releases_topology_before_event_boundary() {
 
 #[test]
 fn native_patch_error_releases_topology_without_modifying_indexes() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     assert!(runtime
@@ -1205,7 +1169,7 @@ fn native_patch_error_releases_topology_without_modifying_indexes() {
 
 #[test]
 fn shared_mutation_guard_allows_other_writers_and_unrelated_ddl() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     runtime.exec("INSERT INTO mutation_records (record_key) VALUES (3)");
     runtime.exec("CREATE TABLE other_records (record_key INT)");
@@ -1274,7 +1238,7 @@ fn savepoint_rollback_restores_indexes_after_waiting_for_backfill() {
 }
 
 fn rollback_backfill_with_gc(savepoint: bool) {
-    let mut runtime = RedDBRuntime::in_memory().expect("");
+    let mut runtime = RedDBRuntime::mem();
     drop(runtime.background_tasks.take());
     let id = seed(&runtime, "table");
     runtime.exec("BEGIN");
@@ -1359,9 +1323,7 @@ fn rollback_backfill_with_gc(savepoint: bool) {
         .is_empty());
     assert_eq!(
         runtime
-            .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-            .result
-            .records
+            .rows("SELECT * FROM mutation_records WHERE record_key = 1")
             .len(),
         1
     );
@@ -1378,7 +1340,7 @@ fn savepoint_undo_does_not_hold_pending_journal_while_waiting_for_publication() 
 }
 
 fn assert_savepoint_journal_available(block_publication: bool) {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let id = seed(&runtime, "table");
     create_index(&runtime, COLLECTION, "mutation_lookup", true).expect("");
     runtime.exec("BEGIN");
@@ -1431,9 +1393,7 @@ fn assert_savepoint_journal_available(block_publication: bool) {
         .is_empty());
     assert_eq!(
         runtime
-            .exec("SELECT * FROM mutation_records WHERE record_key = 1")
-            .result
-            .records
+            .rows("SELECT * FROM mutation_records WHERE record_key = 1")
             .len(),
         1
     );
@@ -1503,9 +1463,7 @@ fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
     let verify = |db: &RedDBRuntime| {
         for (key, count) in [(10, 0), (20, 0), (30, 1), (40, 1), (99, 1)] {
             assert_eq!(
-                db.exec(&format!("SELECT * FROM scores WHERE score = {key}"))
-                    .result
-                    .records
+                db.rows(&format!("SELECT * FROM scores WHERE score = {key}"))
                     .len(),
                 count
             );

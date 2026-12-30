@@ -705,9 +705,10 @@ pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, Nume
         BinOp::Mod => left % right,
         _ => return Ok(None),
     };
-    if out.is_infinite() && left.is_finite() && right.is_finite() {
-        return Err(NumericOverflow);
-    }
+    crate::bail_if!(
+        out.is_infinite() && left.is_finite() && right.is_finite(),
+        NumericOverflow
+    );
     Ok(Some(Value::Float(out)))
 }
 
@@ -805,9 +806,7 @@ pub(crate) fn runtime_cast(
         (Value::Float(f), DT::Integer) => Value::Integer(f64_to_i64(*f).ok_or(NumericOverflow)?),
         (Value::Float(f), DT::BigInt) => Value::BigInt(f64_to_i64(*f).ok_or(NumericOverflow)?),
         (Value::Float(f), DT::UnsignedInteger) if *f >= 0.0 => {
-            if *f >= u64::MAX as f64 {
-                return Err(NumericOverflow);
-            }
+            crate::bail_if!(*f >= u64::MAX as f64, NumericOverflow);
             Value::UnsignedInteger(*f as u64)
         }
         (Value::Boolean(b), DT::Integer) => Value::Integer(if *b { 1 } else { 0 }),

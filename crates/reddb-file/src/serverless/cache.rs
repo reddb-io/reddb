@@ -178,19 +178,16 @@ fn system_time_to_unix_ms(time: SystemTime) -> Option<u64> {
 }
 
 fn validate_cache_relative_path(path: &Path) -> RdbFileResult<()> {
-    if path.is_absolute() {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless cache path must be relative".into(),
-        ));
-    }
+    crate::bail_if!(
+        path.is_absolute(),
+        RdbFileError::InvalidOperation("serverless cache path must be relative".into(),)
+    );
     let mut components = path.components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless cache path must be a file name".into(),
-        ));
-    }
+    crate::bail_if!(
+        !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some(),
+        RdbFileError::InvalidOperation("serverless cache path must be a file name".into(),)
+    );
     Ok(())
 }
 

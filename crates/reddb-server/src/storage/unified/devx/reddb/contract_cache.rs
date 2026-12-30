@@ -10,7 +10,7 @@ mod tests {
     use std::sync::Barrier;
 
     fn fixture() -> CollectionContract {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("KV PUT catalog.item = 1");
         runtime.db().collection_contract("catalog").expect("")
     }

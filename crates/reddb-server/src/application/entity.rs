@@ -365,7 +365,7 @@ pub(crate) fn json_to_storage_value(value: &JsonValue) -> RedDBResult<Value> {
         JsonValue::String(value) => Ok(Value::text(value.clone())),
         JsonValue::Array(_) | JsonValue::Object(_) => json_to_vec(value)
             .map(Value::Json)
-            .map_err(|err| RedDBError::Query(format!("failed to serialize JSON value: {err}"))),
+            .map_err(|err| crate::err!(Query, "failed to serialize JSON value: {err}")),
     }
 }
 
@@ -413,12 +413,10 @@ pub(crate) fn apply_patch_operations_to_storage_map(
             .collect(),
     );
     apply_patch_operations_to_json(&mut patch_target, operations)
-        .map_err(|error| RedDBError::Query(format!("patch fields failed: {error}")))?;
+        .map_err(|error| crate::err!(Query, "patch fields failed: {error}"))?;
 
     let JsonValue::Object(object) = patch_target else {
-        return Err(RedDBError::Query(
-            "patch operations require object roots".to_string(),
-        ));
+        return Err(RedDBError::query("patch operations require object roots"));
     };
 
     let mut changed = Vec::with_capacity(object.len());
@@ -442,9 +440,10 @@ pub(crate) fn apply_patch_operations_to_json(
     operations: &[PatchEntityOperation],
 ) -> Result<(), String> {
     for operation in operations {
-        if operation.path.is_empty() {
-            return Err("patch path cannot be empty".to_string());
-        }
+        crate::bail_if!(
+            operation.path.is_empty(),
+            "patch path cannot be empty".to_string()
+        );
 
         match operation.op {
             PatchEntityOperationType::Set | PatchEntityOperationType::Replace => {
@@ -524,19 +523,15 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
         .any(|operation| operation.path.first().is_some_and(|key| key == "content"));
 
     apply_patch_operations_to_json(&mut vector_target, operations)
-        .map_err(|error| RedDBError::Query(format!("patch fields failed: {error}")))?;
+        .map_err(|error| crate::err!(Query, "patch fields failed: {error}"))?;
 
     let JsonValue::Object(object) = vector_target else {
-        return Err(RedDBError::Query(
-            "patch operations require object roots".to_string(),
-        ));
+        return Err(RedDBError::query("patch operations require object roots"));
     };
 
     if touched_dense {
         let Some(value) = object.get("dense") else {
-            return Err(RedDBError::Query(
-                "field 'dense' cannot be unset".to_string(),
-            ));
+            return Err(RedDBError::query("field 'dense' cannot be unset"));
         };
         vector.dense = parse_patch_f32_vector(value, "dense")?;
     }
@@ -547,7 +542,7 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
             Some(value) => Some(
                 value
                     .as_str()
-                    .ok_or_else(|| RedDBError::Query("field 'content' must be a string".into()))?
+                    .ok_or_else(|| RedDBError::query("field 'content' must be a string"))?
                     .to_string(),
             ),
         };
@@ -574,9 +569,7 @@ pub(crate) fn metadata_to_json(metadata: &Metadata) -> JsonValue {
 
 pub(crate) fn metadata_from_json(payload: &JsonValue) -> RedDBResult<Metadata> {
     let JsonValue::Object(object) = payload else {
-        return Err(RedDBError::Query(
-            "metadata patch requires an object".to_string(),
-        ));
+        return Err(RedDBError::query("metadata patch requires an object"));
     };
 
     let mut metadata = Metadata::new();
@@ -690,24 +683,20 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                             .get("value")
                             .and_then(JsonValue::as_array)
                             .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "metadata marker 'bytes' requires array value".to_string(),
-                                )
+                                RedDBError::query("metadata marker 'bytes' requires array value")
                             })?;
                         let mut out = Vec::with_capacity(values.len());
                         for value in values {
                             let value =
                                 crate::json::from_value::<i64>(value.clone()).map_err(|_| {
-                                    RedDBError::Query(
-                                        "metadata bytes must contain integer values".to_string(),
-                                    )
+                                    RedDBError::query("metadata bytes must contain integer values")
                                 })?;
-                            if !(0..=255).contains(&value) {
-                                return Err(RedDBError::Query(
+                            crate::bail_if!(
+                                !(0..=255).contains(&value),
+                                RedDBError::query(
                                     "metadata bytes must contain values between 0 and 255"
-                                        .to_string(),
-                                ));
-                            }
+                                )
+                            );
                             out.push(value as u8);
                         }
                         return Ok(MetadataValue::Bytes(out));
@@ -718,8 +707,8 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                                 .get("lat")
                                 .and_then(JsonValue::as_f64)
                                 .ok_or_else(|| {
-                                    RedDBError::Query(
-                                        "metadata marker 'geo' requires numeric 'lat'".to_string(),
+                                    RedDBError::query(
+                                        "metadata marker 'geo' requires numeric 'lat'",
                                     )
                                 })?;
                         let lon =
@@ -727,8 +716,8 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                                 .get("lon")
                                 .and_then(JsonValue::as_f64)
                                 .ok_or_else(|| {
-                                    RedDBError::Query(
-                                        "metadata marker 'geo' requires numeric 'lon'".to_string(),
+                                    RedDBError::query(
+                                        "metadata marker 'geo' requires numeric 'lon'",
                                     )
                                 })?;
                         return Ok(MetadataValue::Geo { lat, lon });
@@ -741,9 +730,8 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                             .get("values")
                             .and_then(JsonValue::as_array)
                             .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "metadata marker 'references' requires array 'values'"
-                                        .to_string(),
+                                RedDBError::query(
+                                    "metadata marker 'references' requires array 'values'",
                                 )
                             })?;
                         let mut references = Vec::with_capacity(values.len());
@@ -769,14 +757,14 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
     let kind = object
         .get("kind")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'kind'".into()))?;
+        .ok_or_else(|| RedDBError::query("metadata reference requires 'kind'"))?;
     let collection = object
         .get("collection")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'collection'".into()))?;
+        .ok_or_else(|| RedDBError::query("metadata reference requires 'collection'"))?;
     let id = object
         .get("id")
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'id'".into()))?;
+        .ok_or_else(|| RedDBError::query("metadata reference requires 'id'"))?;
     let id = parse_patch_u64_value(id, "id")?;
 
     let target = match kind {
@@ -792,9 +780,7 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
             entity_id: EntityId::new(id),
         },
         _ => {
-            return Err(RedDBError::Query(format!(
-                "unsupported metadata reference kind '{kind}'"
-            )));
+            crate::bail!(Query, "unsupported metadata reference kind '{kind}'");
         }
     };
 
@@ -803,8 +789,8 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
 
 fn parse_metadata_reference_value(value: &JsonValue) -> RedDBResult<RefTarget> {
     let JsonValue::Object(object) = value else {
-        return Err(RedDBError::Query(
-            "metadata reference entries must be objects".to_string(),
+        return Err(RedDBError::query(
+            "metadata reference entries must be objects",
         ));
     };
     parse_metadata_reference(object)
@@ -812,39 +798,35 @@ fn parse_metadata_reference_value(value: &JsonValue) -> RedDBResult<RefTarget> {
 
 fn parse_patch_u64_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
     crate::json::from_value(value.clone())
-        .map_err(|_| RedDBError::Query(format!("field '{field}' must be an unsigned integer")))
+        .map_err(|_| crate::err!(Query, "field '{field}' must be an unsigned integer"))
 }
 
 fn parse_patch_f32_vector(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> {
     let values = value
         .as_array()
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
+        .ok_or_else(|| crate::err!(Query, "field '{field}' must be an array"))?;
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         let number = value.as_f32().ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "field '{field}' must contain only numbers in f32 range"
-            ))
+            )
         })?;
         out.push(number);
     }
-    if out.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
+    crate::bail_if!(out.is_empty(), Query, "field '{field}' cannot be empty");
     Ok(out)
 }
 
 fn parse_sparse_index_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<u32>> {
     let values = value
         .as_array()
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
+        .ok_or_else(|| crate::err!(Query, "field '{field}' must be an array"))?;
     let mut out = Vec::with_capacity(values.len());
     for value in values {
-        let index = crate::json::from_value::<u32>(value.clone()).map_err(|_| {
-            RedDBError::Query(format!("field '{field}' must contain only u32 values"))
-        })?;
+        let index = crate::json::from_value::<u32>(value.clone())
+            .map_err(|_| crate::err!(Query, "field '{field}' must contain only u32 values"))?;
         out.push(index);
     }
     Ok(out)
@@ -859,40 +841,38 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
         JsonValue::Null => Ok(None),
         JsonValue::Object(object) => {
             let indices = parse_sparse_index_array(
-                object.get("indices").ok_or_else(|| {
-                    RedDBError::Query("sparse metadata requires 'indices'".into())
-                })?,
+                object
+                    .get("indices")
+                    .ok_or_else(|| RedDBError::query("sparse metadata requires 'indices'"))?,
                 "sparse.indices",
             )?;
             let values = parse_sparse_value_array(
                 object
                     .get("values")
-                    .ok_or_else(|| RedDBError::Query("sparse metadata requires 'values'".into()))?,
+                    .ok_or_else(|| RedDBError::query("sparse metadata requires 'values'"))?,
                 "sparse.values",
             )?;
-            if indices.len() != values.len() {
-                return Err(RedDBError::Query(
-                    "sparse indices and values lengths must match".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                indices.len() != values.len(),
+                RedDBError::query("sparse indices and values lengths must match")
+            );
             let dimension = match object.get("dimension") {
                 Some(value) => crate::json::from_value::<usize>(value.clone()).map_err(|_| {
-                    RedDBError::Query("sparse dimension must be a non-negative integer".into())
+                    RedDBError::query("sparse dimension must be a non-negative integer")
                 })?,
                 None => indices
                     .iter()
                     .max()
                     .map_or(0, |index| (*index as usize) + 1),
             };
-            if indices.iter().any(|index| (*index as usize) >= dimension) {
-                return Err(RedDBError::Query(
-                    "sparse indices must be smaller than dimension".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                indices.iter().any(|index| (*index as usize) >= dimension),
+                RedDBError::query("sparse indices must be smaller than dimension")
+            );
             Ok(Some(SparseVector::new(indices, values, dimension)))
         }
-        _ => Err(RedDBError::Query(
-            "field 'sparse' must be an object or null".to_string(),
+        _ => Err(RedDBError::query(
+            "field 'sparse' must be an object or null",
         )),
     }
 }
@@ -902,9 +882,7 @@ fn apply_patch_json_set(
     path: &[String],
     value: JsonValue,
 ) -> Result<(), String> {
-    if path.is_empty() {
-        return Err("patch path cannot be empty".to_string());
-    }
+    crate::bail_if!(path.is_empty(), "patch path cannot be empty".to_string());
 
     let mut current = target;
     for segment in &path[..path.len() - 1] {
@@ -928,9 +906,7 @@ fn apply_patch_json_set(
 }
 
 fn apply_patch_json_unset(target: &mut JsonValue, path: &[String]) -> Result<(), String> {
-    if path.is_empty() {
-        return Err("patch path cannot be empty".to_string());
-    }
+    crate::bail_if!(path.is_empty(), "patch path cannot be empty".to_string());
 
     if path.len() == 1 {
         let JsonValue::Object(object) = target else {

@@ -43,9 +43,7 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
 
 fn contents(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<String> {
     runtime
-        .exec(sql)
-        .result
-        .records
+        .rows(sql)
         .iter()
         .map(|row| match row.get(field) {
             Some(Value::Text(value)) => value.to_string(),
@@ -135,11 +133,7 @@ fn vector_rls_analysis_preserves_active_transaction_and_excludes_private_scoring
     assert_eq!(stats.exact_distance_evaluations, 0);
     clear_current_auth_identity();
     runtime.exec("ROLLBACK");
-    assert!(runtime
-        .exec("SELECT * FROM changes")
-        .result
-        .records
-        .is_empty());
+    assert!(runtime.rows("SELECT * FROM changes").is_empty());
 }
 
 #[test]

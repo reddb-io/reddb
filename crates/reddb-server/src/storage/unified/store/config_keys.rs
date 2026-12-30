@@ -40,11 +40,12 @@ pub(super) fn validate_config_key(key: &str) -> Result<(), StoreError> {
     if ALLOW_LEGACY_CONFIG_KEYS.with(std::cell::Cell::get) {
         return Ok(());
     }
-    if key.starts_with("red.") {
-        return Err(StoreError::Internal(format!(
+    crate::bail_if!(
+        key.starts_with("red."),
+        StoreError::Internal(format!(
             "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix"
-        )));
-    }
+        ))
+    );
     Ok(())
 }
 
@@ -84,11 +85,9 @@ impl UnifiedStore {
 
     pub(crate) fn require_normalized_red_config_keys(&self) -> Result<(), StoreError> {
         let legacy = self.legacy_red_config_key_count()?;
-        if legacy > 0 {
-            return Err(StoreError::Internal(format!(
+        crate::bail_if!(legacy > 0, StoreError::Internal(format!(
                 "red.config contains {legacy} legacy `red.*` key(s); open the database once in writable mode to migrate them"
             )));
-        }
         Ok(())
     }
 

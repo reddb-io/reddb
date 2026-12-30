@@ -429,7 +429,7 @@ impl ChannelSimController {
         loop {
             if let Some((step, _)) = self.parked.get(&expected.actor) {
                 if *step == expected {
-                    let (step, reply) = self.parked.remove(&expected.actor).expect("checked");
+                    let (step, reply) = self.parked.remove(&expected.actor).expect("");
                     self.recorded.push((step, decision));
                     let _ = reply.send(decision);
                     return Ok(());
@@ -515,7 +515,7 @@ impl ChannelSimController {
         let runnable_actors: Vec<u8> = self.parked.keys().copied().collect();
         let choice_idx = (self.next_u64() as usize) % runnable_actors.len();
         let chosen_actor = runnable_actors[choice_idx];
-        let (step, reply) = self.parked.remove(&chosen_actor).expect("checked");
+        let (step, reply) = self.parked.remove(&chosen_actor).expect("");
         let decision = fault_rules
             .get(&step)
             .copied()

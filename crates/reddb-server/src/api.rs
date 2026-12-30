@@ -909,6 +909,36 @@ impl fmt::Display for RedDBError {
 
 impl std::error::Error for RedDBError {}
 
+impl RedDBError {
+    pub(crate) fn query(msg: impl fmt::Display) -> Self {
+        Self::Query(msg.to_string())
+    }
+    pub(crate) fn internal(msg: impl fmt::Display) -> Self {
+        Self::Internal(msg.to_string())
+    }
+    pub(crate) fn engine(msg: impl fmt::Display) -> Self {
+        Self::Engine(msg.to_string())
+    }
+    pub(crate) fn catalog(msg: impl fmt::Display) -> Self {
+        Self::Catalog(msg.to_string())
+    }
+    pub(crate) fn not_found(msg: impl fmt::Display) -> Self {
+        Self::NotFound(msg.to_string())
+    }
+    pub(crate) fn invalid_op(msg: impl fmt::Display) -> Self {
+        Self::InvalidOperation(msg.to_string())
+    }
+    pub(crate) fn invalid_config(msg: impl fmt::Display) -> Self {
+        Self::InvalidConfig(msg.to_string())
+    }
+    pub(crate) fn read_only(msg: impl fmt::Display) -> Self {
+        Self::ReadOnly(msg.to_string())
+    }
+    pub(crate) fn quota(msg: impl fmt::Display) -> Self {
+        Self::QuotaExceeded(msg.to_string())
+    }
+}
+
 impl From<io::Error> for RedDBError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
@@ -1008,7 +1038,7 @@ mod client_facing_message_tests {
         assert!(!client_facing_message(&internal).contains("/srv"));
         let stored = RedDBError::CommitUncertain {
             lsn: 7,
-            detail: "observed=0 required=1".to_string(),
+            detail: "observed=0 required=1".into(),
         };
         assert_eq!(
             client_facing_message(&stored),

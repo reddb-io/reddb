@@ -79,11 +79,9 @@ impl ScratchReservation {
         let mut used = SCRATCH_RESERVED.load(Ordering::Relaxed);
         loop {
             let next = used.saturating_add(bytes);
-            if limit != 0 && next > limit {
-                return Err(io::Error::other(format!(
+            crate::bail_if!(limit != 0 && next > limit, io::Error::other(format!(
                     "scratch space limit reached: {next} bytes requested of {limit} (raise REDDB_TEMP_MAX_BYTES)"
                 )));
-            }
             match SCRATCH_RESERVED.compare_exchange_weak(
                 used,
                 next,
@@ -128,12 +126,8 @@ impl ScratchDir {
             Err(err) => return Err(err),
         };
         if let Some(metadata) = &existing {
-            if metadata.file_type().is_symlink() {
-                return Err(refuse("it is a symlink"));
-            }
-            if !metadata.is_dir() {
-                return Err(refuse("it is not a directory"));
-            }
+            crate::bail_if!(metadata.file_type().is_symlink(), refuse("it is a symlink"));
+            crate::bail_if!(!metadata.is_dir(), refuse("it is not a directory"));
             if let Some(reason) = foreign_owner(metadata) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -157,20 +151,21 @@ impl ScratchDir {
         let scratch = resolved(&path)?;
         let data = resolved(data_path)?;
         let support = resolved(&crate::layout::support_dir_for(data_path))?;
-        if data.starts_with(&scratch) || support.starts_with(&scratch) {
-            return Err(refuse("it contains the database"));
-        }
-        if scratch.starts_with(&support) && scratch != support.join(SCRATCH_DIR_NAME) {
-            return Err(refuse("it is inside the store's support directory"));
-        }
+        crate::bail_if!(
+            data.starts_with(&scratch) || support.starts_with(&scratch),
+            refuse("it contains the database")
+        );
+        crate::bail_if!(
+            scratch.starts_with(&support) && scratch != support.join(SCRATCH_DIR_NAME),
+            refuse("it is inside the store's support directory")
+        );
         if existing.is_some() {
             let mut entries = fs::read_dir(&path)?;
             let has_marker = path.join(SCRATCH_MARKER_NAME).is_file();
-            if !has_marker && entries.next().is_some() {
-                return Err(refuse(
-                    "it is not empty and is not a RedDB scratch directory",
-                ));
-            }
+            crate::bail_if!(
+                !has_marker && entries.next().is_some(),
+                refuse("it is not empty and is not a RedDB scratch directory",)
+            );
         } else {
             create_private_dir(&path)?;
         }

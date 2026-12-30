@@ -2269,9 +2269,7 @@ mod tests {
                     ),
                 )
                 .expect("");
-            Err(RedDBError::InvalidOperation(
-                "failure after write".to_string(),
-            ))
+            Err(RedDBError::invalid_op("failure after write"))
         })();
         assert!(result.is_err());
         assert!(runtime
@@ -2327,11 +2325,7 @@ mod tests {
         let sql = "INSERT INTO samples (metric, value, body) VALUES ('cpu', 1.0, 'pending')";
         let error = runtime.exec_err(sql);
         assert!(error.to_string().contains("bytes reserved"));
-        assert!(runtime
-            .exec("SELECT * FROM samples")
-            .result
-            .records
-            .is_empty());
+        assert!(runtime.rows("SELECT * FROM samples").is_empty());
         let _remaining = runtime
             .admit_non_evictable_growth(
                 MemoryPool::SegmentArena,
@@ -2341,10 +2335,7 @@ mod tests {
             .expect("");
         drop((_remaining, held));
         runtime.exec(sql);
-        assert_eq!(
-            runtime.exec("SELECT * FROM samples").result.records.len(),
-            1
-        );
+        assert_eq!(runtime.rows("SELECT * FROM samples").len(), 1);
     }
 
     #[test]
@@ -2378,11 +2369,7 @@ mod tests {
                     .join(", ");
                 let sql = format!("INSERT INTO indexed_rows (id, body) VALUES {rows}");
                 assert!(runtime.execute_query(&sql).is_err());
-                assert!(runtime
-                    .exec("SELECT * FROM indexed_rows")
-                    .result
-                    .records
-                    .is_empty());
+                assert!(runtime.rows("SELECT * FROM indexed_rows").is_empty());
                 if !explicit_indexes {
                     assert!(runtime
                         .index_store_ref()
@@ -2392,11 +2379,7 @@ mod tests {
                 drop(held);
                 runtime.exec(&sql);
                 assert_eq!(
-                    runtime
-                        .exec("SELECT * FROM indexed_rows")
-                        .result
-                        .records
-                        .len(),
+                    runtime.rows("SELECT * FROM indexed_rows").len(),
                     batch_size as usize
                 );
             }

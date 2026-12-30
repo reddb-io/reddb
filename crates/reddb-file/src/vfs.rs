@@ -191,15 +191,11 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
     };
-    if result == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.FileId.Identifier == [0; 16] {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "file identity is not stable",
-        ));
-    }
+    crate::bail_if!(result == 0, io::Error::last_os_error());
+    crate::bail_if!(
+        info.FileId.Identifier == [0; 16],
+        io::Error::new(io::ErrorKind::Unsupported, "file identity is not stable",)
+    );
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
@@ -263,12 +259,10 @@ impl VfsFile for StdFile {
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         let left = self.file.metadata()?;
         let right = other.file.metadata()?;
-        if !left.is_file() || !right.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "manifest is not a regular file",
-            ));
-        }
+        crate::bail_if!(
+            !left.is_file() || !right.is_file(),
+            io::Error::new(io::ErrorKind::InvalidData, "manifest is not a regular file",)
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

@@ -199,9 +199,7 @@ impl OAuthValidator {
     where
         F: Fn(&str) -> Option<User>,
     {
-        if !self.config.enabled {
-            return Err(OAuthError::Disabled);
-        }
+        crate::bail_if!(!self.config.enabled, OAuthError::Disabled);
         let jwk = {
             let jwks = self.jwks.read();
             let kid = token.header.kid.as_deref();
@@ -229,21 +227,18 @@ impl OAuthValidator {
                 return Err(OAuthError::Malformed("missing iss".into()));
             }
         }
-        if !token.claims.aud.iter().any(|a| a == &self.config.audience) {
-            return Err(OAuthError::WrongAudience {
+        crate::bail_if!(
+            !token.claims.aud.iter().any(|a| a == &self.config.audience),
+            OAuthError::WrongAudience {
                 expected: self.config.audience.clone(),
                 actual: token.claims.aud.clone(),
-            });
-        }
-        if let Some(exp) = token.claims.exp {
-            if exp <= now_unix_secs {
-                return Err(OAuthError::Expired { exp });
             }
+        );
+        if let Some(exp) = token.claims.exp {
+            crate::bail_if!(exp <= now_unix_secs, OAuthError::Expired { exp });
         }
         if let Some(nbf) = token.claims.nbf {
-            if nbf > now_unix_secs {
-                return Err(OAuthError::NotYetValid { nbf });
-            }
+            crate::bail_if!(nbf > now_unix_secs, OAuthError::NotYetValid { nbf });
         }
         let username = match &self.config.identity_mode {
             OAuthIdentityMode::SubClaim => {
@@ -311,7 +306,7 @@ mod tests {
         OAuthConfig {
             enabled: true,
             issuer: "https://id.example.com".to_string(),
-            audience: "reddb".to_string(),
+            audience: "reddb".into(),
             jwks_url: String::new(),
             identity_mode: OAuthIdentityMode::SubClaim,
             role_claim: None,
@@ -325,12 +320,12 @@ mod tests {
     fn base_token(now: i64) -> DecodedJwt {
         DecodedJwt {
             header: JwtHeader {
-                alg: "RS256".to_string(),
-                kid: Some("k1".to_string()),
+                alg: "RS256".into(),
+                kid: Some("k1".into()),
             },
             claims: JwtClaims {
                 iss: Some("https://id.example.com".to_string()),
-                sub: Some("alice".to_string()),
+                sub: Some("alice".into()),
                 aud: vec!["reddb".to_string()],
                 exp: Some(now + 3600),
                 nbf: Some(now - 60),
@@ -345,8 +340,8 @@ mod tests {
     fn seeded_validator() -> OAuthValidator {
         let v = OAuthValidator::with_verifier(base_config(), noop_verifier());
         v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
+            kid: "k1".into(),
+            alg: "RS256".into(),
             key_bytes: Vec::new(),
         }]);
         v
@@ -432,8 +427,8 @@ mod tests {
         config.role_claim = Some("role".to_string());
         let v = OAuthValidator::with_verifier(config, noop_verifier());
         v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
+            kid: "k1".into(),
+            alg: "RS256".into(),
             key_bytes: Vec::new(),
         }]);
         let mut token = base_token(1_700_000_000);
@@ -451,8 +446,8 @@ mod tests {
         config.identity_mode = OAuthIdentityMode::ClaimField("preferred_username".into());
         let v = OAuthValidator::with_verifier(config, noop_verifier());
         v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
+            kid: "k1".into(),
+            alg: "RS256".into(),
             key_bytes: Vec::new(),
         }]);
         let mut token = base_token(1_700_000_000);
@@ -470,8 +465,8 @@ mod tests {
         config.tenant_claim = Some("tenant".into());
         let v = OAuthValidator::with_verifier(config, noop_verifier());
         v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
+            kid: "k1".into(),
+            alg: "RS256".into(),
             key_bytes: Vec::new(),
         }]);
         let mut token = base_token(1_700_000_000);
@@ -495,8 +490,8 @@ mod tests {
         config.tenant_claim = Some("org_id".into());
         let v = OAuthValidator::with_verifier(config, noop_verifier());
         v.set_jwks(vec![Jwk {
-            kid: "k1".to_string(),
-            alg: "RS256".to_string(),
+            kid: "k1".into(),
+            alg: "RS256".into(),
             key_bytes: Vec::new(),
         }]);
         let mut token = base_token(1_700_000_000);

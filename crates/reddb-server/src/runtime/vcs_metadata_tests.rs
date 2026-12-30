@@ -21,7 +21,7 @@ fn commit(runtime: &RedDBRuntime, connection: u64) -> Commit {
 
 #[test]
 fn metadata_wal_failures_leave_branches_checkout_tags_and_reset_unchanged() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     let connection = 9701;
     crate::runtime::execution_context::set_current_connection_id(connection);
     runtime.exec("CREATE TABLE items (value INT)");
@@ -119,7 +119,7 @@ fn metadata_wal_failures_leave_branches_checkout_tags_and_reset_unchanged() {
 
 #[test]
 fn malformed_reference_and_missing_ancestry_fail_closed() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     let store = runtime.db().store();
     let mut publication = crate::storage::unified::store::RowPublication::default();
     branches::stage_metadata(

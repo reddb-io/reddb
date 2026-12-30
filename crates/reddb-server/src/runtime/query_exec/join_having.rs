@@ -26,12 +26,10 @@ impl<'a> JoinHaving<'a> {
         group_column: &impl Fn(&'a FieldRef) -> RedDBResult<JoinGroupColumn<'a>>,
         visible_count: usize,
     ) -> RedDBResult<Self> {
-        if matches!(predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_)))
-        {
-            return Err(RedDBError::Query(
-                "HAVING requires a boolean expression".into(),
-            ));
-        }
+        crate::bail_if!(
+            matches!(predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_))),
+            RedDBError::query("HAVING requires a boolean expression")
+        );
         let mut plan = Self {
             predicate: Expr::lit(Value::Null),
             references: Vec::new(),
@@ -62,9 +60,8 @@ impl<'a> JoinHaving<'a> {
         let reference = match expr {
             Expr::Column { field, .. } => HavingValue::Group(group_column(field)?),
             Expr::FunctionCall { name, args, .. } => {
-                let projection = expr_to_projection(expr).ok_or_else(|| {
-                    RedDBError::Query("unsupported HAVING aggregate on joins".into())
-                })?;
+                let projection = expr_to_projection(expr)
+                    .ok_or_else(|| RedDBError::query("unsupported HAVING aggregate on joins"))?;
                 let argument = join_aggregate_argument(&projection, args.first())?;
                 let position = visible_count + self.aggregates.len();
                 self.aggregates.push(projection);
@@ -140,11 +137,7 @@ impl<'a> JoinHaving<'a> {
                     span: *span,
                 });
             }
-            _ => {
-                return Err(RedDBError::Query(
-                    "unsupported HAVING expression on joins".into(),
-                ))
-            }
+            _ => return Err(RedDBError::query("unsupported HAVING expression on joins")),
         };
         let slot = self.references.len().to_string();
         self.references.push(reference);
@@ -196,9 +189,7 @@ impl<'a> JoinHaving<'a> {
         ) {
             Ok(Value::Boolean(value)) => Ok(value),
             Ok(Value::Null) => Ok(false),
-            Ok(_) => Err(RedDBError::Query(
-                "HAVING requires a boolean expression".into(),
-            )),
+            Ok(_) => Err(RedDBError::query("HAVING requires a boolean expression")),
             Err(error) => Err(RedDBError::Query(
                 if sensitive.get() && !matches!(error, EvalError::ReadLimitExceeded { .. }) {
                     "secret expression evaluation failed".into()

@@ -46,28 +46,24 @@ pub(super) fn truncate(
     let contract = db
         .collection_contract(name)
         .filter(|contract| contract.declared_model == CollectionModel::METRICS)
-        .ok_or_else(|| {
-            RedDBError::InvalidOperation(format!("missing metrics contract for {name}"))
-        })?;
+        .ok_or_else(|| crate::err!(InvalidOperation, "missing metrics contract for {name}"))?;
     let manager = store
         .get_collection(name)
         .ok_or_else(|| RedDBError::NotFound(name.into()))?;
     let current = metrics_sums::generation(&store, name)?;
     let primary = runtime.filter(|rt| received.is_none() && rt.primary_replication().is_some());
     let reset = if let Some(reset) = received {
-        if reset.created_at != contract.created_at_unix_ms || reset.next <= reset.previous {
-            return Err(RedDBError::InvalidOperation(
-                "invalid metrics reset identity".into(),
-            ));
-        }
+        crate::bail_if!(
+            reset.created_at != contract.created_at_unix_ms || reset.next <= reset.previous,
+            RedDBError::invalid_op("invalid metrics reset identity")
+        );
         if current == reset.next {
             return Ok(0);
         }
-        if current != reset.previous {
-            return Err(RedDBError::InvalidOperation(
-                "metrics generation mismatch".into(),
-            ));
-        }
+        crate::bail_if!(
+            current != reset.previous,
+            RedDBError::invalid_op("metrics generation mismatch")
+        );
         metrics_sums::check_unused_targets(&store, &contract, reset.next)?;
         reset
     } else {
@@ -77,11 +73,10 @@ pub(super) fn truncate(
             next: metrics_sums::next_generation(&store, &contract, false)?,
         }
     };
-    if UnifiedStore::deferred_store_wal_capture_active() {
-        return Err(RedDBError::InvalidOperation(
-            "cannot reset metrics inside another WAL batch".into(),
-        ));
-    }
+    crate::bail_if!(
+        UnifiedStore::deferred_store_wal_capture_active(),
+        RedDBError::invalid_op("cannot reset metrics inside another WAL batch")
+    );
     let _indexed = runtime.map(|rt| rt.index_store_ref().begin_indexed_mutation(name));
     let budget = runtime
         .map(|rt| rt.memory_budget().resolved_bytes)
@@ -104,11 +99,11 @@ pub(super) fn truncate(
         rows.deletes.push((name.to_owned(), row.id));
         true
     })?;
-    if unexpected || bytes > budget / 2 {
-        return Err(RedDBError::InvalidOperation(format!(
-            "cannot stage an atomic metrics reset for {name}"
-        )));
-    }
+    crate::bail_if!(
+        unexpected || bytes > budget / 2,
+        InvalidOperation,
+        "cannot stage an atomic metrics reset for {name}"
+    );
     if let Some(rt) = runtime {
         rt.check_memory_line(name, bytes)?;
     }

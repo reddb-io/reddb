@@ -210,11 +210,9 @@ fn verify_checksum(bytes: &[u8]) -> RdbFileResult<()> {
     };
     let stored = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed = crc32(&bytes[..checksum_offset]);
-    if stored != computed {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(stored != computed, RdbFileError::InvalidOperation(format!(
             "serverless artifact checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
         )));
-    }
     Ok(())
 }
 
@@ -226,11 +224,10 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn expect_magic(bytes: &[u8], cursor: &mut usize, magic: &[u8]) -> RdbFileResult<()> {
     let actual = take_bytes(bytes, cursor, magic.len())?;
-    if actual != magic {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid serverless artifact magic".into(),
-        ));
-    }
+    crate::bail_if!(
+        actual != magic,
+        RdbFileError::InvalidOperation("invalid serverless artifact magic".into(),)
+    );
     Ok(())
 }
 
@@ -264,22 +261,20 @@ fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> RdbFileRes
     let end = cursor
         .checked_add(len)
         .ok_or_else(|| RdbFileError::InvalidOperation("serverless cursor overflow".into()))?;
-    if end > bytes.len().saturating_sub(CHECKSUM_LEN) {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless artifact truncated".into(),
-        ));
-    }
+    crate::bail_if!(
+        end > bytes.len().saturating_sub(CHECKSUM_LEN),
+        RdbFileError::InvalidOperation("serverless artifact truncated".into(),)
+    );
     let value = &bytes[*cursor..end];
     *cursor = end;
     Ok(value)
 }
 
 fn reject_trailing_bytes(bytes: &[u8], cursor: usize) -> RdbFileResult<()> {
-    if cursor != bytes.len().saturating_sub(CHECKSUM_LEN) {
-        return Err(RdbFileError::InvalidOperation(
-            "serverless artifact has trailing bytes".into(),
-        ));
-    }
+    crate::bail_if!(
+        cursor != bytes.len().saturating_sub(CHECKSUM_LEN),
+        RdbFileError::InvalidOperation("serverless artifact has trailing bytes".into(),)
+    );
     Ok(())
 }
 
@@ -1315,7 +1310,7 @@ mod tests {
         let manifest_bytes = manifest.encode();
 
         let namespace_mismatch = ServerlessGenerationPointer {
-            namespace: "other".to_string(),
+            namespace: "other".into(),
             generation: 10,
             manifest_relative_path: PathBuf::from("g00000000000000000010/manifest.redpack"),
             manifest_bytes: manifest_bytes.len() as u64,
@@ -1331,7 +1326,7 @@ mod tests {
         assert!(err.to_string().contains("namespace"));
 
         let path_mismatch = ServerlessGenerationPointer {
-            namespace: "db".to_string(),
+            namespace: "db".into(),
             generation: 10,
             manifest_relative_path: PathBuf::from("g00000000000000000010/boot-index.redpack"),
             manifest_bytes: manifest_bytes.len() as u64,
@@ -1363,7 +1358,7 @@ mod tests {
         let wrong_generation_bytes = wrong_generation_manifest.encode();
         std::fs::write(plan.manifest_path(), &wrong_generation_bytes).expect("");
         let generation_mismatch = ServerlessGenerationPointer {
-            namespace: "db".to_string(),
+            namespace: "db".into(),
             generation: 10,
             manifest_relative_path: PathBuf::from("g00000000000000000010/manifest.redpack"),
             manifest_bytes: wrong_generation_bytes.len() as u64,
@@ -1429,8 +1424,8 @@ mod tests {
     #[test]
     fn writer_lease_json_round_trips_and_preserves_fencing_token() {
         let lease = ServerlessWriterLease {
-            database_key: "main".to_string(),
-            holder_id: "writer-a".to_string(),
+            database_key: "main".into(),
+            holder_id: "writer-a".into(),
             term: 7,
             generation: 3,
             acquired_at_ms: 100,

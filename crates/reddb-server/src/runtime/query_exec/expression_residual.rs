@@ -216,9 +216,7 @@ pub(super) fn candidates(
             if let Some(index) = store.find_hash_index_for_column(table, &column) {
                 let found = store
                     .hash_lookup(table, index.hash_lookup_name().as_ref(), &key)
-                    .map_err(|error| {
-                        RedDBError::Internal(format!("hash index lookup failed: {error}"))
-                    })?;
+                    .map_err(|error| crate::err!(Internal, "hash index lookup failed: {error}"))?;
                 ids = (!found.is_empty()).then_some(found);
             }
         }
@@ -626,7 +624,7 @@ mod tests {
 
     #[test]
     fn expression_residual_matches_the_scan_over_resident_indexes() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         differential(
             &runtime,
             &[
@@ -662,7 +660,7 @@ mod tests {
     #[test]
     fn only_trailing_pure_expression_conjuncts_are_admitted() {
         use reddb_rql::ast::QueryExpr;
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         exec(&runtime, "CREATE TABLE t (a TEXT, b TEXT, c INTEGER)");
         exec(&runtime, "CREATE INDEX t_a ON t (a) USING HASH");
         let store = runtime.index_store_ref();

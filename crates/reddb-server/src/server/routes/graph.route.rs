@@ -70,7 +70,7 @@ fn graph_contract_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         .graph_contract(collection)
         .and_then(|contract| match contract {
             Some(contract) => crate::json::from_str::<JsonValue>(&contract.to_json()?)
-                .map_err(|error| crate::RedDBError::Internal(error.to_string())),
+                .map_err(crate::RedDBError::internal),
             None => Ok(JsonValue::Null),
         });
     Some(match result {
@@ -88,8 +88,7 @@ fn graph_contract_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         return Some(deny);
     }
     let result = (|| -> crate::RedDBResult<()> {
-        let json = std::str::from_utf8(req.body)
-            .map_err(|error| crate::RedDBError::Query(error.to_string()))?;
+        let json = std::str::from_utf8(req.body).map_err(crate::RedDBError::query)?;
         let contract = if json.trim() == "null" {
             None
         } else {

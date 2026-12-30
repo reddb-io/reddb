@@ -47,12 +47,11 @@ impl SqliteReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, SqliteError> {
         let mut file = File::open(path)?;
         let mut header = [0u8; 100];
-        if file.read(&mut header)? != 100 {
-            return Err(SqliteError::InvalidFormat);
-        }
-        if &header[0..16] != b"SQLite format 3\0" {
-            return Err(SqliteError::InvalidFormat);
-        }
+        crate::bail_if!(file.read(&mut header)? != 100, SqliteError::InvalidFormat);
+        crate::bail_if!(
+            &header[0..16] != b"SQLite format 3\0",
+            SqliteError::InvalidFormat
+        );
         let page_size_be = u16::from_be_bytes([header[16], header[17]]);
         let page_size = if page_size_be == 1 {
             65536
@@ -126,9 +125,7 @@ impl SqliteReader {
             };
 
             let val_data = if len > 0 {
-                if pos + len > data.len() {
-                    return Err(SqliteError::InvalidFormat);
-                }
+                crate::bail_if!(pos + len > data.len(), SqliteError::InvalidFormat);
                 let d = data[pos..pos + len].to_vec();
                 pos += len;
                 d

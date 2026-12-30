@@ -300,21 +300,13 @@ impl McpServer {
 
     fn handle_resources_read(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         let uri = params.and_then(|p| p.get("uri")).and_then(|v| v.as_str());
-        let uri = match uri {
-            Some(u) => u,
-            None => return protocol::build_error_message(id, -32602, "missing resource uri"),
+        let Some(uri) = uri else {
+            return protocol::build_error_message(id, -32602, "missing resource uri");
         };
 
         let resources = tools::knowledge_resources();
-        let resource = match resources.iter().find(|res| res.uri == uri) {
-            Some(res) => res,
-            None => {
-                return protocol::build_error_message(
-                    id,
-                    -32602,
-                    &format!("unknown resource: {uri}"),
-                );
-            }
+        let Some(resource) = resources.iter().find(|res| res.uri == uri) else {
+            return protocol::build_error_message(id, -32602, &format!("unknown resource: {uri}"));
         };
 
         let contents = crate::json_map!({
@@ -331,11 +323,8 @@ impl McpServer {
 
     fn handle_tools_call(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str());
-        let name = match name {
-            Some(n) => n,
-            None => {
-                return protocol::build_error_message(id, -32602, "missing tool name");
-            }
+        let Some(name) = name else {
+            return protocol::build_error_message(id, -32602, "missing tool name");
         };
 
         let empty = JsonValue::Object(Map::new());
@@ -428,13 +417,10 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or("missing required field 'sql'")?;
         let required = crate::mcp::capability::statement_capability(sql);
-        if !self.capability.permits(required) {
-            return Err(crate::mcp::capability::refusal(
-                "this statement",
-                self.capability,
-                required,
-            ));
-        }
+        crate::bail_if!(
+            !self.capability.permits(required),
+            crate::mcp::capability::refusal("this statement", self.capability, required,)
+        );
 
         self.execute_common_tool(agent_tools::QUERY_TOOL, args)
     }
@@ -669,9 +655,10 @@ impl McpServer {
                     .ok_or("'dense' array must contain only numbers")? as f32,
             );
         }
-        if dense.is_empty() {
-            return Err("'dense' vector cannot be empty".to_string());
-        }
+        crate::bail_if!(
+            dense.is_empty(),
+            "'dense' vector cannot be empty".to_string()
+        );
 
         let content = args
             .get("content")
@@ -783,9 +770,7 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or("missing required field 'collection'")?;
         let tags = parse_string_array_arg(args, "tags")?;
-        if tags.is_empty() {
-            return Err("missing required field 'tags'".to_string());
-        }
+        crate::bail_if!(tags.is_empty(), "missing required field 'tags'".to_string());
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
         let count = self
             .runtime
@@ -1147,21 +1132,19 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         use crate::server::handlers_query::is_safe_sql_identifier;
-        if !is_safe_sql_identifier(collection) {
-            return Err(format!(
-                "invalid collection name '{collection}': expected [A-Za-z_][A-Za-z0-9_]*"
-            ));
-        }
+        crate::bail_if!(
+            !is_safe_sql_identifier(collection),
+            format!("invalid collection name '{collection}': expected [A-Za-z_][A-Za-z0-9_]*")
+        );
         let mut sql = format!("UPDATE {} SET ", collection);
         if let Some(obj) = set_obj.as_object() {
             let assignments: Vec<String> = obj
                 .iter()
                 .map(|(k, v)| {
-                    if !is_safe_sql_identifier(k) {
-                        return Err(format!(
-                            "invalid column name '{k}': expected [A-Za-z_][A-Za-z0-9_]*"
-                        ));
-                    }
+                    crate::bail_if!(
+                        !is_safe_sql_identifier(k),
+                        format!("invalid column name '{k}': expected [A-Za-z_][A-Za-z0-9_]*")
+                    );
                     Ok(format!(
                         "{} = {}",
                         k,
@@ -1178,12 +1161,8 @@ impl McpServer {
             .get("allow_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if where_trimmed.is_empty() && !allow_all {
-            return Err(
-                "refusing full-collection update without 'where_filter'; provide 'where_filter' or set 'allow_all': true"
-                    .to_string(),
-            );
-        }
+        crate::bail_if!(where_trimmed.is_empty() && !allow_all, "refusing full-collection update without 'where_filter'; provide 'where_filter' or set 'allow_all': true"
+                    .to_string());
         if !where_trimmed.is_empty() {
             sql.push_str(&format!(" WHERE {}", where_trimmed));
         }
@@ -1338,9 +1317,10 @@ impl McpServer {
 
     fn tool_create_collection(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
-        if name.trim().is_empty() {
-            return Err("field 'name' cannot be empty".to_string());
-        }
+        crate::bail_if!(
+            name.trim().is_empty(),
+            "field 'name' cannot be empty".to_string()
+        );
         self.runtime
             .create_untyped_collection(name, None)
             .map_err(|error| error.to_string())?;
@@ -1399,11 +1379,10 @@ impl McpServer {
     fn tool_type_of(&self, args: &JsonValue) -> Result<String, String> {
         let type_name = args.get("type").and_then(|v| v.as_str());
         let value = args.get("value");
-        if type_name.is_none() && value.is_none() {
-            return Err(
-                "provide one of 'type' (a type name) or 'value' (a JSON literal)".to_string(),
-            );
-        }
+        crate::bail_if!(
+            type_name.is_none() && value.is_none(),
+            "provide one of 'type' (a type name) or 'value' (a JSON literal)".to_string()
+        );
         let facts =
             reddb_types::knowledge::type_of_json(type_name, value).ok_or_else(
                 || match type_name {
@@ -1703,11 +1682,10 @@ fn append_mcp_tags_clause(sql: &mut String, tags: &[String]) {
 
 fn reject_mcp_volatile_options(args: &JsonValue, domain: &str) -> Result<(), String> {
     for field in ["ttl", "ttl_ms", "expire", "expire_ms", "expires_at"] {
-        if args.get(field).is_some() {
-            return Err(format!(
-                "{domain} does not support TTL or expiration options"
-            ));
-        }
+        crate::bail_if!(
+            args.get(field).is_some(),
+            format!("{domain} does not support TTL or expiration options")
+        );
     }
     Ok(())
 }
@@ -1720,9 +1698,10 @@ fn get_str_field<'a>(args: &'a JsonValue, field: &str) -> Result<&'a str, String
 
 impl McpServer {
     fn tool_auth_bootstrap(&self, args: &JsonValue) -> Result<String, String> {
-        if matches!(self.caller, AccountCaller::Request(_)) {
-            return Err("use POST /auth/bootstrap to create the first admin user".to_string());
-        }
+        crate::bail_if!(
+            matches!(self.caller, AccountCaller::Request(_)),
+            "use POST /auth/bootstrap to create the first admin user".to_string()
+        );
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
 
@@ -2010,8 +1989,8 @@ impl McpServer {
                     ..MergeOpts::default()
                 },
                 author: Author {
-                    name: "reddb-mcp".to_string(),
-                    email: "reddb-mcp@reddb.local".to_string(),
+                    name: "reddb-mcp".into(),
+                    email: "reddb-mcp@reddb.local".into(),
                 },
             })
             .map_err(|e| e.to_string())?;
@@ -2038,12 +2017,12 @@ mod tests {
     static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_server() -> McpServer {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         McpServer::new(rt).with_capability(McpCapability::Admin)
     }
 
     fn make_read_only_server() -> McpServer {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         McpServer::new(rt)
     }
 
@@ -2258,7 +2237,7 @@ mod tests {
 
     #[test]
     fn allow_write_does_not_unlock_vault_or_auth_tools() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let srv = McpServer::new(rt).with_capability(McpCapability::Write);
         srv.check_tool_capability("reddb_insert_row").expect("");
         let err = srv

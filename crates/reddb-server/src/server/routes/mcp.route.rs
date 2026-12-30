@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn http_mcp_accept_text_toon_negotiates_toon_rpc_tool_output() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)");
         runtime.exec("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)");
         let server = RedDBServer::new(runtime);

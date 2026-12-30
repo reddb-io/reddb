@@ -88,18 +88,17 @@ pub fn encode_topology(topology: &Topology) -> Vec<u8> {
 }
 
 pub fn decode_topology(bytes: &[u8]) -> Result<Option<Topology>, TopologyError> {
-    if bytes.len() < TOPOLOGY_HEADER_SIZE {
-        return Err(TopologyError::Truncated);
-    }
+    crate::bail_if!(bytes.len() < TOPOLOGY_HEADER_SIZE, TopologyError::Truncated);
     let version = bytes[0];
     let declared_len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let body = &bytes[TOPOLOGY_HEADER_SIZE..];
-    if (body.len() as u64) < declared_len as u64 {
-        return Err(TopologyError::BodyLengthMismatch {
+    crate::bail_if!(
+        (body.len() as u64) < declared_len as u64,
+        TopologyError::BodyLengthMismatch {
             declared: declared_len,
             available: body.len(),
-        });
-    }
+        }
+    );
     let body = &body[..declared_len as usize];
 
     if version > MAX_KNOWN_TOPOLOGY_VERSION {
@@ -113,9 +112,10 @@ pub fn decode_topology(bytes: &[u8]) -> Result<Option<Topology>, TopologyError> 
     let replica_bytes_min = replica_count
         .checked_mul(21)
         .ok_or(TopologyError::Truncated)?;
-    if replica_bytes_min > cur.remaining() {
-        return Err(TopologyError::Truncated);
-    }
+    crate::bail_if!(
+        replica_bytes_min > cur.remaining(),
+        TopologyError::Truncated
+    );
     let mut replicas = Vec::with_capacity(replica_count);
     for _ in 0..replica_count {
         let addr = cur.read_str()?;
@@ -178,27 +178,21 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u8(&mut self) -> Result<u8, TopologyError> {
-        if self.remaining() < 1 {
-            return Err(TopologyError::Truncated);
-        }
+        crate::bail_if!(self.remaining() < 1, TopologyError::Truncated);
         let v = self.buf[self.pos];
         self.pos += 1;
         Ok(v)
     }
 
     fn read_u32(&mut self) -> Result<u32, TopologyError> {
-        if self.remaining() < 4 {
-            return Err(TopologyError::Truncated);
-        }
+        crate::bail_if!(self.remaining() < 4, TopologyError::Truncated);
         let bytes = &self.buf[self.pos..self.pos + 4];
         self.pos += 4;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn read_u64(&mut self) -> Result<u64, TopologyError> {
-        if self.remaining() < 8 {
-            return Err(TopologyError::Truncated);
-        }
+        crate::bail_if!(self.remaining() < 8, TopologyError::Truncated);
         let bytes = &self.buf[self.pos..self.pos + 8];
         self.pos += 8;
         Ok(u64::from_le_bytes([
@@ -208,12 +202,13 @@ impl<'a> Cursor<'a> {
 
     fn read_str(&mut self) -> Result<String, TopologyError> {
         let len = self.read_u32()?;
-        if (len as usize) > self.remaining() {
-            return Err(TopologyError::StringTooLong {
+        crate::bail_if!(
+            (len as usize) > self.remaining(),
+            TopologyError::StringTooLong {
                 declared: len,
                 remaining: self.remaining(),
-            });
-        }
+            }
+        );
         let bytes = &self.buf[self.pos..self.pos + len as usize];
         self.pos += len as usize;
         let s = std::str::from_utf8(bytes)
@@ -490,9 +485,7 @@ mod tests {
                     }
                     let key = self.parse_string()?;
                     self.skip_ws();
-                    if !self.rest().starts_with(':') {
-                        return Err("expected ':'");
-                    }
+                    crate::bail_if!(!self.rest().starts_with(':'), "expected ':'");
                     self.bump(1);
                     let val = self.parse_value()?;
                     map.push((key, val));
@@ -511,9 +504,7 @@ mod tests {
                 }
             }
             fn parse_string(&mut self) -> Result<String, &'static str> {
-                if !self.rest().starts_with('"') {
-                    return Err("expected '\"'");
-                }
+                crate::bail_if!(!self.rest().starts_with('"'), "expected '\"'");
                 self.bump(1);
                 let start = self.pos;
                 while let Some(c) = self.rest().chars().next() {

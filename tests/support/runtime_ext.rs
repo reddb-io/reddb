@@ -23,6 +23,10 @@ pub trait RuntimeTestExt {
     fn exec(&self, query: &str) -> RuntimeQueryResult;
     fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult;
     fn exec_err(&self, query: &str) -> RedDBError;
+    #[track_caller]
+    fn rows(&self, query: &str) -> Vec<UnifiedRecord> {
+        self.exec(query).result.records
+    }
 }
 
 impl RuntimeTestExt for RedDBRuntime {
@@ -117,8 +121,8 @@ pub fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
 
 pub fn author() -> Author {
     Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
+        name: "test".into(),
+        email: "test@reddb.io".into(),
     }
 }
 

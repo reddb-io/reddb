@@ -37,22 +37,16 @@ impl<'a> Parser<'a> {
         }
 
         let pos = self.position();
-        if matches!(self.current.token, Token::Minus | Token::Dash) {
-            return Err(ParseError::value_out_of_range(
-                "MATCH LIMIT",
-                "must be a non-negative integer",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            matches!(self.current.token, Token::Minus | Token::Dash),
+            ParseError::value_out_of_range("MATCH LIMIT", "must be a non-negative integer", pos,)
+        );
 
         let raw = self.parse_integer()?;
-        if raw < 0 {
-            return Err(ParseError::value_out_of_range(
-                "MATCH LIMIT",
-                "must be a non-negative integer",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            raw < 0,
+            ParseError::value_out_of_range("MATCH LIMIT", "must be a non-negative integer", pos,)
+        );
         Ok(Some(raw as u64))
     }
 

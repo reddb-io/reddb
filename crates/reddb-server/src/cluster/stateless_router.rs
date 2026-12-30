@@ -56,27 +56,22 @@ pub struct StatelessRouterConfig {
 
 impl StatelessRouterConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.node_id.trim().is_empty() {
-            return Err("stateless router requires non-empty node_id".to_string());
-        }
-        if !self
+        crate::bail_if!(
+            self.node_id.trim().is_empty(),
+            "stateless router requires non-empty node_id".to_string()
+        );
+        crate::bail_if!(!self
             .seed_peers
             .iter()
-            .any(|p| !p.is_witness && !p.grpc_addr.trim().is_empty())
-        {
-            return Err(
-                "stateless router requires at least one seed data peer via REDDB_CLUSTER_PEERS or REDDB_SUPERVISOR_PEERS"
-                    .to_string(),
-            );
-        }
-        if self.shared_secret.as_deref().is_none_or(|secret| {
-            secret.trim().is_empty() || MetadataValue::try_from(format!("Bearer {secret}")).is_err()
-        }) {
-            return Err(
-                "stateless router requires REDDB_SUPERVISOR_SHARED_SECRET (fail-closed)"
-                    .to_string(),
-            );
-        }
+            .any(|p| !p.is_witness && !p.grpc_addr.trim().is_empty()), "stateless router requires at least one seed data peer via REDDB_CLUSTER_PEERS or REDDB_SUPERVISOR_PEERS"
+                    .to_string());
+        crate::bail_if!(
+            self.shared_secret.as_deref().is_none_or(|secret| {
+                secret.trim().is_empty()
+                    || MetadataValue::try_from(format!("Bearer {secret}")).is_err()
+            }),
+            "stateless router requires REDDB_SUPERVISOR_SHARED_SECRET (fail-closed)".to_string()
+        );
         Ok(())
     }
 
@@ -269,12 +264,11 @@ impl CachedRouterRange {
         let lower_bound = parse_optional_bound_hex(raw, "lower_bound_hex")?;
         let upper_bound = parse_optional_bound_hex(raw, "upper_bound_hex")?;
         if let (Some(lo), Some(hi)) = (&lower_bound, &upper_bound) {
-            if lo >= hi {
-                return Err(
-                    "invalid topology range: lower_bound must be strictly less than upper_bound"
-                        .to_string(),
-                );
-            }
+            crate::bail_if!(
+                lo >= hi,
+                "invalid topology range: lower_bound must be strictly less than upper_bound"
+                    .to_string()
+            );
         }
         let logical_partition_id = match raw.get("logical_partition_id") {
             None | Some(JsonValue::Null) => None,
@@ -416,12 +410,13 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, String> {
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     let raw = hex.as_bytes();
-    if raw.len() % 2 != 0 {
-        return Err(format!(
+    crate::bail_if!(
+        raw.len() % 2 != 0,
+        format!(
             "hex string has odd length {} (expected even length)",
             raw.len()
-        ));
-    }
+        )
+    );
     let mut out = Vec::with_capacity(raw.len() / 2);
     for pair in raw.chunks_exact(2) {
         let hi = decode_hex_nibble(pair[0])?;
@@ -548,15 +543,14 @@ struct Caller {
 impl Caller {
     fn from_whoami(value: &JsonValue, presented: bool) -> Result<Self, StatelessRouterError> {
         use StatelessRouterError::Unauthorized;
-        if value.get("denied").and_then(JsonValue::as_bool) == Some(true) {
-            return Err(Unauthorized);
-        }
+        crate::bail_if!(
+            value.get("denied").and_then(JsonValue::as_bool) == Some(true),
+            Unauthorized
+        );
         if !presented && value["authenticated"] == false && value["auth_method"] == "anonymous" {
             return Ok(Self::default());
         }
-        if !presented || value["authenticated"] != true {
-            return Err(Unauthorized);
-        }
+        crate::bail_if!(!presented || value["authenticated"] != true, Unauthorized);
         let username = value["username"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -644,23 +638,26 @@ impl StatelessRouterNode {
         mut routes: Vec<CachedRouterRange>,
     ) -> Result<(), String> {
         let collection = collection.into();
-        if collection.trim().is_empty() {
-            return Err("collection name must not be empty".to_string());
-        }
+        crate::bail_if!(
+            collection.trim().is_empty(),
+            "collection name must not be empty".to_string()
+        );
         for route in &routes {
-            if route.collection != collection {
-                return Err(format!(
+            crate::bail_if!(
+                route.collection != collection,
+                format!(
                     "route collection '{}' does not match target collection '{collection}'",
                     route.collection
-                ));
-            }
+                )
+            );
             if let (Some(lo), Some(hi)) = (&route.lower_bound, &route.upper_bound) {
-                if lo >= hi {
-                    return Err(format!(
+                crate::bail_if!(
+                    lo >= hi,
+                    format!(
                         "range {} has inverted bounds (lower_bound >= upper_bound)",
                         route.range_id
-                    ));
-                }
+                    )
+                );
             }
         }
         sort_cached_router_ranges(&mut routes);
@@ -736,9 +733,7 @@ impl StatelessRouterNode {
             };
             let mut req = Request::new(Empty {});
             if let Some(token) = token {
-                if token.trim().is_empty() {
-                    return Err(Unauthorized);
-                }
+                crate::bail_if!(token.trim().is_empty(), Unauthorized);
                 let mut value =
                     MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| Unauthorized)?;
                 value.set_sensitive(true);
@@ -748,9 +743,7 @@ impl StatelessRouterNode {
             match client.auth_who_am_i(req).await {
                 Ok(reply) => {
                     let reply = reply.into_inner();
-                    if !reply.ok {
-                        return Err(Unauthorized);
-                    }
+                    crate::bail_if!(!reply.ok, Unauthorized);
                     let identity =
                         serde_json::from_str(&reply.payload).map_err(|_| Unauthorized)?;
                     return Caller::from_whoami(&identity, token.is_some());
@@ -782,18 +775,16 @@ impl StatelessRouterNode {
             "x-reddb-allow-primary-fallback",
             "x-reddb-max-lag-ms",
         ] {
-            if headers.contains_key(name)
-                && (headers.get_all(name).iter().count() != 1
-                    || if name == "x-reddb-max-lag-ms" {
-                        header_u64(headers, name).is_none()
-                    } else {
-                        header_bool(headers, name).is_none()
-                    })
-            {
-                return Err(StatelessRouterError::InvalidRequest(format!(
-                    "invalid {name} header"
-                )));
-            }
+            crate::bail_if!(
+                headers.contains_key(name)
+                    && (headers.get_all(name).iter().count() != 1
+                        || if name == "x-reddb-max-lag-ms" {
+                            header_u64(headers, name).is_none()
+                        } else {
+                            header_bool(headers, name).is_none()
+                        }),
+                StatelessRouterError::InvalidRequest(format!("invalid {name} header"))
+            );
         }
         let token = match (headers.get("authorization"), headers.get("x-reddb-token")) {
             (Some(header), None) => {
@@ -802,9 +793,7 @@ impl StatelessRouterNode {
                     .map_err(|_| Unauthorized)?
                     .split_once(' ')
                     .ok_or(Unauthorized)?;
-                if !method.eq_ignore_ascii_case("bearer") {
-                    return Err(Unauthorized);
-                }
+                crate::bail_if!(!method.eq_ignore_ascii_case("bearer"), Unauthorized);
                 Some(value.trim())
             }
             (None, Some(header)) => Some(header.to_str().map_err(|_| Unauthorized)?),
@@ -960,12 +949,13 @@ impl StatelessRouterNode {
                     read_preference,
                 });
             }
-            if !allow_primary_fallback {
-                return Err(StatelessRouterError::ReadOnly(
+            crate::bail_if!(
+                !allow_primary_fallback,
+                StatelessRouterError::ReadOnly(
                     "no healthy lag-eligible hot mirror available and allowPrimaryFallback=false"
                         .to_string(),
-                ));
-            }
+                )
+            );
         }
 
         let data_peers: Vec<(String, String)> = snapshot
@@ -974,11 +964,10 @@ impl StatelessRouterNode {
             .filter(|p| !p.is_witness && !p.grpc_addr.trim().is_empty())
             .map(|p| (p.node_id.clone(), normalize_grpc_addr(&p.grpc_addr)))
             .collect();
-        if data_peers.is_empty() {
-            return Err(StatelessRouterError::Unavailable(
-                "no live data peers in cluster topology".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            data_peers.is_empty(),
+            StatelessRouterError::Unavailable("no live data peers in cluster topology".to_string(),)
+        );
 
         if !read_only && !snapshot.supervisor_leader_addr.trim().is_empty() {
             let leader_addr = normalize_grpc_addr(&snapshot.supervisor_leader_addr);
@@ -993,7 +982,7 @@ impl StatelessRouterNode {
                     collection: collection.unwrap_or_default().to_string(),
                     expected_range_id: 0,
                     expected_epoch: 0,
-                    read_preference: "owner_strong".to_string(),
+                    read_preference: "owner_strong".into(),
                 });
             }
         }
@@ -1007,7 +996,7 @@ impl StatelessRouterNode {
             collection: collection.unwrap_or_default().to_string(),
             expected_range_id: 0,
             expected_epoch: 0,
-            read_preference: "owner_strong".to_string(),
+            read_preference: "owner_strong".into(),
         })
     }
 
@@ -1048,12 +1037,10 @@ impl StatelessRouterNode {
                     read_preference,
                 });
             }
-            if !allow_primary_fallback {
-                return Err(StatelessRouterError::ReadOnly(format!(
+            crate::bail_if!(!allow_primary_fallback, StatelessRouterError::ReadOnly(format!(
                     "no healthy hot mirror for collection '{}' range {} and allowPrimaryFallback=false",
                     range.collection, range.range_id
                 )));
-            }
         }
 
         let owner_addr = if !range.owner_grpc_addr.trim().is_empty() {
@@ -1078,7 +1065,7 @@ impl StatelessRouterNode {
             collection: range.collection.clone(),
             expected_range_id: range.range_id,
             expected_epoch: range.ownership_epoch,
-            read_preference: "owner_strong".to_string(),
+            read_preference: "owner_strong".into(),
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -1105,11 +1092,12 @@ impl StatelessRouterNode {
             .transpose()?
             .unwrap_or_default();
         let read_only = read_only || caller.role.is_some_and(|role| !role.can_write());
-        if read_only && !is_read_only_allowed_sql(sql) {
-            return Err(StatelessRouterError::ReadOnly(
+        crate::bail_if!(
+            read_only && !is_read_only_allowed_sql(sql),
+            StatelessRouterError::ReadOnly(
                 "mutating or read-write statement rejected on read-only router session".to_string(),
-            ));
-        }
+            )
+        );
 
         if !self.is_ready() {
             self.refresh_topology()
@@ -1117,11 +1105,12 @@ impl StatelessRouterNode {
                 .map_err(StatelessRouterError::Unavailable)?;
         }
         let statement = parse_routing_statement(sql, &params_json);
-        if matches!(statement, Some(QueryExpr::TransactionControl(_))) {
-            return Err(StatelessRouterError::InvalidRequest(
+        crate::bail_if!(
+            matches!(statement, Some(QueryExpr::TransactionControl(_))),
+            StatelessRouterError::InvalidRequest(
                 "transactions require a connection to a data node".into(),
-            ));
-        }
+            )
+        );
         let resolve = || {
             let inferred = statement.as_ref().and_then(|expr| {
                 let guard = self.topology.read();
@@ -1205,15 +1194,15 @@ impl StatelessRouterNode {
 
             if !reply.moved_json.is_empty() {
                 if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
-                    if moved.reason.trim().eq_ignore_ascii_case("transaction")
-                        || attempt >= 1
-                        || !is_read_only_allowed_sql(sql)
-                    {
-                        return Err(StatelessRouterError::Moved(MovedRedirect {
+                    crate::bail_if!(
+                        moved.reason.trim().eq_ignore_ascii_case("transaction")
+                            || attempt >= 1
+                            || !is_read_only_allowed_sql(sql),
+                        StatelessRouterError::Moved(MovedRedirect {
                             owner_addr: String::new(),
                             ..moved
-                        }));
-                    }
+                        })
+                    );
                     self.refresh_topology()
                         .await
                         .map_err(StatelessRouterError::Unavailable)?;
@@ -1222,11 +1211,11 @@ impl StatelessRouterNode {
                 }
             }
 
-            if reply.error.to_ascii_lowercase().contains("read-only")
-                || reply.error.to_ascii_lowercase().contains("read only")
-            {
-                return Err(StatelessRouterError::ReadOnly(reply.error));
-            }
+            crate::bail_if!(
+                reply.error.to_ascii_lowercase().contains("read-only")
+                    || reply.error.to_ascii_lowercase().contains("read only"),
+                StatelessRouterError::ReadOnly(reply.error)
+            );
             return Err(StatelessRouterError::Upstream(if reply.error.is_empty() {
                 "upstream data node rejected forwarded query".to_string()
             } else {
@@ -1782,15 +1771,13 @@ async fn http_query(
 }
 
 fn validate_kv_ident(ident: &str) -> Result<(), StatelessRouterError> {
-    if ident.is_empty()
-        || !ident
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-    {
-        return Err(StatelessRouterError::InvalidRequest(format!(
-            "invalid KV identifier '{ident}'"
-        )));
-    }
+    crate::bail_if!(
+        ident.is_empty()
+            || !ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'),
+        StatelessRouterError::InvalidRequest(format!("invalid KV identifier '{ident}'"))
+    );
     Ok(())
 }
 
@@ -1972,22 +1959,21 @@ async fn handle_redwire_connection(
         .read_exact(&mut preamble)
         .await
         .map_err(|err| format!("read RedWire preamble: {err}"))?;
-    if preamble[0] != REDWIRE_MAGIC || preamble[1] != MAX_KNOWN_MINOR_VERSION {
-        return Err(format!(
+    crate::bail_if!(
+        preamble[0] != REDWIRE_MAGIC || preamble[1] != MAX_KNOWN_MINOR_VERSION,
+        format!(
             "unsupported RedWire preamble {:02x} {:02x}",
             preamble[0], preamble[1]
-        ));
-    }
+        )
+    );
 
     let Some(hello_frame) = read_redwire_frame(&mut socket).await? else {
         return Ok(());
     };
-    if hello_frame.kind != MessageKind::Hello {
-        return Err(format!(
-            "expected RedWire Hello, got {:?}",
-            hello_frame.kind
-        ));
-    }
+    crate::bail_if!(
+        hello_frame.kind != MessageKind::Hello,
+        format!("expected RedWire Hello, got {:?}", hello_frame.kind)
+    );
     let hello = Hello::from_payload(&hello_frame.payload)
         .map_err(|err| format!("parse RedWire Hello: {err}"))?;
     let session_read_only = hello.read_only || (hello.features & FEATURE_READ_ONLY) != 0;
@@ -2020,12 +2006,10 @@ async fn handle_redwire_connection(
     let Some(auth_frame) = read_redwire_frame(&mut socket).await? else {
         return Ok(());
     };
-    if auth_frame.kind != MessageKind::AuthResponse {
-        return Err(format!(
-            "expected RedWire AuthResponse, got {:?}",
-            auth_frame.kind
-        ));
-    }
+    crate::bail_if!(
+        auth_frame.kind != MessageKind::AuthResponse,
+        format!("expected RedWire AuthResponse, got {:?}", auth_frame.kind)
+    );
     let token = match method {
         "bearer" => {
             reddb_wire::redwire::handshake::parse_auth_response_bearer_token(&auth_frame.payload)
@@ -2205,42 +2189,46 @@ mod tests {
             &self,
             req: Request<ClusterTopologyRequest>,
         ) -> Result<TonicResponse<ClusterTopologyReply>, Status> {
-            if self.killed.load(Ordering::Acquire) {
-                return Err(Status::unavailable("mock node killed"));
-            }
+            crate::bail_if!(
+                self.killed.load(Ordering::Acquire),
+                Status::unavailable("mock node killed")
+            );
             let auth = req
                 .metadata()
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if auth != format!("Bearer {}", self.expected_secret) {
-                return Err(Status::permission_denied("invalid supervisor secret"));
-            }
+            crate::bail_if!(
+                auth != format!("Bearer {}", self.expected_secret),
+                Status::permission_denied("invalid supervisor secret")
+            );
             Ok(TonicResponse::new(self.topology.read().clone()))
         }
         async fn forward_query(
             &self,
             req: Request<ClusterForwardRequest>,
         ) -> Result<TonicResponse<ClusterForwardReply>, Status> {
-            if self.killed.load(Ordering::Acquire) {
-                return Err(Status::unavailable("mock node killed"));
-            }
+            crate::bail_if!(
+                self.killed.load(Ordering::Acquire),
+                Status::unavailable("mock node killed")
+            );
             let auth = req
                 .metadata()
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if auth != format!("Bearer {}", self.expected_secret) {
-                return Err(Status::permission_denied("invalid supervisor secret"));
-            }
+            crate::bail_if!(
+                auth != format!("Bearer {}", self.expected_secret),
+                Status::permission_denied("invalid supervisor secret")
+            );
             let body = req.into_inner();
             self.recorded_forwards.lock().push(body.clone());
             if let Some(reason) = &self.moved_reason {
                 let moved = MovedRedirect {
                     slot: Some(5554),
-                    collection: "orders".to_string(),
+                    collection: "orders".into(),
                     range_id: 1,
-                    owner_addr: "127.0.0.1:59999".to_string(),
+                    owner_addr: "127.0.0.1:59999".into(),
                     ownership_epoch: 9,
                     catalog_version: 9,
                     reason: reason.clone(),
@@ -2264,7 +2252,7 @@ mod tests {
             .unwrap();
             Ok(TonicResponse::new(ClusterForwardReply {
                 ok: true,
-                statement_type: "SELECT".to_string(),
+                statement_type: "SELECT".into(),
                 affected: 0,
                 rows_json: rows,
                 bookmark: String::new(),
@@ -2484,7 +2472,7 @@ mod tests {
     #[test]
     fn b118e_stateless_router_rejects_missing_supervisor_secret_fail_closed() {
         let cfg = StatelessRouterConfig {
-            node_id: "router-0".to_string(),
+            node_id: "router-0".into(),
             seed_peers: vec![ClusterPeerInfo::data(
                 "node-0",
                 "http://127.0.0.1:55055",
@@ -2493,20 +2481,20 @@ mod tests {
             )],
             shared_secret: None,
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
         let err = StatelessRouterNode::new(cfg).err().expect("");
         assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"));
         let no_seeds = StatelessRouterConfig {
-            node_id: "router-0".to_string(),
+            node_id: "router-0".into(),
             seed_peers: Vec::new(),
-            shared_secret: Some("s3cr3t".to_string()),
+            shared_secret: Some("s3cr3t".into()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
@@ -2525,46 +2513,46 @@ mod tests {
             spawn_mock_data_node("node-mirror", secret, Arc::clone(&shared_topo), None).await;
 
         *shared_topo.write() = ClusterTopologyReply {
-            cluster_id: "test-cluster".to_string(),
+            cluster_id: "test-cluster".into(),
             supervisor_term: 3,
             catalog_version: 5,
-            supervisor_leader_id: "node-owner".to_string(),
+            supervisor_leader_id: "node-owner".into(),
             supervisor_leader_addr: owner_addr.clone(),
             peers: vec![
                 ClusterPeerEndpoint {
-                    node_id: "node-owner".to_string(),
+                    node_id: "node-owner".into(),
                     grpc_addr: owner_addr.clone(),
                     http_addr: "http://192.0.2.1:5000".to_string(),
-                    redwire_addr: "192.0.2.1:5050".to_string(),
+                    redwire_addr: "192.0.2.1:5050".into(),
                     is_witness: false,
                 },
                 ClusterPeerEndpoint {
-                    node_id: "node-mirror".to_string(),
+                    node_id: "node-mirror".into(),
                     grpc_addr: mirror_addr.clone(),
                     http_addr: "http://192.0.2.2:5000".to_string(),
-                    redwire_addr: "192.0.2.2:5050".to_string(),
+                    redwire_addr: "192.0.2.2:5050".into(),
                     is_witness: false,
                 },
             ],
             ranges: vec![ClusterTopologyRange {
-                collection: "orders".to_string(),
+                collection: "orders".into(),
                 range_id: 1,
-                shard_key_mode: "hash".to_string(),
+                shard_key_mode: "hash".into(),
                 slot_start: 0,
                 slot_end: 16_384,
-                owner_id: "node-owner".to_string(),
+                owner_id: "node-owner".into(),
                 owner_grpc_addr: owner_addr.clone(),
                 owner_http_addr: "http://192.0.2.1:5000".to_string(),
-                owner_redwire_addr: "192.0.2.1:5050".to_string(),
+                owner_redwire_addr: "192.0.2.1:5050".into(),
                 hot_mirror_replicas: vec!["node-mirror".to_string()],
                 ownership_epoch: 2,
                 catalog_version: 5,
-                shard_column: "id".to_string(),
+                shard_column: "id".into(),
                 hot_mirror_states: vec![ClusterTopologyMirror {
-                    node_id: "node-mirror".to_string(),
+                    node_id: "node-mirror".into(),
                     grpc_addr: mirror_addr.clone(),
                     http_addr: "http://192.0.2.2:5000".to_string(),
-                    redwire_addr: "192.0.2.2:5050".to_string(),
+                    redwire_addr: "192.0.2.2:5050".into(),
                     applied_lsn: 100,
                     lag_ms: 8,
                     healthy: true,
@@ -2573,12 +2561,12 @@ mod tests {
             }],
         };
         let bad_router = StatelessRouterNode::new(StatelessRouterConfig {
-            node_id: "router-bad".to_string(),
+            node_id: "router-bad".into(),
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
-            shared_secret: Some("wrong-secret".to_string()),
+            shared_secret: Some("wrong-secret".into()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -2607,15 +2595,15 @@ mod tests {
             data.serve_on(auth_listener).await.unwrap();
         });
         let router = StatelessRouterNode::new(StatelessRouterConfig {
-            node_id: "router-0".to_string(),
+            node_id: "router-0".into(),
             seed_peers: vec![
                 ClusterPeerInfo::data("auth", auth_addr, "", ""),
                 ClusterPeerInfo::data("node-owner", &owner_addr, "", ""),
             ],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -2864,44 +2852,44 @@ mod tests {
         .await;
 
         *shared_topo.write() = ClusterTopologyReply {
-            cluster_id: "tx-cluster".to_string(),
+            cluster_id: "tx-cluster".into(),
             supervisor_term: 1,
             catalog_version: 1,
-            supervisor_leader_id: "node-owner".to_string(),
+            supervisor_leader_id: "node-owner".into(),
             supervisor_leader_addr: owner_addr.clone(),
             peers: vec![ClusterPeerEndpoint {
-                node_id: "node-owner".to_string(),
+                node_id: "node-owner".into(),
                 grpc_addr: owner_addr.clone(),
                 http_addr: "http://192.0.2.1:5000".to_string(),
-                redwire_addr: "192.0.2.1:5050".to_string(),
+                redwire_addr: "192.0.2.1:5050".into(),
                 is_witness: false,
             }],
             ranges: vec![ClusterTopologyRange {
-                collection: "orders".to_string(),
+                collection: "orders".into(),
                 range_id: 1,
-                shard_key_mode: "hash".to_string(),
+                shard_key_mode: "hash".into(),
                 slot_start: 0,
                 slot_end: 16_384,
-                owner_id: "node-owner".to_string(),
+                owner_id: "node-owner".into(),
                 owner_grpc_addr: owner_addr.clone(),
                 owner_http_addr: "http://192.0.2.1:5000".to_string(),
-                owner_redwire_addr: "192.0.2.1:5050".to_string(),
+                owner_redwire_addr: "192.0.2.1:5050".into(),
                 hot_mirror_replicas: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
-                shard_column: "id".to_string(),
+                shard_column: "id".into(),
                 hot_mirror_states: Vec::new(),
                 owner_applied_lsn: 10,
             }],
         };
 
         let router = StatelessRouterNode::new(StatelessRouterConfig {
-            node_id: "router-tx".to_string(),
+            node_id: "router-tx".into(),
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -2932,17 +2920,17 @@ mod tests {
 
         const HOUR_NS: i64 = 3_600_000_000_000;
         let router = StatelessRouterNode::new(StatelessRouterConfig {
-            node_id: "router-ordered".to_string(),
+            node_id: "router-ordered".into(),
             seed_peers: vec![ClusterPeerInfo::data(
                 "node-a",
                 "http://127.0.0.1:55101",
                 "",
                 "",
             )],
-            shared_secret: Some("ordered-secret".to_string()),
+            shared_secret: Some("ordered-secret".into()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -2954,19 +2942,19 @@ mod tests {
 
         let routes = vec![
             CachedRouterRange {
-                collection: "metrics".to_string(),
+                collection: "metrics".into(),
                 range_id: 30,
-                shard_key_mode: "ordered".to_string(),
+                shard_key_mode: "ordered".into(),
                 slot_start: 0,
                 slot_end: u32::from(HASH_SLOT_COUNT),
                 lower_bound: Some(us_h0.clone()),
                 upper_bound: None,
-                logical_partition_id: Some("us:h0".to_string()),
-                owner_id: "node-us".to_string(),
+                logical_partition_id: Some("us:h0".into()),
+                owner_id: "node-us".into(),
                 owner_grpc_addr: "http://127.0.0.1:55103".to_string(),
                 hot_mirror_replicas: vec!["node-us-ro".to_string()],
                 hot_mirror_states: vec![CachedRouterMirror {
-                    node_id: "node-us-ro".to_string(),
+                    node_id: "node-us-ro".into(),
                     grpc_addr: "http://127.0.0.1:55113".to_string(),
                     applied_lsn: 500,
                     lag_ms: 12,
@@ -2975,43 +2963,43 @@ mod tests {
                 owner_applied_lsn: 500,
                 ownership_epoch: 3,
                 catalog_version: 10,
-                shard_column: "pk".to_string(),
+                shard_column: "pk".into(),
             },
             CachedRouterRange {
-                collection: "metrics".to_string(),
+                collection: "metrics".into(),
                 range_id: 10,
-                shard_key_mode: "ordered".to_string(),
+                shard_key_mode: "ordered".into(),
                 slot_start: 0,
                 slot_end: u32::from(HASH_SLOT_COUNT),
                 lower_bound: None,
                 upper_bound: Some(eu_h0.clone()),
-                logical_partition_id: Some("eu:pre-epoch".to_string()),
-                owner_id: "node-eu-old".to_string(),
+                logical_partition_id: Some("eu:pre-epoch".into()),
+                owner_id: "node-eu-old".into(),
                 owner_grpc_addr: "http://127.0.0.1:55101".to_string(),
                 hot_mirror_replicas: Vec::new(),
                 hot_mirror_states: Vec::new(),
                 owner_applied_lsn: 100,
                 ownership_epoch: 1,
                 catalog_version: 10,
-                shard_column: "pk".to_string(),
+                shard_column: "pk".into(),
             },
             CachedRouterRange {
-                collection: "metrics".to_string(),
+                collection: "metrics".into(),
                 range_id: 20,
-                shard_key_mode: "ordered".to_string(),
+                shard_key_mode: "ordered".into(),
                 slot_start: 0,
                 slot_end: u32::from(HASH_SLOT_COUNT),
                 lower_bound: Some(eu_h0.clone()),
                 upper_bound: Some(us_h0.clone()),
-                logical_partition_id: Some("eu:h0".to_string()),
-                owner_id: "node-eu-cur".to_string(),
+                logical_partition_id: Some("eu:h0".into()),
+                owner_id: "node-eu-cur".into(),
                 owner_grpc_addr: "http://127.0.0.1:55102".to_string(),
                 hot_mirror_replicas: Vec::new(),
                 hot_mirror_states: Vec::new(),
                 owner_applied_lsn: 200,
                 ownership_epoch: 2,
                 catalog_version: 10,
-                shard_column: "pk".to_string(),
+                shard_column: "pk".into(),
             },
         ];
         router
@@ -3089,22 +3077,22 @@ mod tests {
             .install_collection_routes(
                 "inverted",
                 vec![CachedRouterRange {
-                    collection: "inverted".to_string(),
+                    collection: "inverted".into(),
                     range_id: 99,
-                    shard_key_mode: "ordered".to_string(),
+                    shard_key_mode: "ordered".into(),
                     slot_start: 0,
                     slot_end: u32::from(HASH_SLOT_COUNT),
                     lower_bound: Some(b"z".to_vec()),
                     upper_bound: Some(b"a".to_vec()),
                     logical_partition_id: None,
-                    owner_id: "node-a".to_string(),
+                    owner_id: "node-a".into(),
                     owner_grpc_addr: "http://127.0.0.1:55101".to_string(),
                     hot_mirror_replicas: Vec::new(),
                     hot_mirror_states: Vec::new(),
                     owner_applied_lsn: 0,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_column: "k".to_string(),
+                    shard_column: "k".into(),
                 }]
             )
             .is_err());
@@ -3124,59 +3112,59 @@ mod tests {
             spawn_killable_mock_data_node("node-b", secret, Arc::clone(&shared_topo), None).await;
 
         *shared_topo.write() = ClusterTopologyReply {
-            cluster_id: "ordered-cluster".to_string(),
+            cluster_id: "ordered-cluster".into(),
             supervisor_term: 1,
             catalog_version: 1,
-            supervisor_leader_id: "node-a".to_string(),
+            supervisor_leader_id: "node-a".into(),
             supervisor_leader_addr: node_a_addr.clone(),
             peers: vec![
                 ClusterPeerEndpoint {
-                    node_id: "node-a".to_string(),
+                    node_id: "node-a".into(),
                     grpc_addr: node_a_addr.clone(),
                     http_addr: "http://192.0.2.10:5000".to_string(),
-                    redwire_addr: "192.0.2.10:5050".to_string(),
+                    redwire_addr: "192.0.2.10:5050".into(),
                     is_witness: false,
                 },
                 ClusterPeerEndpoint {
-                    node_id: "node-b".to_string(),
+                    node_id: "node-b".into(),
                     grpc_addr: node_b_addr.clone(),
                     http_addr: "http://192.0.2.11:5000".to_string(),
-                    redwire_addr: "192.0.2.11:5050".to_string(),
+                    redwire_addr: "192.0.2.11:5050".into(),
                     is_witness: false,
                 },
             ],
             ranges: vec![
                 ClusterTopologyRange {
-                    collection: "metrics".to_string(),
+                    collection: "metrics".into(),
                     range_id: 1,
-                    shard_key_mode: "ordered".to_string(),
+                    shard_key_mode: "ordered".into(),
                     slot_start: 0,
                     slot_end: u32::from(HASH_SLOT_COUNT),
-                    owner_id: "node-a".to_string(),
+                    owner_id: "node-a".into(),
                     owner_grpc_addr: node_a_addr.clone(),
                     owner_http_addr: "http://192.0.2.10:5000".to_string(),
-                    owner_redwire_addr: "192.0.2.10:5050".to_string(),
+                    owner_redwire_addr: "192.0.2.10:5050".into(),
                     hot_mirror_replicas: vec!["node-b".to_string()],
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_column: "pk".to_string(),
+                    shard_column: "pk".into(),
                     hot_mirror_states: Vec::new(),
                     owner_applied_lsn: 50,
                 },
                 ClusterTopologyRange {
-                    collection: "metrics".to_string(),
+                    collection: "metrics".into(),
                     range_id: 2,
-                    shard_key_mode: "ordered".to_string(),
+                    shard_key_mode: "ordered".into(),
                     slot_start: 0,
                     slot_end: u32::from(HASH_SLOT_COUNT),
-                    owner_id: "node-b".to_string(),
+                    owner_id: "node-b".into(),
                     owner_grpc_addr: node_b_addr.clone(),
                     owner_http_addr: "http://192.0.2.11:5000".to_string(),
-                    owner_redwire_addr: "192.0.2.11:5050".to_string(),
+                    owner_redwire_addr: "192.0.2.11:5050".into(),
                     hot_mirror_replicas: Vec::new(),
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_column: "pk".to_string(),
+                    shard_column: "pk".into(),
                     hot_mirror_states: Vec::new(),
                     owner_applied_lsn: 50,
                 },
@@ -3184,15 +3172,15 @@ mod tests {
         };
 
         let router = StatelessRouterNode::new(StatelessRouterConfig {
-            node_id: "router-failover".to_string(),
+            node_id: "router-failover".into(),
             seed_peers: vec![
                 ClusterPeerInfo::data("node-a", &node_a_addr, "", ""),
                 ClusterPeerInfo::data("node-b", &node_b_addr, "", ""),
             ],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
-            http_bind_addr: "127.0.0.1:0".to_string(),
-            wire_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })

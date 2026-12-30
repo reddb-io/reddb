@@ -164,11 +164,10 @@ impl Pager {
         let path = path.as_ref().to_path_buf();
         let exists = path.exists();
 
-        if !exists && !config.create {
-            return Err(PagerError::InvalidDatabase(
-                "Database does not exist".into(),
-            ));
-        }
+        crate::bail_if!(
+            !exists && !config.create,
+            PagerError::InvalidDatabase("Database does not exist".into(),)
+        );
         if exists {
             if let Some(sidecar) = reddb_file::layout::retired::first_present_phase1_sidecar(&path)
             {
@@ -176,11 +175,10 @@ impl Pager {
             }
         }
 
-        if !exists && config.read_only {
-            return Err(PagerError::InvalidDatabase(
-                "Cannot create read-only database".into(),
-            ));
-        }
+        crate::bail_if!(
+            !exists && config.read_only,
+            PagerError::InvalidDatabase("Cannot create read-only database".into(),)
+        );
         let file = OpenOptions::new()
             .read(true)
             .write(!config.read_only)
@@ -342,9 +340,7 @@ impl Pager {
                     .map_err(|e| {
                         PagerError::InvalidDatabase(format!("encryption header parse failed: {e}"))
                     })?;
-                if !header.validate(&key) {
-                    return Err(PagerError::InvalidKey);
-                }
+                crate::bail_if!(!header.validate(&key), PagerError::InvalidKey);
                 let encryptor = crate::storage::encryption::PageEncryptor::new(key);
                 self.encryption = Some((encryptor, header));
                 Ok(())
@@ -471,9 +467,10 @@ impl Pager {
             .1
             .write()
             .map_err(|_| std::io::Error::other("ownership recorder lock poisoned"))?;
-        if slot.take().is_none() {
-            return Err(std::io::Error::other("ownership recorder is not installed"));
-        }
+        crate::bail_if!(
+            slot.take().is_none(),
+            std::io::Error::other("ownership recorder is not installed")
+        );
         Ok(())
     }
 
@@ -574,9 +571,7 @@ impl Pager {
         }
         let total_pages = self.page_count()?;
         for &id in page_ids {
-            if id >= total_pages {
-                return Err(PagerError::PageNotFound(id));
-            }
+            crate::bail_if!(id >= total_pages, PagerError::PageNotFound(id));
         }
         if self.encryption.is_some() || self.dirty_page_count() > 0 {
             let mut pages = Vec::with_capacity(page_ids.len());

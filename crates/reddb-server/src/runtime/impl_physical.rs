@@ -8,7 +8,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .create_named_export(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn graph_projections(&self) -> RedDBResult<Vec<PhysicalGraphProjection>> {
@@ -25,21 +25,21 @@ impl RedDBRuntime {
             .into_iter()
             .find(|status| status.name == name)
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))?;
-        if !status.declared {
-            return Err(RedDBError::Catalog(format!(
-                "graph projection '{name}' is not declared"
-            )));
-        }
-        if !status.operational {
-            return Err(RedDBError::Catalog(format!(
-                "graph projection '{name}' is declared but not operationally materialized"
-            )));
-        }
-        if status.lifecycle_state == "stale" {
-            return Err(RedDBError::Catalog(format!(
-                "graph projection '{name}' is stale and must be rematerialized before use"
-            )));
-        }
+        crate::bail_if!(
+            !status.declared,
+            Catalog,
+            "graph projection '{name}' is not declared"
+        );
+        crate::bail_if!(
+            !status.operational,
+            Catalog,
+            "graph projection '{name}' is declared but not operationally materialized"
+        );
+        crate::bail_if!(
+            status.lifecycle_state == "stale",
+            Catalog,
+            "graph projection '{name}' is stale and must be rematerialized before use"
+        );
         let projection = self
             .operational_graph_projections()
             .into_iter()
@@ -68,7 +68,7 @@ impl RedDBRuntime {
                 projection.edge_labels.unwrap_or_default(),
                 source.unwrap_or_else(|| "runtime".to_string()),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn materialize_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
@@ -76,7 +76,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .materialize_graph_projection(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
     }
 
@@ -88,7 +88,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_graph_projection_materializing(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
     }
 
@@ -97,7 +97,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .fail_graph_projection(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
     }
 
@@ -106,7 +106,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_graph_projection_stale(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()))
     }
 
@@ -128,7 +128,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .save_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn start_analytics_job(
@@ -143,27 +143,19 @@ impl RedDBRuntime {
                 .into_iter()
                 .find(|status| status.name == projection_name)
                 .ok_or_else(|| RedDBError::NotFound(projection_name.to_string()))?;
-            if !status.declared {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is not declared"
-                )));
-            }
-            if !status.operational {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )));
-            }
-            if status.lifecycle_state == "stale" {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can start against it"
-                )));
-            }
+            crate::bail_if!(
+                !status.declared,
+                Catalog,
+                "graph projection '{projection_name}' is not declared"
+            );
+            crate::bail_if!(!status.operational, Catalog, "graph projection '{projection_name}' is declared but not operationally materialized");
+            crate::bail_if!(status.lifecycle_state == "stale", Catalog, "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can start against it");
         }
         self.inner
             .db
             .snapshot()
             .start_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn queue_analytics_job(
@@ -178,27 +170,19 @@ impl RedDBRuntime {
                 .into_iter()
                 .find(|status| status.name == projection_name)
                 .ok_or_else(|| RedDBError::NotFound(projection_name.to_string()))?;
-            if !status.declared {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is not declared"
-                )));
-            }
-            if !status.operational {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )));
-            }
-            if status.lifecycle_state == "stale" {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can be queued against it"
-                )));
-            }
+            crate::bail_if!(
+                !status.declared,
+                Catalog,
+                "graph projection '{projection_name}' is not declared"
+            );
+            crate::bail_if!(!status.operational, Catalog, "graph projection '{projection_name}' is declared but not operationally materialized");
+            crate::bail_if!(status.lifecycle_state == "stale", Catalog, "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can be queued against it");
         }
         self.inner
             .db
             .snapshot()
             .queue_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn fail_analytics_job(
@@ -211,7 +195,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .fail_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn mark_analytics_job_stale(
@@ -224,7 +208,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_analytics_job_stale(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn complete_analytics_job(
@@ -237,7 +221,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .record_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn record_analytics_job(
@@ -252,27 +236,19 @@ impl RedDBRuntime {
                 .into_iter()
                 .find(|status| status.name == projection_name)
                 .ok_or_else(|| RedDBError::NotFound(projection_name.to_string()))?;
-            if !status.declared {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is not declared"
-                )));
-            }
-            if !status.operational {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )));
-            }
-            if status.lifecycle_state == "stale" {
-                return Err(RedDBError::Catalog(format!(
-                    "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can complete against it"
-                )));
-            }
+            crate::bail_if!(
+                !status.declared,
+                Catalog,
+                "graph projection '{projection_name}' is not declared"
+            );
+            crate::bail_if!(!status.operational, Catalog, "graph projection '{projection_name}' is declared but not operationally materialized");
+            crate::bail_if!(status.lifecycle_state == "stale", Catalog, "graph projection '{projection_name}' is stale and must be rematerialized before analytics jobs can complete against it");
         }
         self.inner
             .db
             .snapshot()
             .record_analytics_job(kind, projection_name, metadata)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     pub fn resolve_graph_projection(
@@ -295,7 +271,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .enforce_retention_policy()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let result = self.enforce_metrics_raw_retention();
         self.invalidate_result_cache();
         result
@@ -446,7 +422,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .set_index_enabled(name, enabled)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -460,7 +436,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_index_building(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -474,7 +450,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .fail_index(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -488,7 +464,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_index_stale(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -502,7 +478,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .mark_index_ready(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -530,7 +506,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .warmup_index(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+            .map_err(RedDBError::internal)?
             .ok_or_else(|| RedDBError::NotFound(name.to_string()));
         self.refresh_runtime_index_queryability();
         result
@@ -565,7 +541,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .rebuild_index_registry(collection)
-            .map_err(|err| RedDBError::Internal(err.to_string()));
+            .map_err(RedDBError::internal);
         self.refresh_runtime_index_queryability();
         result
     }

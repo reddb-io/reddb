@@ -63,31 +63,27 @@ impl RedDBRuntime {
         let query = query
             .map(|text| text.trim().to_lowercase())
             .filter(|text| !text.is_empty());
-        if vector.is_none() && query.is_none() {
-            return Err(RedDBError::Query(
-                "field 'query' or 'vector' is required for hybrid search".into(),
-            ));
-        }
-        if vector.as_ref().is_some_and(|values| {
-            values.is_empty() || values.iter().any(|value| !value.is_finite())
-        }) {
-            return Err(RedDBError::Query(
-                "hybrid search vector must contain finite values".into(),
-            ));
-        }
+        crate::bail_if!(
+            vector.is_none() && query.is_none(),
+            RedDBError::query("field 'query' or 'vector' is required for hybrid search")
+        );
+        crate::bail_if!(
+            vector.as_ref().is_some_and(|values| {
+                values.is_empty() || values.iter().any(|value| !value.is_finite())
+            }),
+            RedDBError::query("hybrid search vector must contain finite values")
+        );
         let weights = weights.unwrap_or(RuntimeQueryWeights {
             vector: 0.5,
             graph: 0.3,
             filter: 0.2,
         });
-        if [weights.vector, weights.graph, weights.filter]
-            .iter()
-            .any(|weight| !weight.is_finite() || *weight < 0.0)
-        {
-            return Err(RedDBError::Query(
-                "hybrid search weights must be finite and nonnegative".into(),
-            ));
-        }
+        crate::bail_if!(
+            [weights.vector, weights.graph, weights.filter]
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0),
+            RedDBError::query("hybrid search weights must be finite and nonnegative")
+        );
         let filters = filters
             .into_iter()
             .map(runtime_filter_to_dsl)
@@ -126,9 +122,7 @@ impl RedDBRuntime {
             if let Err(error) =
                 self.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, &collection)
             {
-                if explicit_scope {
-                    return Err(error);
-                }
+                crate::bail_if!(explicit_scope, error);
                 continue;
             }
             let Some(manager) = store.get_collection(&collection) else {
@@ -150,9 +144,7 @@ impl RedDBRuntime {
                         let reservation = self
                             .try_reserve_query_buffer_from_sample(bytes)
                             .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "hybrid search exceeds the query memory budget".into(),
-                                )
+                                RedDBError::query("hybrid search exceeds the query memory budget")
                             })?;
                         reservations.push(reservation);
                         rows.push(entity.clone());

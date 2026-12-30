@@ -70,22 +70,19 @@ pub(crate) fn ensure_dev_tls_cert_pair(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match key_path.symlink_metadata() {
         Ok(metadata) => {
-            if !metadata.is_file() {
-                return Err(
-                    format!("TLS key {} must be a regular file", key_path.display()).into(),
-                );
-            }
+            crate::bail_if!(
+                !metadata.is_file(),
+                format!("TLS key {} must be a regular file", key_path.display()).into()
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
 
-                if metadata.permissions().mode() & 0o077 != 0 {
-                    return Err(format!(
+                crate::bail_if!(metadata.permissions().mode() & 0o077 != 0, format!(
                         "TLS key {} is accessible to other users; replace the development certificate and key",
                         key_path.display()
                     )
                     .into());
-                }
             }
             if cert_path.try_exists()? {
                 return Ok(false);
@@ -122,12 +119,8 @@ pub(crate) fn ensure_dev_tls_cert_pair(
 
 pub fn auto_generate_cert(dir: &Path) -> Result<WireTlsConfig, Box<dyn std::error::Error>> {
     let dev_flag = std::env::var("RED_WIRE_TLS_DEV").unwrap_or_default();
-    if !matches!(dev_flag.as_str(), "1" | "true" | "yes" | "on") {
-        return Err(
-            "refusing to auto-generate wire TLS cert: set RED_WIRE_TLS_DEV=1 to opt into self-signed dev certs"
-                .into(),
-        );
-    }
+    crate::bail_if!(!matches!(dev_flag.as_str(), "1" | "true" | "yes" | "on"), "refusing to auto-generate wire TLS cert: set RED_WIRE_TLS_DEV=1 to opt into self-signed dev certs"
+                .into());
 
     let cert_path = dir.join("wire-tls-cert.pem");
     let key_path = dir.join("wire-tls-key.pem");

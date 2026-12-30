@@ -1458,7 +1458,7 @@ mod first_node_tests {
         use crate::auth::{
             policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
         };
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         seed(&rt);
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -1499,7 +1499,7 @@ mod first_node_tests {
             assert_eq!(result.stats.edges_scanned, count as u64);
         }
 
-        let masked = RedDBRuntime::in_memory().unwrap();
+        let masked = RedDBRuntime::mem();
         masked.exec("CREATE TABLE contacts (email TEXT MASKED WITH EMAIL)");
         with_snapshot_bundle(
             &SnapshotBundle {

@@ -91,9 +91,10 @@ impl RedDBRuntime {
                 .unwrap_or(usize::MAX),
             error: None,
         };
-        if render(&mut writer).is_err() {
-            return Err(writer.error.expect("writer records its first failure"));
-        }
+        crate::bail_if!(
+            render(&mut writer).is_err(),
+            writer.error.expect("writer records its first failure")
+        );
         Ok(match writer.buffer {
             Some(buffer) => bytes::Bytes::from_owner(buffer),
             None => bytes::Bytes::new(),
@@ -162,9 +163,7 @@ impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> QueryBufferWriter<'_, F> {
         let needed = length
             .checked_add(text.len())
             .ok_or(QueryBufferError::ResultLimit)?;
-        if needed > self.limit {
-            return Err(QueryBufferError::ResultLimit);
-        }
+        crate::bail_if!(needed > self.limit, QueryBufferError::ResultLimit);
         if needed > 0 {
             self.grow(needed)?;
             self.buffer
@@ -185,18 +184,14 @@ struct JsonByteCount {
 impl fmt::Write for JsonByteCount {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.length = self.length.checked_add(text.len()).ok_or(fmt::Error)?;
-        if self.length > self.limit {
-            return Err(fmt::Error);
-        }
+        crate::bail_if!(self.length > self.limit, fmt::Error);
         Ok(())
     }
 }
 
 impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> fmt::Write for QueryBufferWriter<'_, F> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if self.error.is_some() {
-            return Err(fmt::Error);
-        }
+        crate::bail_if!(self.error.is_some(), fmt::Error);
         self.append(text).map_err(|error| {
             self.error = Some(error);
             fmt::Error

@@ -131,8 +131,8 @@ impl RedDBRuntime {
             "description": contract.description,
             "columns": columns,
         });
-        let schema_json = crate::serde_json::to_string(&schema)
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()))?;
+        let schema_json =
+            crate::serde_json::to_string(&schema).map_err(crate::RedDBError::internal)?;
         if schema_json.len() > 32 * 1024 {
             tracing::warn!(
                 collection,
@@ -161,9 +161,7 @@ impl RedDBRuntime {
             None,
         )?;
         let value: crate::serde_json::Value = crate::serde_json::from_str(&response.output_text)
-            .map_err(|error| {
-                crate::RedDBError::Internal(format!("invalid description response: {error}"))
-            })?;
+            .map_err(|error| crate::err!(Internal, "invalid description response: {error}"))?;
         let description = value
             .get("collection")
             .and_then(crate::serde_json::Value::as_str)
@@ -194,7 +192,7 @@ impl RedDBRuntime {
                 description,
                 &suggested_columns,
             )
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()))?
+            .map_err(crate::RedDBError::internal)?
         {
             self.invalidate_result_cache();
             self.schema_vocabulary_sync_descriptions(collection);
@@ -218,7 +216,7 @@ mod tests {
 
     #[test]
     fn rollback_discards_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime
             .inner
             .db
@@ -247,7 +245,7 @@ mod tests {
 
     #[test]
     fn commit_releases_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime
             .inner
             .db
@@ -322,7 +320,7 @@ mod tests {
             panic!();
         });
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec(
             "CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')",
         );
@@ -344,7 +342,7 @@ mod tests {
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.schema_vocabulary_apply(
             super::super::schema_vocabulary::DdlEvent::AlterCollection {
-                collection: "contacts_for_ai".to_string(),
+                collection: "contacts_for_ai".into(),
                 columns: vec!["email".to_string(), "amount".to_string()],
                 type_tags: Vec::new(),
                 description: None,

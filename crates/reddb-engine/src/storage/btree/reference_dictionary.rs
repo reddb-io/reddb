@@ -10,18 +10,17 @@ fn corrupt() -> BTreeError {
 
 fn entry(page: &Page, at: usize) -> BTreeResult<(usize, &[u8])> {
     let head = (page.right_child() & 0xffff) as usize;
-    if head == 0 || at < head || at < leaf_cells_start(page) || at < leaf_slots_end(page) {
-        return Err(corrupt());
-    }
+    crate::bail_if!(
+        head == 0 || at < head || at < leaf_cells_start(page) || at < leaf_slots_end(page),
+        corrupt()
+    );
     let bytes = page.as_bytes().get(at..).ok_or_else(corrupt)?;
     let [low, high, vocabulary @ ..] = bytes else {
         return Err(corrupt());
     };
     let next = usize::from(u16::from_le_bytes([*low, *high]));
     let names = leaf_vocabulary(vocabulary).ok_or_else(corrupt)?;
-    if next != 0 && next < at + 2 + names.len() {
-        return Err(corrupt());
-    }
+    crate::bail_if!(next != 0 && next < at + 2 + names.len(), corrupt());
     Ok((next, names))
 }
 
@@ -129,9 +128,7 @@ pub(super) fn pack<'a>(
         at
     } else {
         let used = names.len() + 2;
-        if leaf_free_bytes(page) < used {
-            return Err(corrupt());
-        }
+        crate::bail_if!(leaf_free_bytes(page) < used, corrupt());
         let at = leaf_cells_start(page) - used;
         let prev = page.right_child() as u16;
         let bytes = page.as_bytes_mut();
@@ -177,13 +174,14 @@ pub(super) fn expand(
     let at = u16::from_le_bytes([offset[0], offset[1]]);
     let (_, names) = entry(page, usize::from(at))?;
     let size = usize::from(include_flag) + 4 + names.len() + value.len() - 3;
-    if size > limit {
-        return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+    crate::bail_if!(
+        size > limit,
+        value_layout::ValueLayoutError::ReadLimitExceeded {
             required_bytes: size,
             limit_bytes: limit,
         }
-        .into());
-    }
+        .into()
+    );
     let mut out = Vec::with_capacity(size);
     if include_flag {
         out.push(0);
@@ -203,13 +201,14 @@ pub(super) fn borrowed_parts<'a>(
     let at = u16::from_le_bytes([offset[0], offset[1]]);
     let (_, names) = entry(page, usize::from(at))?;
     let size = 4 + names.len() + value.len() - 3;
-    if size > limit {
-        return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+    crate::bail_if!(
+        size > limit,
+        value_layout::ValueLayoutError::ReadLimitExceeded {
             required_bytes: size,
             limit_bytes: limit,
         }
-        .into());
-    }
+        .into()
+    );
     Ok((names, &value[3..]))
 }
 

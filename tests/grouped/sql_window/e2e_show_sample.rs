@@ -3,7 +3,7 @@ use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::RedDBRuntime;
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn seed_users(rt: &RedDBRuntime) {

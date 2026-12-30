@@ -144,16 +144,14 @@ pub fn decode_append_only_segment_with_limit(
     bytes: &[u8],
     max_uncompressed_bytes: usize,
 ) -> RdbFileResult<AppendOnlySegment> {
-    if bytes.len() < FIXED_HEADER_LEN {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment frame too short".into(),
-        ));
-    }
-    if &bytes[..8] != MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid append-only segment magic".into(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() < FIXED_HEADER_LEN,
+        RdbFileError::InvalidOperation("append-only segment frame too short".into(),)
+    );
+    crate::bail_if!(
+        &bytes[..8] != MAGIC,
+        RdbFileError::InvalidOperation("invalid append-only segment magic".into(),)
+    );
     let header_len = read_u32(bytes, 8)? as usize;
     let body_len = read_u64(bytes, 12)? as usize;
     let header_crc = read_u32(bytes, 20)?;
@@ -165,45 +163,42 @@ pub fn decode_append_only_segment_with_limit(
     let end = body_start.checked_add(body_len).ok_or_else(|| {
         RdbFileError::InvalidOperation("append-only segment size overflow".into())
     })?;
-    if bytes.len() != end {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment frame length mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() != end,
+        RdbFileError::InvalidOperation("append-only segment frame length mismatch".into(),)
+    );
     let header_bytes = &bytes[header_start..body_start];
     let body = &bytes[body_start..end];
-    if crc32(header_bytes) != header_crc {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment header checksum mismatch".into(),
-        ));
-    }
-    if crc32(body) != body_crc {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment body checksum mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        crc32(header_bytes) != header_crc,
+        RdbFileError::InvalidOperation("append-only segment header checksum mismatch".into(),)
+    );
+    crate::bail_if!(
+        crc32(body) != body_crc,
+        RdbFileError::InvalidOperation("append-only segment body checksum mismatch".into(),)
+    );
     let header: SegmentHeader = serde_json::from_slice(header_bytes).map_err(invalid_operation)?;
-    if header.uncompressed_len > max_uncompressed_bytes as u64 {
-        return Err(RdbFileError::InvalidOperation(
+    crate::bail_if!(
+        header.uncompressed_len > max_uncompressed_bytes as u64,
+        RdbFileError::InvalidOperation(
             "append-only segment exceeds uncompressed read limit".into(),
-        ));
-    }
-    if header.version != APPEND_ONLY_SEGMENT_VERSION {
-        return Err(RdbFileError::InvalidOperation(format!(
+        )
+    );
+    crate::bail_if!(
+        header.version != APPEND_ONLY_SEGMENT_VERSION,
+        RdbFileError::InvalidOperation(format!(
             "unsupported append-only segment version: {}",
             header.version
-        )));
-    }
-    if header.chunk_size != APPEND_ONLY_SEGMENT_CHUNK_BYTES {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment chunk size mismatch".into(),
-        ));
-    }
-    if header.chunk_checksums != chunk_checksums(body) {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment chunk checksum mismatch".into(),
-        ));
-    }
+        ))
+    );
+    crate::bail_if!(
+        header.chunk_size != APPEND_ONLY_SEGMENT_CHUNK_BYTES,
+        RdbFileError::InvalidOperation("append-only segment chunk size mismatch".into(),)
+    );
+    crate::bail_if!(
+        header.chunk_checksums != chunk_checksums(body),
+        RdbFileError::InvalidOperation("append-only segment chunk checksum mismatch".into(),)
+    );
 
     let plain = match header.codec {
         AppendOnlySegmentCodec::Zstd => {
@@ -214,17 +209,15 @@ pub fn decode_append_only_segment_with_limit(
         }
         AppendOnlySegmentCodec::None => body.to_vec(),
     };
-    if plain.len() as u64 != header.uncompressed_len {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment plain length mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        plain.len() as u64 != header.uncompressed_len,
+        RdbFileError::InvalidOperation("append-only segment plain length mismatch".into(),)
+    );
     let row_json: Vec<RowJson> = serde_json::from_slice(&plain).map_err(invalid_operation)?;
-    if row_json.len() as u64 != header.row_count {
-        return Err(RdbFileError::InvalidOperation(
-            "append-only segment row count mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        row_json.len() as u64 != header.row_count,
+        RdbFileError::InvalidOperation("append-only segment row count mismatch".into(),)
+    );
     let rows = row_json
         .into_iter()
         .map(|row| {

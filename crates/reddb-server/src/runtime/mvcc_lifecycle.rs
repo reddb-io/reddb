@@ -50,11 +50,10 @@ impl RedDBRuntime {
         };
         state.ensure_populated(&db.store(), collection)?;
         TURBO_BATCH.with(|slot| {
-            if slot.borrow().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
-                return Err(RedDBError::InvalidOperation(
-                    "a Turbo batch cannot start inside another WAL capture".into(),
-                ));
-            }
+            crate::bail_if!(
+                slot.borrow().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
+                RedDBError::invalid_op("a Turbo batch cannot start inside another WAL capture")
+            );
             slot.replace(Some(TurboBatch {
                 owner: (Arc::as_ptr(&self.inner) as usize, current_connection_id()),
                 state,
@@ -311,30 +310,29 @@ impl DeferredUpdates {
             for pending in slot.borrow().as_ref().expect("update WAL scope") {
                 let store = pending.runtime.db().store();
                 let Some(manager) = store.get_collection(&pending.collection) else {
-                    return Err(RedDBError::Internal(
-                        "updated collection disappeared".into(),
-                    ));
+                    return Err(RedDBError::internal("updated collection disappeared"));
                 };
                 let epoch = manager
                     .try_get(pending.new_id, usize::MAX)?
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
                 let old_owned = manager
                     .try_get(pending.old_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .is_some_and(|old| {
                         epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == pending.update.xid
                     });
                 let new_owned = manager
                     .try_get(pending.new_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .is_some_and(|new| new.xmin == pending.update.xid);
-                if !old_owned || !new_owned {
-                    return Err(RedDBRuntime::conflict_error(
+                crate::bail_if!(
+                    !old_owned || !new_owned,
+                    RedDBRuntime::conflict_error(
                         &pending.collection,
                         pending.old_id,
                         pending.update.xid,
-                    ));
-                }
+                    )
+                );
             }
             Ok(())
         })
@@ -491,14 +489,12 @@ impl RedDBRuntime {
     ) -> RedDBResult<EntityId> {
         let store = self.db().store();
         let epoch = self.vcs_writer_epoch(collection)?.ok_or_else(|| {
-            RedDBError::InvalidOperation("state version requires a versioned collection".into())
+            RedDBError::invalid_op("state version requires a versioned collection")
         })?;
         let xid = self
             .write_xid(collection)
             .or_else(|| self.graph_insert_xid())
-            .ok_or_else(|| {
-                RedDBError::InvalidOperation("state version requires a WAL writer".into())
-            })?;
+            .ok_or_else(|| RedDBError::invalid_op("state version requires a WAL writer"))?;
         entity.id = store.next_entity_id();
         entity.set_xmin(xid);
         entity.set_xmax(0);
@@ -572,8 +568,8 @@ impl RedDBRuntime {
                 {
                     return f();
                 }
-                return Err(RedDBError::InvalidOperation(
-                    "versioned entity insertion cannot join an unrelated WAL capture".to_string(),
+                return Err(RedDBError::invalid_op(
+                    "versioned entity insertion cannot join an unrelated WAL capture",
                 ));
             }
             return self.with_deferred_store_wal_if_transaction(f);
@@ -582,13 +578,13 @@ impl RedDBRuntime {
             return f();
         }
         if UnifiedStore::deferred_store_wal_capture_active() {
-            if DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
-                || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some())
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "versioned entity insertion cannot join an unrelated WAL capture".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some((identity, connection_id, false))
+                    || GRAPH_INSERT_WRITER.with(|slot| slot.get().is_some()),
+                RedDBError::invalid_op(
+                    "versioned entity insertion cannot join an unrelated WAL capture"
+                )
+            );
             let writer = GraphInsertWriter::begin(self);
             let result = f();
             writer.keep_for_commit();
@@ -675,7 +671,7 @@ impl RedDBRuntime {
                 {
                     pending = store
                         .enqueue_deferred_store_wal_actions(actions)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                     if pending.is_none() {
                         writer.commit();
                     }
@@ -706,7 +702,7 @@ impl RedDBRuntime {
                     });
                     append
                         .complete_document_insert(|| writer.commit())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
                 Ok(())
             });
@@ -918,11 +914,10 @@ impl RedDBRuntime {
             ..
         } = capture.finish();
         drop(actions.take_inserted());
-        if graph_writer.is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "autocommit graph writer cannot join a transaction WAL capture".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            graph_writer.is_some(),
+            RedDBError::invalid_op("autocommit graph writer cannot join a transaction WAL capture")
+        );
         self.flush_deferred_cache_invalidation();
         match result {
             Ok(value) => {
@@ -1256,9 +1251,10 @@ impl RedDBRuntime {
         logical_id: crate::storage::EntityId,
         xmax: u64,
     ) -> RedDBResult<()> {
-        if xmax != 0 && !self.snapshot_manager().is_aborted(xmax) {
-            return Err(Self::conflict_error(collection, logical_id, xmax));
-        }
+        crate::bail_if!(
+            xmax != 0 && !self.snapshot_manager().is_aborted(xmax),
+            Self::conflict_error(collection, logical_id, xmax)
+        );
         Ok(())
     }
 
@@ -1267,10 +1263,8 @@ impl RedDBRuntime {
         logical_id: crate::storage::unified::entity::EntityId,
         xid: crate::storage::transaction::snapshot::Xid,
     ) -> RedDBError {
-        RedDBError::Query(format!(
-            "serialization conflict: table row {collection}/{} was modified by concurrent transaction {xid}",
-            logical_id.raw()
-        ))
+        crate::err!(Query, "serialization conflict: table row {collection}/{} was modified by concurrent transaction {xid}",
+            logical_id.raw())
     }
 
     fn closed_in_table_since(
@@ -1340,9 +1334,10 @@ impl RedDBRuntime {
                 .replaced_another
                 .then_some(row.replaced.made_by);
             for xid in maker.into_iter().chain([row.previous_xmax]) {
-                if self.xid_conflicts_with_snapshot(xid, snapshot, own_xids) {
-                    return Err(Self::conflict_error(collection, row.replaced.row, xid));
-                }
+                crate::bail_if!(
+                    self.xid_conflicts_with_snapshot(xid, snapshot, own_xids),
+                    Self::conflict_error(collection, row.replaced.row, xid)
+                );
             }
         }
 
@@ -1394,18 +1389,17 @@ impl RedDBRuntime {
                         continue
                     }
                     None => {
-                        return Err(RedDBError::Query(format!(
-                            "serialization conflict: table row {collection}/{} was removed by another client",
-                            row.replaced.row.raw()
-                        )))
+                        crate::bail!(Query, "serialization conflict: table row {collection}/{} was removed by another client",
+                            row.replaced.row.raw())
                     }
                 },
             };
             let mut seen = HashSet::new();
             loop {
-                if self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
-                    return Err(Self::conflict_error(collection, row.replaced.row, xmax));
-                }
+                crate::bail_if!(
+                    self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids),
+                    Self::conflict_error(collection, row.replaced.row, xmax)
+                );
                 if xmax == 0 || own_xids.contains(&xmax) || self.xid_is_committed(xmax) {
                     break;
                 }
@@ -1521,7 +1515,7 @@ impl RedDBRuntime {
             .filter(|_| serializable)
             .map(|row| (row.collection.clone(), row.replaced.row))
             .collect();
-        if serializable
+        crate::bail_if!(serializable
             && self
                 .inner
                 .transaction_state
@@ -1529,12 +1523,7 @@ impl RedDBRuntime {
                 .serializable_commit_would_be_dangerous(
                     *own_xids.iter().min().unwrap_or(&0),
                     &serializable_write_set,
-                )
-        {
-            return Err(RedDBError::Query(
-                "serialization conflict: serializable transaction would complete rw-antidependency dangerous structure".to_string(),
-            ));
-        }
+                ), RedDBError::query("serialization conflict: serializable transaction would complete rw-antidependency dangerous structure"));
 
         Ok(())
     }
@@ -1609,12 +1598,8 @@ impl RedDBRuntime {
             };
             for key in keys {
                 for (row, _) in rows.try_visible_key_entities(key, &view)? {
-                    if self.xid_conflicts_with_snapshot(row.xmin, snapshot, own_xids) {
-                        return Err(RedDBError::Query(format!(
-                            "serialization conflict: key {collection}.{key} was modified by concurrent transaction {}",
-                            row.xmin
-                        )));
-                    }
+                    crate::bail_if!(self.xid_conflicts_with_snapshot(row.xmin, snapshot, own_xids), Query, "serialization conflict: key {collection}.{key} was modified by concurrent transaction {}",
+                            row.xmin);
                 }
             }
         }
@@ -1636,10 +1621,8 @@ impl RedDBRuntime {
                 &pushed.name(),
             );
             if let Some(xid) = other {
-                return Err(RedDBError::Query(format!(
-                    "serialization conflict: queue dedup key {}/{} was modified by concurrent transaction {xid}",
-                    pushed.queue, pushed.key
-                )));
+                crate::bail!(Query, "serialization conflict: queue dedup key {}/{} was modified by concurrent transaction {xid}",
+                    pushed.queue, pushed.key);
             }
         }
         Ok(())
@@ -1820,9 +1803,7 @@ impl RedDBRuntime {
                     } else {
                         old.set_xmax(closed_by);
                     }
-                    manager
-                        .update(old.clone())
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    manager.update(old.clone()).map_err(RedDBError::internal)?;
                     store.context_index().index_entity(collection, &old);
                     super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
                 }
@@ -1849,7 +1830,7 @@ impl RedDBRuntime {
         );
         store
             .delete_batch(collection, &[new_id])
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             collection,
@@ -2444,7 +2425,7 @@ mod b109a_document_mvcc_tests {
         let api_out = {
             let _g = ConnGuard::enter(10);
             rt.create_document(CreateDocumentInput {
-                collection: "b109_docs".to_string(),
+                collection: "b109_docs".into(),
                 body: crate::json!({"doc_id": api_id, "score": 9996}),
                 ..Default::default()
             })

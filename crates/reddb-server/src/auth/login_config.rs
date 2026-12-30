@@ -336,11 +336,9 @@ pub(crate) fn asks_for_login(key: &str, value: &str) -> bool {
 }
 
 pub fn validate(key: &str, value: &Value) -> Result<(), String> {
-    if value_text(value).is_some_and(|text| asks_for_login(key, &text)) {
-        return Err(format!(
+    crate::bail_if!(value_text(value).is_some_and(|text| asks_for_login(key, &text)), format!(
             "`{key}` can't require a login; start the server with `--require-auth` (with a vault: `--vault --require-auth`)"
         ));
-    }
     let Some(setting) = setting(key) else {
         return Ok(());
     };

@@ -36,9 +36,8 @@ pub(crate) fn handle_query_or_moved(
     runtime: &RedDBRuntime,
     payload: &[u8],
 ) -> Result<LegacyQueryResponse, reddb_wire::MovedRedirect> {
-    let sql = match std::str::from_utf8(payload) {
-        Ok(s) => s,
-        Err(_) => return Ok(make_error(b"invalid UTF-8 in query").into()),
+    let Ok(sql) = std::str::from_utf8(payload) else {
+        return Ok(make_error(b"invalid UTF-8 in query").into());
     };
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(resp) = super::query_direct::try_handle_query_binary_direct(runtime, sql) {
@@ -680,9 +679,8 @@ fn handle_fetch(
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
 
-    let state = match cursors.get_mut(&request.cursor_id) {
-        Some(s) => s,
-        None => return make_error(b"unknown cursor_id"),
+    let Some(state) = cursors.get_mut(&request.cursor_id) else {
+        return make_error(b"unknown cursor_id");
     };
 
     let remaining = state.records.len().saturating_sub(state.pos);
@@ -773,7 +771,7 @@ mod tests {
     }
 
     fn create_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn create_primary_runtime(data_path: &std::path::Path) -> RedDBRuntime {
@@ -1762,7 +1760,7 @@ mod tests {
 
     fn with_test_session(flush_rows: usize, flush_bytes: usize) -> Option<BulkStreamSession> {
         Some(BulkStreamSession {
-            collection: "target".to_string(),
+            collection: "target".into(),
             schema: std::sync::Arc::new(vec!["id".to_string(), "name".to_string()]),
             pending: Vec::new(),
             pending_bytes: 0,
@@ -1919,11 +1917,7 @@ mod tests {
             handle_stream_commit(&runtime, &mut session)
         });
         assert!(decode_error_message(&response).contains("cannot insert"));
-        assert!(runtime
-            .exec("SELECT id FROM target")
-            .result
-            .records
-            .is_empty());
+        assert!(runtime.rows("SELECT id FROM target").is_empty());
     }
 
     fn build_user_payload(

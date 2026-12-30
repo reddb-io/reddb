@@ -354,12 +354,13 @@ pub fn validate(indices: &[usize], param_count: usize) -> Result<(), UserParamEr
         None => 0,
     };
 
-    if expected != param_count {
-        return Err(UserParamError::Arity {
+    crate::bail_if!(
+        expected != param_count,
+        UserParamError::Arity {
             expected,
             got: param_count,
-        });
-    }
+        }
+    );
 
     if let Some(max) = max_used {
         let mut seen = vec![false; max + 1];
@@ -367,12 +368,13 @@ pub fn validate(indices: &[usize], param_count: usize) -> Result<(), UserParamEr
             seen[i] = true;
         }
         for (i, used) in seen.iter().enumerate() {
-            if !used {
-                return Err(UserParamError::Gap {
+            crate::bail_if!(
+                !used,
+                UserParamError::Gap {
                     missing: i + 1,
                     max: max + 1,
-                });
-            }
+                }
+            );
         }
     }
 
@@ -400,9 +402,7 @@ pub fn bind_with_vectors(
     let mut bound = bind_validated_parameters(expr, params, ordinary)?;
     let mut searches = vectors.searches().iter();
     fill_searches(&mut bound, &mut searches, params)?;
-    if searches.next().is_some() {
-        return Err(UserParamError::UnsupportedShape);
-    }
+    crate::bail_if!(searches.next().is_some(), UserParamError::UnsupportedShape);
     Ok(bound)
 }
 
@@ -1326,9 +1326,7 @@ fn fill_vector_parameters(
     if let Some(filter) = &mut bound.filter {
         bind_filter_parameters(filter, &mut 0, &mut remaining, params)?;
     }
-    if !remaining.is_empty() {
-        return Err(UserParamError::UnsupportedShape);
-    }
+    crate::bail_if!(!remaining.is_empty(), UserParamError::UnsupportedShape);
     Ok(())
 }
 

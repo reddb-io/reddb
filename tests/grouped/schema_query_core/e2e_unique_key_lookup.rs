@@ -78,9 +78,6 @@ fn unique_composite_keys_preserve_savepoints_and_reopen() {
         .is_err());
     runtime.exec("DELETE FROM accounts WHERE id=2");
     runtime.exec("INSERT INTO accounts (id,email,org,code) VALUES (3,'two',2,'a')");
-    assert_eq!(
-        runtime.exec("SELECT * FROM accounts").result.records.len(),
-        2
-    );
+    assert_eq!(runtime.rows("SELECT * FROM accounts").len(), 2);
     clear_current_connection_id();
 }

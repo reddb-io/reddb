@@ -162,7 +162,7 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
         let default = format!("ALTER TABLE t ADD COLUMN {name}_7 INT NOT NULL DEFAULT 7");
         run(&runtime, &default);
         let sql = format!("SELECT id FROM t WHERE {name}_7 = 7");
-        let rows = runtime.execute_query(&sql).expect("").result.records;
+        let rows = runtime.rows(&sql);
         assert_eq!(rows.len(), 2);
     }
     run(&runtime, "DELETE FROM t");
@@ -190,7 +190,7 @@ fn a_column_that_already_is_not_null_stays() {
     before_the_change(|| run(&runtime, SET));
     run(&runtime, SET);
     run(&runtime, "ALTER TABLE t ADD COLUMN m INT");
-    let rows = runtime.execute_query("SELECT id FROM t").expect("");
+    let rows = runtime.exec("SELECT id FROM t");
     assert_eq!(rows.result.records.len(), 1);
     run(&runtime, DROP);
     let error = refusal(&runtime, SET);

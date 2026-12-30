@@ -85,17 +85,19 @@ impl ScramClientHandshake {
         client_nonce: impl Into<String>,
     ) -> Result<Self, ScramClientError> {
         let username = username.into();
-        if username.is_empty() || username.contains([',', '=']) {
-            return Err(ScramClientError::Protocol(
+        crate::bail_if!(
+            username.is_empty() || username.contains([',', '=']),
+            ScramClientError::Protocol(
                 "SCRAM username must be non-empty and contain neither ',' nor '='".to_string(),
-            ));
-        }
+            )
+        );
         let client_nonce = client_nonce.into();
-        if client_nonce.is_empty() || client_nonce.contains(',') {
-            return Err(ScramClientError::Protocol(
+        crate::bail_if!(
+            client_nonce.is_empty() || client_nonce.contains(','),
+            ScramClientError::Protocol(
                 "SCRAM client nonce must be non-empty and contain no ','".to_string(),
-            ));
-        }
+            )
+        );
         Ok(Self {
             state: ScramClientState::Ready {
                 username,
@@ -156,14 +158,13 @@ impl ScramClientHandshake {
         client_nonce: String,
         client_first_bare: String,
     ) -> Result<ScramClientOutput, ScramClientError> {
-        if kind == MessageKind::AuthFail {
-            return Err(auth_refused(payload));
-        }
-        if kind != MessageKind::AuthRequest {
-            return Err(ScramClientError::Protocol(format!(
+        crate::bail_if!(kind == MessageKind::AuthFail, auth_refused(payload));
+        crate::bail_if!(
+            kind != MessageKind::AuthRequest,
+            ScramClientError::Protocol(format!(
                 "expected AuthRequest(server-first-message), got {kind:?}"
-            )));
-        }
+            ))
+        );
         let server_first = std::str::from_utf8(payload).map_err(|_| {
             ScramClientError::Protocol("SCRAM server-first is not UTF-8".to_string())
         })?;
@@ -188,14 +189,11 @@ impl ScramClientHandshake {
         payload: &[u8],
         expected_server_signature: &[u8; 32],
     ) -> Result<ScramClientOutput, ScramClientError> {
-        if kind == MessageKind::AuthFail {
-            return Err(auth_refused(payload));
-        }
-        if kind != MessageKind::AuthOk {
-            return Err(ScramClientError::Protocol(format!(
-                "expected AuthOk/AuthFail, got {kind:?}"
-            )));
-        }
+        crate::bail_if!(kind == MessageKind::AuthFail, auth_refused(payload));
+        crate::bail_if!(
+            kind != MessageKind::AuthOk,
+            ScramClientError::Protocol(format!("expected AuthOk/AuthFail, got {kind:?}"))
+        );
         let auth_ok = AuthOk::from_payload(payload)
             .map_err(|error| ScramClientError::Protocol(format!("decode SCRAM AuthOk: {error}")))?;
         let encoded_signature = auth_ok.server_signature.as_deref().ok_or_else(|| {
@@ -206,11 +204,10 @@ impl ScramClientHandshake {
                 "SCRAM AuthOk server signature is not valid base64".to_string(),
             )
         })?;
-        if !constant_time_eq(expected_server_signature, &presented_signature) {
-            return Err(ScramClientError::Protocol(
-                "SCRAM server signature did not verify".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            !constant_time_eq(expected_server_signature, &presented_signature),
+            ScramClientError::Protocol("SCRAM server signature did not verify".to_string(),)
+        );
         Ok(ScramClientOutput::Authenticated(auth_ok))
     }
 }
@@ -235,21 +232,19 @@ fn parse_server_first(
     let combined_nonce = combined_nonce.ok_or_else(|| {
         ScramClientError::Protocol("SCRAM server-first omitted r=<nonce>".to_string())
     })?;
-    if !combined_nonce.starts_with(client_nonce) || combined_nonce == client_nonce {
-        return Err(ScramClientError::Protocol(
-            "server nonce does not extend client nonce".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        !combined_nonce.starts_with(client_nonce) || combined_nonce == client_nonce,
+        ScramClientError::Protocol("server nonce does not extend client nonce".to_string(),)
+    );
     let encoded_salt = encoded_salt.ok_or_else(|| {
         ScramClientError::Protocol("SCRAM server-first omitted s=<salt>".to_string())
     })?;
     let salt = base64_std_decode(encoded_salt)
         .ok_or_else(|| ScramClientError::Protocol("server salt is not valid base64".to_string()))?;
-    if salt.is_empty() {
-        return Err(ScramClientError::Protocol(
-            "server salt is empty".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        salt.is_empty(),
+        ScramClientError::Protocol("server salt is empty".to_string(),)
+    );
     let iterations = iterations
         .ok_or_else(|| {
             ScramClientError::Protocol("SCRAM server-first omitted i=<iterations>".to_string())
@@ -258,11 +253,12 @@ fn parse_server_first(
         .map_err(|_| {
             ScramClientError::Protocol("SCRAM iteration count is not an integer".to_string())
         })?;
-    if iterations < MIN_ITER {
-        return Err(ScramClientError::Protocol(format!(
+    crate::bail_if!(
+        iterations < MIN_ITER,
+        ScramClientError::Protocol(format!(
             "SCRAM iteration count {iterations} is below minimum {MIN_ITER}"
-        )));
-    }
+        ))
+    );
     Ok((combined_nonce.to_string(), salt, iterations))
 }
 
@@ -271,11 +267,10 @@ fn set_once<'a>(
     value: &'a str,
     name: &str,
 ) -> Result<(), ScramClientError> {
-    if destination.replace(value).is_some() {
-        return Err(ScramClientError::Protocol(format!(
-            "SCRAM server-first repeated {name}= field"
-        )));
-    }
+    crate::bail_if!(
+        destination.replace(value).is_some(),
+        ScramClientError::Protocol(format!("SCRAM server-first repeated {name}= field"))
+    );
     Ok(())
 }
 
@@ -396,12 +391,12 @@ impl ScramServerHandshake {
             (_, ScramServerInput::ClientMessage { correlation_id, .. }) => {
                 ScramServerOutput::Failed {
                     correlation_id,
-                    reason: "unexpected SCRAM client message".to_string(),
+                    reason: "unexpected SCRAM client message".into(),
                 }
             }
             (_, ScramServerInput::Verifier(_)) => ScramServerOutput::Failed {
                 correlation_id: 0,
-                reason: "unexpected SCRAM verifier".to_string(),
+                reason: "unexpected SCRAM verifier".into(),
             },
         }
     }

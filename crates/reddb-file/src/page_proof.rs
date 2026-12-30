@@ -34,15 +34,15 @@ fn invalid_catalog() -> crate::RdbFileError {
 fn validate_catalog(proofs: &CatalogProofs) -> crate::RdbFileResult<()> {
     let mut nodes = std::collections::BTreeSet::new();
     for (&data, proof) in proofs {
-        if data == 0
-            || proof.reference.page_id == 0
-            || proof.reference.digest == [0; 32]
-            || proof.generation == 0
-            || proofs.contains_key(&proof.reference.page_id)
-            || !nodes.insert(proof.reference.page_id)
-        {
-            return Err(invalid_catalog());
-        }
+        crate::bail_if!(
+            data == 0
+                || proof.reference.page_id == 0
+                || proof.reference.digest == [0; 32]
+                || proof.generation == 0
+                || proofs.contains_key(&proof.reference.page_id)
+                || !nodes.insert(proof.reference.page_id),
+            invalid_catalog()
+        );
     }
     Ok(())
 }
@@ -73,23 +73,20 @@ pub fn decode_catalog(
     let header = data
         .get(*position..position.saturating_add(12))
         .ok_or_else(invalid_catalog)?;
-    if header[4..8] != 1_u32.to_le_bytes() {
-        return Err(invalid_catalog());
-    }
+    crate::bail_if!(header[4..8] != 1_u32.to_le_bytes(), invalid_catalog());
     let count = u32::from_le_bytes(header[8..12].try_into().expect("proof count"));
     *position += 12;
-    if u64::from(count) > (data.len().saturating_sub(*position) / CATALOG_ENTRY_BYTES) as u64 {
-        return Err(invalid_catalog());
-    }
+    crate::bail_if!(
+        u64::from(count) > (data.len().saturating_sub(*position) / CATALOG_ENTRY_BYTES) as u64,
+        invalid_catalog()
+    );
     let mut proofs = CatalogProofs::new();
     let mut previous = 0;
     for _ in 0..count {
         let entry = &data[*position..*position + CATALOG_ENTRY_BYTES];
         *position += CATALOG_ENTRY_BYTES;
         let root = u32::from_le_bytes(entry[..4].try_into().expect("data root"));
-        if root <= previous {
-            return Err(invalid_catalog());
-        }
+        crate::bail_if!(root <= previous, invalid_catalog());
         previous = root;
         proofs.insert(
             root,

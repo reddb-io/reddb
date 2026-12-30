@@ -73,9 +73,7 @@ pub fn decode_moved_redirect(bytes: &[u8]) -> Result<MovedRedirect, MovedRedirec
         .as_object()
         .ok_or(MovedRedirectError::ExpectedObject)?;
     let code = required_str(obj, "code")?;
-    if code != MOVED_CODE {
-        return Err(MovedRedirectError::InvalidField("code"));
-    }
+    crate::bail_if!(code != MOVED_CODE, MovedRedirectError::InvalidField("code"));
     Ok(MovedRedirect {
         slot: optional_u64(obj, "slot")?,
         collection: required_str(obj, "collection")?.to_string(),
@@ -133,12 +131,12 @@ mod tests {
     fn payload() -> MovedRedirect {
         MovedRedirect {
             slot: Some(42),
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             range_id: 7,
-            owner_addr: "node-b:5050".to_string(),
+            owner_addr: "node-b:5050".into(),
             ownership_epoch: 9,
             catalog_version: 11,
-            reason: "transaction".to_string(),
+            reason: "transaction".into(),
         }
     }
 

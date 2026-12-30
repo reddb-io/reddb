@@ -178,10 +178,11 @@ pub(crate) fn persist_descriptor(
     store
         .insert_auto(CATALOG_COLLECTION, entity)
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "persist materialized-view descriptor {}: {err}",
                 descriptor.name
-            ))
+            )
         })?;
     Ok(())
 }
@@ -221,14 +222,13 @@ fn remove_rows(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("scan materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "scan materialized-view descriptors: {err}"))?;
     for id in to_delete {
         store.delete(CATALOG_COLLECTION, id).map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "delete materialized-view descriptor row for {name}: {err}"
-            ))
+            )
         })?;
     }
     Ok(())
@@ -249,9 +249,7 @@ pub(crate) fn load_all(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("load materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "load materialized-view descriptors: {err}"))?;
     Ok(descriptors)
 }
 
@@ -284,9 +282,7 @@ pub(crate) fn definition_saved_at(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("load materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "load materialized-view descriptors: {err}"))?;
     Ok(newest)
 }
 
@@ -308,10 +304,11 @@ pub(crate) fn of_refresh(record: &ChangeRecord) -> RedDBResult<Option<Materializ
     ::serde_json::from_value(view.clone())
         .map(Some)
         .map_err(|error| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "read the definition of materialized view {}: {error}",
                 record.collection
-            ))
+            )
         })
 }
 
@@ -340,10 +337,11 @@ pub(crate) fn follow_descriptor(
     let saved = store
         .insert_auto(CATALOG_COLLECTION, view.to_row_entity())
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "save the definition of materialized view {}: {err}",
                 view.name
-            ))
+            )
         })?;
     remove_rows(store, &view.name, |id, _, _| id != saved)
 }
@@ -380,9 +378,10 @@ pub(crate) fn record_owner_tenant(
             ),
         )
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "record the owner of materialized view {name}: {err}"
-            ))
+            )
         })?;
     Ok(())
 }
@@ -436,7 +435,7 @@ pub(crate) fn view_ownership(
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(format!("scan materialized-view owners: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "scan materialized-view owners: {err}"))?;
     Ok(found)
 }
 

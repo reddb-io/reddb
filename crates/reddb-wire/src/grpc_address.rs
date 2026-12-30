@@ -1,8 +1,6 @@
 pub fn grpc_endpoint(address: &str) -> Result<String, String> {
     let address = address.trim();
-    if address.is_empty() {
-        return Err("the server address is empty".into());
-    }
+    crate::bail_if!(address.is_empty(), "the server address is empty".into());
     let Some((scheme, host)) = address.split_once("://") else {
         return Ok(format!("http://{address}"));
     };

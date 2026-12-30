@@ -275,9 +275,7 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
         let runtime = open(path).expect("");
         if phase == "before" || phase == "after" {
             assert_rows(&runtime, "original", true);
-            runtime
-                .execute_query("UPDATE records SET payload = 'committed' WHERE id = 1")
-                .expect("");
+            runtime.exec("UPDATE records SET payload = 'committed' WHERE id = 1");
             std::env::set_var(
                 if phase == "before" {
                     "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION"
@@ -294,32 +292,22 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
                 format!("cycle-{}", cycle - 1)
             };
             assert_rows(&runtime, &previous, cycle.is_multiple_of(2));
-            runtime
-                .execute_query("INSERT INTO records (id,payload) VALUES (1,'forbidden')")
-                .expect_err("UNIQUE survives migration");
-            runtime
-                .execute_query(&format!(
-                    "UPDATE records SET payload = 'cycle-{cycle}' WHERE id = 1"
-                ))
-                .expect("");
-            runtime
-                .execute_query("INSERT INTO records (id,payload) VALUES (3,'progress')")
-                .expect("");
-            runtime
-                .execute_query("DELETE FROM records WHERE id = 3")
-                .expect("");
+            runtime.exec_err("INSERT INTO records (id,payload) VALUES (1,'forbidden')");
+            runtime.exec(&format!(
+                "UPDATE records SET payload = 'cycle-{cycle}' WHERE id = 1"
+            ));
+            runtime.exec("INSERT INTO records (id,payload) VALUES (3,'progress')");
+            runtime.exec("DELETE FROM records WHERE id = 3");
             if cycle.is_multiple_of(2) {
-                runtime.execute_query("DELETE FROM spills").expect("");
+                runtime.exec("DELETE FROM spills");
             } else {
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO spills (id,payload) VALUES (1,'{}')",
-                        payload()
-                    ))
-                    .expect("");
+                runtime.exec(&format!(
+                    "INSERT INTO spills (id,payload) VALUES (1,'{}')",
+                    payload()
+                ));
             }
-            runtime.execute_query("VACUUM records").expect("");
-            runtime.execute_query("VACUUM spills").expect("");
+            runtime.exec("VACUUM records");
+            runtime.exec("VACUUM spills");
             assert_rows(
                 &runtime,
                 &format!("cycle-{cycle}"),
@@ -337,15 +325,11 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
         seed(&modern);
         {
             let runtime = open(&modern).expect("");
-            runtime
-                .execute_query("CREATE TABLE spills (id INT, payload TEXT)")
-                .expect("");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO spills (id,payload) VALUES (1,'{}')",
-                    payload()
-                ))
-                .expect("");
+            runtime.exec("CREATE TABLE spills (id INT, payload TEXT)");
+            runtime.exec(&format!(
+                "INSERT INTO spills (id,payload) VALUES (1,'{}')",
+                payload()
+            ));
             runtime.graceful_shutdown(false).expect("");
         }
         let legacy = directory.path().join("legacy.rdb");

@@ -119,10 +119,7 @@ impl AllocationCounter {
     }
 
     fn begin(&self) {
-        assert!(
-            !self.enabled.replace(true),
-            "allocation counter cannot be nested"
-        );
+        assert!(!self.enabled.replace(true));
         self.allocs.set(0);
         self.allocated_bytes.set(0);
         self.largest_allocation_bytes.set(0);
@@ -342,7 +339,7 @@ fn measure_segment_key_lookup_hit() -> AllocationCount {
         vec![reddb_types::Value::text("wanted")],
         vec!["key".into()],
     ));
-    segment.insert(entity).expect("keyed row");
+    segment.insert(entity).expect("");
     let (entity, count) =
         measure_allocations(|| segment.find_key_entity("wanted", true, &mut |_| true));
     assert_eq!(entity.map(|entity| entity.id), Some(EntityId::new(1)));
@@ -363,7 +360,7 @@ fn measure_manager_key_lookup_projection_hit() -> AllocationCount {
         vec![Value::text("wanted"), Value::Integer(42)],
         vec!["key".into(), "value".into()],
     ));
-    manager.insert(entity).expect("row");
+    manager.insert(entity).expect("");
     let (value, count) = measure_allocations(|| {
         manager.project_key_entity("wanted", None, false, |entity| {
             let super::unified::EntityData::Row(row) = &entity.data else {
@@ -387,7 +384,7 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
     use crate::runtime::impl_kv::KvAtomicOps;
     use reddb_types::Value;
 
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::mem();
     let ops = KvAtomicOps::new(&runtime);
     for expected in [
         Value::Integer(42),
@@ -405,16 +402,16 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
             None,
             false,
         )
-        .expect("seed");
+        .expect("");
         for _ in 0..3 {
             assert_eq!(
                 ops.get(CollectionModel::KV, "lookup_allocations", "wanted")
-                    .expect("hit"),
+                    .expect(""),
                 Some(expected.clone())
             );
             assert_eq!(
                 ops.get(CollectionModel::KV, "lookup_allocations", "absent")
-                    .expect("miss"),
+                    .expect(""),
                 None
             );
         }
@@ -424,12 +421,9 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
             measure_allocations(|| ops.get(CollectionModel::KV, "lookup_allocations", "absent"));
         let (_, value_count) = measure_allocations(|| expected.clone());
         eprintln!("KV GET allocations: hit={hit_count:?}, miss={miss_count:?}, returned value={value_count:?}");
-        assert_eq!(hit.expect("hit"), Some(expected));
-        assert_eq!(miss.expect("miss"), None);
-        assert_eq!(
-        hit_count.allocs, miss_count.allocs + value_count.allocs,
-        "hits must allocate only their returned value: hit={hit_count:?}, miss={miss_count:?}, value={value_count:?}"
-    );
+        assert_eq!(hit.expect(""), Some(expected));
+        assert_eq!(miss.expect(""), None);
+        assert_eq!(hit_count.allocs, miss_count.allocs + value_count.allocs);
     }
 }
 
@@ -438,7 +432,7 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
     use crate::catalog::CollectionModel;
     use reddb_rql::ast::KvCommand;
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    let runtime = crate::RedDBRuntime::mem();
     runtime.exec("KV PUT projected.item = 'payload'");
     let manager = runtime.db().store().get_collection("projected").expect("");
     let original = manager.query_all(|_| true).pop().expect("");
@@ -538,7 +532,7 @@ fn measure_blob_cache_l1_hit() -> AllocationCount {
 }
 
 fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
-    let tmp = tempfile::tempdir().expect("blob cache l2 tempdir");
+    let tmp = tempfile::tempdir().expect("");
     let cache = BlobCache::open_with_l2(
         BlobCacheConfig::default()
             .with_l1_bytes_max(4 * 1024)
@@ -546,7 +540,7 @@ fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
             .with_max_namespaces(4)
             .with_l2_path(tmp.path().join("cache.rdb")),
     )
-    .expect("blob cache l2");
+    .expect("");
     cache
         .put(
             "sessions",
@@ -557,11 +551,7 @@ fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
         .unwrap();
     assert!(cache.get("sessions", "abc").is_some());
     assert!(cache.get("sessions", "abc").is_some());
-    assert_eq!(
-        cache.stats().entries(),
-        1,
-        "second L2 hit must remain in L1"
-    );
+    assert_eq!(cache.stats().entries(), 1);
 
     let (hit, count) = measure_allocations(|| cache.get("sessions", "abc"));
 
@@ -631,10 +621,7 @@ fn measure_hash_join_probe_key_lookup() -> AllocationCount {
         (hash, join_key_matches(&build_key, &binding, &keys))
     });
 
-    assert!(
-        hit.1,
-        "probe key must match the build key it was derived from"
-    );
+    assert!(hit.1);
     count
 }
 
@@ -879,18 +866,13 @@ fn structural_hot_path_report() {
         "columnar-transpose-move(new),{},-,item-5 after: move via lockstep drain",
         move_count.allocs
     );
-    assert!(
-        move_count.allocs < clone_count.allocs,
-        "columnar transpose move ({}) must allocate less than clone ({})",
-        move_count.allocs,
-        clone_count.allocs
-    );
+    assert!(move_count.allocs < clone_count.allocs);
 }
 
 #[test]
 fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    let runtime = crate::RedDBRuntime::mem();
     runtime.exec("CREATE TABLE estimate_rows (id INT, payload BLOB)");
     for (name, method) in [
         ("estimate_hash", "HASH"),
@@ -916,7 +898,7 @@ fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
 
 #[test]
 fn row_topology_lock_reuse_does_not_allocate() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::mem();
     let indexes = runtime.index_store_ref();
     let warm = indexes.collection_topology_lock("topology_records");
     drop(warm.read());
@@ -925,16 +907,13 @@ fn row_topology_lock_reuse_does_not_allocate() {
         let _guard = lock.read();
         assert!(warm.same_as(&lock));
     });
-    assert_eq!(
-        count.allocs, 0,
-        "warmed row topology must not allocate per batch"
-    );
+    assert_eq!(count.allocs, 0);
     assert_eq!(count.deallocs, 0);
 }
 
 #[test]
 fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    let runtime = crate::RedDBRuntime::mem();
     let db = runtime.db();
     let store = db.store();
     store.create_collection("catalog_payloads").expect("");
@@ -969,21 +948,16 @@ fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
 #[test]
 fn health_observation_does_not_rebuild_artifacts_from_collection_rows() {
     use crate::{RedDBOptions, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let runtime = crate::RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("health.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE health_payloads (value INT)")
-        .expect("table");
+    .expect("");
+    runtime.exec("CREATE TABLE health_payloads (value INT)");
     let db = runtime.db();
-    let manager = db
-        .store()
-        .get_collection("health_payloads")
-        .expect("manager");
+    let manager = db.store().get_collection("health_payloads").expect("");
     let insert = |id: u64| {
         manager
             .insert(UnifiedEntity::table_row(
@@ -992,19 +966,16 @@ fn health_observation_does_not_rebuild_artifacts_from_collection_rows() {
                 id,
                 (0..64).map(reddb_types::Value::Integer).collect(),
             ))
-            .expect("row");
+            .expect("");
     };
     for id in 0..100 {
         insert(id);
     }
-    runtime.checkpoint().expect("published metadata");
+    runtime.checkpoint().expect("");
     let (_, baseline) = measure_allocations(|| db.health());
     for id in 100..2_000 {
         insert(id);
     }
     let (_, measured) = measure_allocations(|| db.health());
-    assert!(
-        measured.allocs <= baseline.allocs + 128,
-        "health observation must not rebuild artifacts from payload rows: {baseline:?} -> {measured:?}"
-    );
+    assert!(measured.allocs <= baseline.allocs + 128);
 }

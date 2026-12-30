@@ -127,7 +127,7 @@ impl RedDBRuntime {
     pub fn flush(&self) -> RedDBResult<()> {
         if let Some(repl) = self.primary_replication() {
             repl.sync_durable_projections()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             repl.flush_dirty_slots();
         }
         let store = self.inner.db.snapshot().store();
@@ -137,7 +137,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .flush_local_only()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let deferred = store.checkpoint_deferred_rows();
         let retired_btrees = btree_checkpoint.publish(&deferred);
         self.index_store_ref().hash.clear_paged_retired(&deferred);
@@ -244,7 +244,7 @@ impl RedDBRuntime {
                 .name("reddb-recovery".into())
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || Self::open_runtime(options, pool_config, resource_limits))
-                .map_err(|error| RedDBError::Internal(format!("start recovery: {error}")))?
+                .map_err(|error| crate::err!(Internal, "start recovery: {error}"))?
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         }
@@ -268,7 +268,7 @@ impl RedDBRuntime {
             options.storage_profile.deploy_profile,
             options.memory_budget_bytes,
         )
-        .map_err(|err| RedDBError::InvalidConfig(err.to_string()))?;
+        .map_err(RedDBError::invalid_config)?;
         crate::storage::memory_budget::log_resolved_once(&memory_budget);
         let memory_shares = crate::utils::hardware_envelope::resolve_boot_memory_shares(
             memory_budget,
@@ -341,17 +341,15 @@ impl RedDBRuntime {
                 (Some(dir), Some(data_path)) => Some(
                     reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
                         .map_err(|err| {
-                        RedDBError::InvalidConfig(format!(
-                            "scratch directory {}: {err}",
-                            dir.display()
-                        ))
+                        crate::err!(InvalidConfig, "scratch directory {}: {err}", dir.display())
                     })?,
                 ),
                 (Some(dir), None) => {
-                    return Err(RedDBError::InvalidConfig(format!(
+                    crate::bail!(
+                        InvalidConfig,
                         "scratch directory {} needs a data path",
                         dir.display()
-                    )))
+                    )
                 }
                 (None, _) => None,
             })
@@ -393,7 +391,7 @@ impl RedDBRuntime {
             "cache.blob.l1_bytes_max",
             cache_l1_default,
         ))
-        .map_err(|_| RedDBError::InvalidConfig("cache.blob.l1_bytes_max is too large".into()))?;
+        .map_err(|_| RedDBError::invalid_config("cache.blob.l1_bytes_max is too large"))?;
         let configured_l2 = boot_cache_u64(
             db.store().as_ref(),
             &env_config_overrides,
@@ -406,26 +404,22 @@ impl RedDBRuntime {
             "cache.blob.max_namespaces",
             u64::try_from(crate::storage::cache::DEFAULT_BLOB_MAX_NAMESPACES).unwrap_or(u64::MAX),
         ))
-        .map_err(|_| RedDBError::InvalidConfig("cache.blob.max_namespaces is too large".into()))?;
-        if configured_namespaces == 0 {
-            return Err(RedDBError::InvalidConfig(
-                "cache.blob.max_namespaces must be greater than zero".into(),
-            ));
-        }
+        .map_err(|_| RedDBError::invalid_config("cache.blob.max_namespaces is too large"))?;
+        crate::bail_if!(
+            configured_namespaces == 0,
+            RedDBError::invalid_config("cache.blob.max_namespaces must be greater than zero")
+        );
         let configured_namespace_bytes = usize::try_from(boot_cache_u64(
             db.store().as_ref(),
             &env_config_overrides,
             "cache.blob.namespace_bytes_max",
             u64::try_from(configured_l1).unwrap_or(u64::MAX),
         ))
-        .map_err(|_| {
-            RedDBError::InvalidConfig("cache.blob.namespace_bytes_max is too large".into())
-        })?;
-        if configured_namespace_bytes == 0 {
-            return Err(RedDBError::InvalidConfig(
-                "cache.blob.namespace_bytes_max must be greater than zero".into(),
-            ));
-        }
+        .map_err(|_| RedDBError::invalid_config("cache.blob.namespace_bytes_max is too large"))?;
+        crate::bail_if!(
+            configured_namespace_bytes == 0,
+            RedDBError::invalid_config("cache.blob.namespace_bytes_max must be greater than zero")
+        );
         let result_blob_cache_config = crate::storage::cache::BlobCacheConfig::default()
             .with_l1_bytes_max(configured_l1.min(cache_l1_share))
             .with_namespace_bytes_max(
@@ -440,9 +434,10 @@ impl RedDBRuntime {
             db.store(),
         )
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "open single-file result Blob Cache failed: {err:?}"
-            ))
+            )
         })?;
         let storage_ready_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -939,7 +934,7 @@ impl RedDBRuntime {
         );
         runtime
             .bootstrap_system_keyed_collections()
-            .map_err(|err| RedDBError::Internal(format!("bootstrap system collections: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "bootstrap system collections: {err}"))?;
         runtime.rehydrate_declared_column_schemas();
         super::control_event_index::prepare(&runtime)?;
         super::queue_storage_index::prepare(&runtime)?;
@@ -960,7 +955,7 @@ impl RedDBRuntime {
         runtime.rehydrate_kv_tags()?;
         runtime
             .load_probabilistic_state()
-            .map_err(|err| RedDBError::Internal(format!("load probabilistic state: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "load probabilistic state: {err}"))?;
         runtime.rehydrate_tenant_tables()?;
         runtime.warn_about_foreign_key_tenancy();
         runtime.rehydrate_primary_key_indexes();
@@ -1285,8 +1280,8 @@ impl RedDBRuntime {
                 kind: EventKind::AuthDisabled,
                 outcome: Outcome::Allowed,
                 action: std::borrow::Cow::Borrowed("auth.disabled"),
-                resource: Some("server".to_string()),
-                reason: Some("--no-auth / --dev".to_string()),
+                resource: Some("server".into()),
+                reason: Some("--no-auth / --dev".into()),
                 matched_policy_id: None,
                 fields: std::collections::HashMap::new(),
             };
@@ -1601,7 +1596,7 @@ impl RedDBRuntime {
                     name,
                     crate::catalog::CollectionModel::TABLE,
                 ))
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             changed = true;
         }
         if changed {
@@ -1609,7 +1604,7 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .persist_metadata()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
@@ -1622,22 +1617,20 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.publish_collection_drop(name)?;
-        store
-            .drop_collection(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        store.drop_collection(name).map_err(RedDBError::internal)?;
         if self.inner.db.snapshot().collection_contract(name).is_some() {
             self.inner
                 .db
                 .snapshot()
                 .remove_collection_contract(name)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         self.invalidate_result_cache();
         self.inner
             .db
             .snapshot()
             .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 
@@ -1685,7 +1678,7 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .save_collection_contracts_batch(missing_contracts)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         if (collections_created || saved_contracts)
             && !(saved_contracts
@@ -1699,7 +1692,7 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .persist_metadata()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }

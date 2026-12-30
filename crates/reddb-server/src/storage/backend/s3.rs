@@ -124,9 +124,7 @@ impl crate::serde_json::JsonDecode for TemporaryCredentials {
     fn from_json_value(value: crate::serde_json::Value) -> Result<Self, String> {
         let invalid = || "invalid temporary credential schema".to_string();
         let fields = value.as_object().ok_or_else(invalid)?;
-        if fields.len() != 7 {
-            return Err(invalid());
-        }
+        crate::bail_if!(fields.len() != 7, invalid());
         let text = |name: &str| {
             fields
                 .get(name)
@@ -215,27 +213,25 @@ impl S3Backend {
             .take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| invalid())?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(invalid());
-        }
+        crate::bail_if!(bytes.len() as u64 > MAX_BYTES, invalid());
         let credentials: TemporaryCredentials =
             crate::serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if credentials.schema_version != 1
-            || credentials.bucket != self.config.bucket
-            || credentials.prefix != self.config.key_prefix
-            || credentials.prefix.is_empty()
-            || !credentials.prefix.ends_with('/')
-            || credentials.expires_at_unix_seconds <= now.saturating_add(30)
-            || [
-                &credentials.access_key_id,
-                &credentials.secret_access_key,
-                &credentials.session_token,
-            ]
-            .iter()
-            .any(|v| v.is_empty() || !v.bytes().all(|b| (33..=126).contains(&b)))
-        {
-            return Err(invalid());
-        }
+        crate::bail_if!(
+            credentials.schema_version != 1
+                || credentials.bucket != self.config.bucket
+                || credentials.prefix != self.config.key_prefix
+                || credentials.prefix.is_empty()
+                || !credentials.prefix.ends_with('/')
+                || credentials.expires_at_unix_seconds <= now.saturating_add(30)
+                || [
+                    &credentials.access_key_id,
+                    &credentials.secret_access_key,
+                    &credentials.session_token,
+                ]
+                .iter()
+                .any(|v| v.is_empty() || !v.bytes().all(|b| (33..=126).contains(&b))),
+            invalid()
+        );
         Ok(Some(credentials))
     }
 
@@ -395,13 +391,14 @@ impl S3Backend {
         let size = fs::metadata(local_path)
             .map_err(|e| BackendError::Transport(format!("stat local file: {e}")))?
             .len();
-        if size > SINGLE_PUT_MAX_BYTES {
-            return Err(BackendError::Config(format!(
+        crate::bail_if!(
+            size > SINGLE_PUT_MAX_BYTES,
+            BackendError::Config(format!(
                 "{} is {size} bytes; a single S3 PUT is limited to {SINGLE_PUT_MAX_BYTES} bytes \
                  and multipart upload is not supported yet",
                 local_path.display()
-            )));
-        }
+            ))
+        );
         let hash = reddb_file::sha256_file_hex(local_path)
             .map_err(|e| BackendError::Transport(format!("hash local file: {e}")))?;
         Ok((hash, size))
@@ -536,20 +533,19 @@ impl RemoteBackend for S3Backend {
                         BackendError::Transport("s3 full-body range offset overflow".into())
                     })?;
                     let slice_end = start.saturating_add(length);
-                    if slice_end > buf.len() {
-                        return Err(BackendError::Transport(format!(
+                    crate::bail_if!(slice_end > buf.len(), BackendError::Transport(format!(
                             "s3 range GET {url} returned {} bytes, shorter than requested [{offset}..={end}]",
                             buf.len()
                         )));
-                    }
                     return Ok(Some(buf[start..slice_end].to_vec()));
                 }
-                if buf.len() != length {
-                    return Err(BackendError::Transport(format!(
+                crate::bail_if!(
+                    buf.len() != length,
+                    BackendError::Transport(format!(
                         "s3 range GET {url} returned {} bytes, expected {length}",
                         buf.len()
-                    )));
-                }
+                    ))
+                );
                 Ok(Some(buf))
             }
             404 => Ok(None),

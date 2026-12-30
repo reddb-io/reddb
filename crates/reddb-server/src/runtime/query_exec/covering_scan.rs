@@ -466,20 +466,22 @@ mod tests {
         }
 
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-            if HEAP_SCANS_FORBIDDEN.with(Cell::get) {
-                return Err(StoreError::Serialization(
+            crate::bail_if!(
+                HEAP_SCANS_FORBIDDEN.with(Cell::get),
+                StoreError::Serialization(
                     "unexpected primary-table scan during covering query".into(),
-                ));
-            }
+                )
+            );
             self.0.cursor()
         }
 
         fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-            if HEAP_SCANS_FORBIDDEN.with(Cell::get) {
-                return Err(StoreError::Serialization(
+            crate::bail_if!(
+                HEAP_SCANS_FORBIDDEN.with(Cell::get),
+                StoreError::Serialization(
                     "unexpected primary-table owned scan during covering query".into(),
-                ));
-            }
+                )
+            );
             self.0.owned_cursor()
         }
     }
@@ -597,20 +599,18 @@ mod tests {
             let archived = id % 5 == 0;
             let updated_at = 1_700_000_000 + (id * 7919) % 10_000;
             let title = format!("thread-{id:04}");
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO threads (id, project_id, archived, updated_at, title, payload_json)
+            runtime.exec_params(
+                "INSERT INTO threads (id, project_id, archived, updated_at, title, payload_json)
                      VALUES ($1, $2, $3, $4, $5, $6)",
-                    &[
-                        Value::Integer(id),
-                        Value::text(project),
-                        Value::Boolean(archived),
-                        Value::Integer(updated_at),
-                        Value::text(title),
-                        Value::text(large_payload.clone()),
-                    ],
-                )
-                .expect("");
+                &[
+                    Value::Integer(id),
+                    Value::text(project),
+                    Value::Boolean(archived),
+                    Value::Integer(updated_at),
+                    Value::text(title),
+                    Value::text(large_payload.clone()),
+                ],
+            );
         }
         runtime.flush().expect("");
         drop(runtime);
@@ -998,12 +998,10 @@ mod tests {
                 );
             }
             let huge = "z".repeat(2_000);
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO notes (id, label) VALUES ($1, $2)",
-                    &[Value::Integer(999), Value::text(huge.clone())],
-                )
-                .expect("");
+            runtime.exec_params(
+                "INSERT INTO notes (id, label) VALUES ($1, $2)",
+                &[Value::Integer(999), Value::text(huge.clone())],
+            );
             runtime.flush().expect("");
 
             let sql = "SELECT id, label FROM notes ORDER BY label DESC LIMIT 5";

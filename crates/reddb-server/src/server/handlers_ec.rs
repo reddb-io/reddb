@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn b359_counters_refuse_rows_they_cannot_change() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE urls (slug TEXT, clicks INTEGER)",
             "INSERT INTO urls (slug, clicks) VALUES ('home', 5)",
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn b359_counters_need_a_row_and_an_amount() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let id = wallet(&runtime, Value::Float(0.0));
         let add = |body: String| {
             handle_ec_mutate(&runtime, "wallets", "balance", "add", body.into_bytes()).status
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn b359_counters_still_change_rows_of_the_embedded_api() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for start in [Value::Float(10.0), Value::Integer(10), Value::Null] {
             let base = if start == Value::Null { 0.0 } else { 10.0 };
             let id = wallet(&runtime, start);

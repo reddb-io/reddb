@@ -24,9 +24,7 @@ fn denied(runtime: &RedDBRuntime) -> RedDBError {
 
 impl Snapshot {
     fn grow(&mut self, runtime: &RedDBRuntime, additional: usize) -> RedDBResult<()> {
-        if !self.reservation.try_grow(additional) {
-            return Err(denied(runtime));
-        }
+        crate::bail_if!(!self.reservation.try_grow(additional), denied(runtime));
         self.charged = self.charged.saturating_add(additional);
         Ok(())
     }
@@ -180,13 +178,14 @@ pub(super) fn read(
             skipped += 1;
             return Ok(false);
         }
-        if result.records.len() >= cap {
-            return Err(RedDBError::MaterializationLimitExceeded {
+        crate::bail_if!(
+            result.records.len() >= cap,
+            RedDBError::MaterializationLimitExceeded {
                 executor: "control_events",
                 limit: cap,
                 current: result.records.len().saturating_add(1),
-            });
-        }
+            }
+        );
         result.push(runtime, record)?;
         if ordered && result.records.len() >= keep.saturating_mul(2).max(64).min(cap) {
             result.prune(query, db.as_ref(), keep)?;

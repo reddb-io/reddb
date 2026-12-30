@@ -9,7 +9,7 @@ fn seed(runtime: &RedDBRuntime) {
 }
 
 fn assert_original_row(runtime: &RedDBRuntime) {
-    let rows = runtime.exec("SELECT * FROM unique_probe").result.records;
+    let rows = runtime.rows("SELECT * FROM unique_probe");
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].get("body"),
@@ -46,10 +46,7 @@ fn standalone_unique_do_nothing_checks_existing_and_proposed_rows() {
             "INSERT INTO unique_probe (id,body) VALUES (1,'skipped'),(2,'first'),(2,'second') ON CONFLICT {target} DO NOTHING"
         ));
         assert_eq!(inserted.affected_rows, 1);
-        let rows = runtime
-            .exec("SELECT * FROM unique_probe WHERE id=2")
-            .result
-            .records;
+        let rows = runtime.rows("SELECT * FROM unique_probe WHERE id=2");
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("body"),
@@ -116,17 +113,10 @@ fn standalone_unique_serializes_plain_and_conflict_inserts() {
                 .sum::<u64>(),
             1
         );
-        let rows = runtime
-            .exec(&format!("SELECT * FROM unique_probe WHERE id={key}"))
-            .result
-            .records;
+        let rows = runtime.rows(&format!("SELECT * FROM unique_probe WHERE id={key}"));
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            runtime
-                .exec("SELECT * FROM unique_probe")
-                .result
-                .records
-                .len(),
+            runtime.rows("SELECT * FROM unique_probe").len(),
             key as usize
         );
     }
@@ -150,10 +140,7 @@ fn standalone_unique_target_coexists_with_table_constraints() {
         )
         .is_err());
     assert_eq!(runtime.exec("INSERT INTO accounts (id,email) VALUES (2,'two'),(3,'two') ON CONFLICT (email) DO NOTHING").affected_rows, 1);
-    assert_eq!(
-        runtime.exec("SELECT * FROM accounts").result.records.len(),
-        2
-    );
+    assert_eq!(runtime.rows("SELECT * FROM accounts").len(), 2);
 }
 
 #[test]
@@ -201,14 +188,7 @@ fn standalone_unique_admission_uses_physical_key_encoding() {
             .affected_rows,
         1
     );
-    assert_eq!(
-        runtime
-            .exec("SELECT * FROM unique_probe")
-            .result
-            .records
-            .len(),
-        3
-    );
+    assert_eq!(runtime.rows("SELECT * FROM unique_probe").len(), 3);
 }
 
 #[test]
@@ -220,10 +200,7 @@ fn standalone_unique_reclaims_aborted_index_entries() {
     runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'aborted')");
     runtime.exec("ROLLBACK");
     runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'replacement')");
-    let rows = runtime
-        .exec("SELECT * FROM unique_probe WHERE id=2")
-        .result
-        .records;
+    let rows = runtime.rows("SELECT * FROM unique_probe WHERE id=2");
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].get("body"),
@@ -257,7 +234,7 @@ fn standalone_unique_do_update_targets_existing_row() {
     let runtime = RedDBRuntime::in_memory().expect("");
     seed(&runtime);
     assert_eq!(runtime.exec("INSERT INTO unique_probe (id,body) VALUES (1,'updated') ON CONFLICT (id) DO UPDATE SET body=EXCLUDED.body").affected_rows, 1);
-    let rows = runtime.exec("SELECT * FROM unique_probe").result.records;
+    let rows = runtime.rows("SELECT * FROM unique_probe");
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].get("body"),
@@ -283,7 +260,7 @@ fn composite_unique_hash_keys_on_every_column() {
     assert!(runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('z','9'),('z','9')")
         .is_err());
-    let rows = runtime.exec("SELECT * FROM pairs").result.records.len();
+    let rows = runtime.rows("SELECT * FROM pairs").len();
     assert_eq!(rows, 3);
 }
 
@@ -327,7 +304,7 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
 const METHODS: [&str; 3] = ["", " USING BTREE", " USING HASH"];
 
 fn count(runtime: &RedDBRuntime, sql: &str) -> usize {
-    runtime.exec(sql).result.records.len()
+    runtime.rows(sql).len()
 }
 
 fn unique_runtime(using: &str) -> RedDBRuntime {

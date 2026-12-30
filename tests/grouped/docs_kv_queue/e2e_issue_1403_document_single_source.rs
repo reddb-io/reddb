@@ -51,9 +51,7 @@ fn as_int(value: Option<&Value>) -> i64 {
 }
 
 fn texts(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| as_text(record.get(col)))
         .collect()
@@ -217,8 +215,8 @@ fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {
             connection_id: conn,
             message: message.to_string(),
             author: Author {
-                name: "t".to_string(),
-                email: "t@reddb.io".to_string(),
+                name: "t".into(),
+                email: "t@reddb.io".into(),
             },
             allow_empty: true,
             ..Default::default()

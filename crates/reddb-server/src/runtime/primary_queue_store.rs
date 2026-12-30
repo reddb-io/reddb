@@ -71,9 +71,7 @@ fn popped_before(
     popped: Vec<(MessageId, Value)>,
     error: QueueStoreError,
 ) -> Result<(Vec<(MessageId, Value)>, bool)> {
-    if popped.is_empty() {
-        return Err(error);
-    }
+    crate::bail_if!(popped.is_empty(), error);
     tracing::warn!(error = %error, "a queue pop returns only a part of the messages");
     Ok((popped, true))
 }
@@ -453,11 +451,12 @@ impl PrimaryQueueStore {
         let mut seen = std::collections::HashSet::with_capacity(message_ids.len());
         let mut targets = Vec::with_capacity(message_ids.len());
         for &message_id in message_ids {
-            if message_ids.len() > 1 && !seen.insert(message_id) {
-                return Err(QueueStoreError::UnknownDelivery(format!(
+            crate::bail_if!(
+                message_ids.len() > 1 && !seen.insert(message_id),
+                QueueStoreError::UnknownDelivery(format!(
                     "duplicate delivery for message: {message_id}"
-                )));
-            }
+                ))
+            );
             let target = match hot.resolve_ack_by_key(store, queue, group, message_id) {
                 Some(Some(hit)) => hit,
                 Some(None) => {
@@ -502,11 +501,12 @@ impl PrimaryQueueStore {
                     }
                 }
             };
-            if store.get(queue, EntityId::new(message_id)).is_none() {
-                return Err(QueueStoreError::UnknownDelivery(format!(
+            crate::bail_if!(
+                store.get(queue, EntityId::new(message_id)).is_none(),
+                QueueStoreError::UnknownDelivery(format!(
                     "no pending delivery for message '{message_id}'"
-                )));
-            }
+                ))
+            );
             targets.push(target);
         }
 
@@ -546,11 +546,12 @@ impl PrimaryQueueStore {
         } else {
             None
         };
-        if Self::deletes_overlap_previous(&rows.deletes, previous) {
-            return Err(QueueStoreError::UnknownDelivery(
+        crate::bail_if!(
+            Self::deletes_overlap_previous(&rows.deletes, previous),
+            QueueStoreError::UnknownDelivery(
                 "delivery already acknowledged in this publication".into(),
-            ));
-        }
+            )
+        );
         if let Some(plan) = fanout_hot_plan {
             self.apply_fanout_hot_plan(queue, group, plan);
         } else {
@@ -749,11 +750,10 @@ impl PrimaryQueueStore {
         > = HashMap::new();
 
         for delivery in delivery_ids {
-            if delivery_ids.len() > 1 && !seen.insert(delivery) {
-                return Err(QueueStoreError::UnknownDelivery(format!(
-                    "duplicate delivery: {delivery}"
-                )));
-            }
+            crate::bail_if!(
+                delivery_ids.len() > 1 && !seen.insert(delivery),
+                QueueStoreError::UnknownDelivery(format!("duplicate delivery: {delivery}"))
+            );
             if let Some(target) = hot.resolve_ack_by_delivery(store.as_ref(), delivery) {
                 if self.hot_index_eligible(&target.entry.queue)
                     && store
@@ -858,11 +858,12 @@ impl PrimaryQueueStore {
             );
             fanout_hot_plans.push((queue, group, plan));
         }
-        if Self::deletes_overlap_previous(&rows.deletes, previous) {
-            return Err(QueueStoreError::UnknownDelivery(
+        crate::bail_if!(
+            Self::deletes_overlap_previous(&rows.deletes, previous),
+            QueueStoreError::UnknownDelivery(
                 "delivery already acknowledged in this publication".into(),
-            ));
-        }
+            )
+        );
         for (queue, group, plan) in fanout_hot_plans {
             self.apply_fanout_hot_plan(&queue, &group, plan);
         }
@@ -882,9 +883,10 @@ impl PrimaryQueueStore {
             .find_pending_by_delivery(delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
         let target = (QUEUE_META_COLLECTION.to_string(), pending_id);
-        if previous.iter().any(|plan| plan.deletes.contains(&target)) {
-            return Err(QueueStoreError::UnknownDelivery(delivery_id.to_string()));
-        }
+        crate::bail_if!(
+            previous.iter().any(|plan| plan.deletes.contains(&target)),
+            QueueStoreError::UnknownDelivery(delivery_id.to_string())
+        );
 
         let mut rows = crate::storage::unified::store::RowPublication::default();
         rows.deletes.push(target);
@@ -1177,11 +1179,12 @@ impl PrimaryQueueStore {
         volatile.validate_ack_by_keys(queue, group, message_ids, now_ns)?;
         let mut deletes = Vec::with_capacity(message_ids.len());
         for &mid in message_ids {
-            if store.get(queue, EntityId::new(mid)).is_none() {
-                return Err(QueueStoreError::UnknownDelivery(format!(
+            crate::bail_if!(
+                store.get(queue, EntityId::new(mid)).is_none(),
+                QueueStoreError::UnknownDelivery(format!(
                     "no pending delivery for message '{mid}'"
-                )));
-            }
+                ))
+            );
             deletes.push((queue.to_string(), EntityId::new(mid)));
         }
         let records = self.runtime.queue_records(false);
@@ -1260,11 +1263,12 @@ impl PrimaryQueueStore {
         let now_ns = now_unix_ns();
         volatile.fanout_validate_ack_by_keys(queue, group, message_ids, now_ns)?;
         for &mid in message_ids {
-            if store.get(queue, EntityId::new(mid)).is_none() {
-                return Err(QueueStoreError::UnknownDelivery(format!(
+            crate::bail_if!(
+                store.get(queue, EntityId::new(mid)).is_none(),
+                QueueStoreError::UnknownDelivery(format!(
                     "no pending delivery for message '{mid}'"
-                )));
-            }
+                ))
+            );
         }
         let adapter = Self::new(self.runtime.clone());
         let queue_owned = queue.to_string();
@@ -1371,9 +1375,10 @@ impl PrimaryQueueStore {
                 hot.volatile()
                     .resolve_delivery(queue, delivery_id, now_unix_ns())
             };
-            if !lease.is_some_and(|l| l.message_id == message_id && l.group == group) {
-                return Err(QueueStoreError::UnknownDelivery(delivery_id.into()));
-            }
+            crate::bail_if!(
+                !lease.is_some_and(|l| l.message_id == message_id && l.group == group),
+                QueueStoreError::UnknownDelivery(delivery_id.into())
+            );
         }
         let mut pushed = None;
         let mut reservations = None;
@@ -1385,11 +1390,10 @@ impl PrimaryQueueStore {
                 .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.into()))?;
             let key = self.read_ordering_key(queue, message_id);
             let config = super::impl_queue::load_queue_config(&store, target);
-            if config.priority && key.is_some() {
-                return Err(queue_error(
-                    "ordering keys are not supported on priority queues",
-                ));
-            }
+            crate::bail_if!(
+                config.priority && key.is_some(),
+                queue_error("ordering keys are not supported on priority queues",)
+            );
             let super::impl_queue::PreparedQueuePush {
                 mut entity,
                 position,
@@ -1486,12 +1490,10 @@ impl PrimaryQueueStore {
         target: reddb_rql::ast::QueueGroupSeekTarget,
     ) -> Result<GroupSeekOutcome> {
         use reddb_rql::ast::QueueGroupSeekTarget;
-        if self.runtime.current_xid().is_some() {
-            return Err(QueueStoreError::UnknownQueue(
+        crate::bail_if!(self.runtime.current_xid().is_some(), QueueStoreError::UnknownQueue(
                 "QUEUE GROUP SEEK is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"
                     .to_string(),
             ));
-        }
         let store = self.store();
         let in_txn = UnifiedStore::deferred_store_wal_capture_active()
             || self.runtime.current_xid().is_some();
@@ -3489,9 +3491,10 @@ impl QueueStore for PrimaryQueueStore {
         consumer: &str,
         deadline: Instant,
     ) -> Result<DeliveryId> {
-        if !self.queue_exists(queue) {
-            return Err(QueueStoreError::UnknownQueue(queue.to_string()));
-        }
+        crate::bail_if!(
+            !self.queue_exists(queue),
+            QueueStoreError::UnknownQueue(queue.to_string())
+        );
         let deadline_ns = instant_to_unix_ns(deadline);
         if let Some((entity_id, existing)) =
             self.find_pending_entry_by_key(queue, message_id, group)
@@ -3585,9 +3588,10 @@ impl QueueStore for PrimaryQueueStore {
         }
         let store = self.store();
         let _publication = store.vault_publication_lock.lock();
-        if !self.queue_exists(queue) {
-            return Err(QueueStoreError::UnknownQueue(queue.to_string()));
-        }
+        crate::bail_if!(
+            !self.queue_exists(queue),
+            QueueStoreError::UnknownQueue(queue.to_string())
+        );
         let (mut rows, deliveries) = self.prepare_pending_read_rows(
             queue,
             message_ids,
@@ -3659,12 +3663,10 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn retire_for_group(&self, _txn: &QueueTxn, delivery_id: &str) -> Result<()> {
-        if self.runtime.current_xid().is_some() {
-            return Err(QueueStoreError::UnknownQueue(
+        crate::bail_if!(self.runtime.current_xid().is_some(), QueueStoreError::UnknownQueue(
                 "FANOUT consumer-group ACK is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"
                     .to_string(),
             ));
-        }
         if !UnifiedStore::deferred_store_wal_capture_active()
             && self.runtime.current_xid().is_none()
         {
@@ -3836,9 +3838,10 @@ impl QueueStore for PrimaryQueueStore {
         let pending = self.read_pending_attempt(delivery_id)?;
         if self.runtime.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active()
         {
-            if fanout && self.runtime.current_xid().is_some() {
-                return Err(queue_error("FANOUT queue retirement is autocommit-only"));
-            }
+            crate::bail_if!(
+                fanout && self.runtime.current_xid().is_some(),
+                queue_error("FANOUT queue retirement is autocommit-only")
+            );
             let payload = self
                 .read_pending_payload(delivery_id)
                 .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.into()))?;
@@ -4106,9 +4109,10 @@ impl QueueStore for PrimaryQueueStore {
         side: QueueSide,
         count: usize,
     ) -> Result<Vec<(MessageId, Value)>> {
-        if !self.queue_exists(queue) {
-            return Err(QueueStoreError::UnknownQueue(queue.to_string()));
-        }
+        crate::bail_if!(
+            !self.queue_exists(queue),
+            QueueStoreError::UnknownQueue(queue.to_string())
+        );
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -4185,9 +4189,10 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn delete_with_state(&self, txn: &QueueTxn, queue: &str, message_id: MessageId) -> Result<()> {
-        if !self.queue_exists(queue) {
-            return Err(QueueStoreError::UnknownQueue(queue.to_string()));
-        }
+        crate::bail_if!(
+            !self.queue_exists(queue),
+            QueueStoreError::UnknownQueue(queue.to_string())
+        );
         if super::vcs_queue::runtime(self.store().as_ref()).is_some() {
             return delete_message_with_state(
                 Some(&self.runtime),
@@ -4390,7 +4395,7 @@ mod tests {
     use crate::RedDBRuntime;
 
     fn boot() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn push(rt: &RedDBRuntime, queue: &str, payload: &str) {
@@ -4406,11 +4411,9 @@ mod tests {
     }
 
     fn batch_ids(rt: &RedDBRuntime, queue: &str, group: &str, count: usize) -> Vec<String> {
-        rt.exec(&format!(
+        rt.rows(&format!(
             "QUEUE READ {queue} GROUP {group} CONSUMER c COUNT {count}"
         ))
-        .result
-        .records
         .iter()
         .map(|row| {
             let Some(Value::Text(id)) = row.get("message_id") else {
@@ -4541,15 +4544,9 @@ mod tests {
                         .is_empty()
                 );
                 assert!(runtime
-                    .exec("QUEUE PENDING competing GROUP workers")
-                    .result
-                    .records
+                    .rows("QUEUE PENDING competing GROUP workers")
                     .is_empty());
-                assert!(runtime
-                    .exec("QUEUE PEEK competing 100")
-                    .result
-                    .records
-                    .is_empty());
+                assert!(runtime.rows("QUEUE PEEK competing 100").is_empty());
                 runtime.checkpoint().expect("");
             }
         }
@@ -4576,13 +4573,7 @@ mod tests {
                 assert!(rt
                     .execute_query(&format!("QUEUE ACK {q} BATCH GROUP a ({bad})"))
                     .is_err());
-                assert_eq!(
-                    rt.exec(&format!("QUEUE PENDING {q} GROUP a"))
-                        .result
-                        .records
-                        .len(),
-                    3
-                );
+                assert_eq!(rt.rows(&format!("QUEUE PENDING {q} GROUP a")).len(), 3);
             }
             rt.exec(&format!("QUEUE ACK {q} BATCH GROUP a ({})", ids.join(",")));
             assert!(batch_ids(&rt, &q, "a", 3).is_empty());
@@ -4608,23 +4599,13 @@ mod tests {
             ids.join(",")
         ));
         rt.exec("ROLLBACK");
-        assert_eq!(
-            rt.exec("SELECT payload FROM QUEUE batch_tx")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(rt.rows("SELECT payload FROM QUEUE batch_tx").len(), 2);
         assert!(batch_ids(&rt, "batch_tx", "workers", 2).is_empty());
         rt.exec(&format!(
             "QUEUE ACK batch_tx BATCH GROUP workers ({})",
             ids.join(",")
         ));
-        assert!(rt
-            .exec("SELECT payload FROM QUEUE batch_tx")
-            .result
-            .records
-            .is_empty());
+        assert!(rt.rows("SELECT payload FROM QUEUE batch_tx").is_empty());
     }
 
     #[test]
@@ -4643,8 +4624,8 @@ mod tests {
             Some(&Value::text("a@example.com"))
         );
         rt.exec("UPDATE recipients SET opened = true WHERE email = 'a@example.com'");
-        assert!(rt.exec(sql).result.records.is_empty());
-        assert_eq!(rt.exec("QUEUE PEEK email_jobs 10").result.records.len(), 2);
+        assert!(rt.rows(sql).is_empty());
+        assert_eq!(rt.rows("QUEUE PEEK email_jobs 10").len(), 2);
     }
 
     #[cfg(unix)]
@@ -5402,7 +5383,7 @@ mod tests {
         assert_eq!(
             txn.recorded_tombstones(),
             vec![crate::storage::queue::lifecycle::TombstoneRecord {
-                queue: "qcommit".to_string(),
+                queue: "qcommit".into(),
                 message_id: mid,
             }],
         );
@@ -5716,7 +5697,7 @@ mod tests {
                         ps.refresh_pending_deadline(&ps.new_txn(), id, Instant::now())
                             .unwrap();
                     }
-                    assert!(rt.exec(read).result.records.is_empty());
+                    assert!(rt.rows(read).is_empty());
                 } else {
                     let nack = format!("QUEUE NACK jobs WITH delivery_id = '{id}'");
                     rt.db()
@@ -5783,14 +5764,14 @@ mod tests {
                         .unwrap();
                 }
             }
-            assert!(rt.exec(read).result.records.is_empty());
+            assert!(rt.rows(read).is_empty());
             assert_eq!(list_message_ids(&ps, "dead").len(), 1);
             let other = rt.exec("QUEUE READ jobs GROUP observers CONSUMER d COUNT 1");
             assert_eq!(
                 other.result.records[0].get("payload"),
                 Some(&Value::text("poison"))
             );
-            assert!(rt.exec(read).result.records.is_empty());
+            assert!(rt.rows(read).is_empty());
             assert_eq!(list_message_ids(&ps, "dead").len(), 1);
         }
     }
@@ -5848,9 +5829,7 @@ mod tests {
             rt.exec(&batch(&live[1]));
             assert!(rt.execute_query(&batch(&live[1])).is_err());
             assert!(rt
-                .exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
-                .result
-                .records
+                .rows("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
                 .is_empty());
         }
     }
@@ -6303,9 +6282,7 @@ mod tests {
             Some(&Value::UnsignedInteger(0))
         );
         assert!(rt2
-            .exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
-            .result
-            .records
+            .rows("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
             .is_empty());
         rt2.exec("QUEUE PUSH ev_seek 's-20'");
         let after_latest = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5");
@@ -6497,11 +6474,9 @@ mod tests {
         for kind in ["WORK", "FANOUT"] {
             let rt = boot();
             let read = |consumer: &str| {
-                rt.exec(&format!(
+                rt.rows(&format!(
                     "QUEUE READ switched GROUP g CONSUMER {consumer} COUNT 10"
                 ))
-                .result
-                .records
                 .iter()
                 .map(|record| {
                     let text = |name: &str| match record.get(name) {
@@ -6577,9 +6552,7 @@ mod tests {
             let reader = {
                 let rt = rt.clone();
                 std::thread::spawn(move || {
-                    rt.exec("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
-                        .result
-                        .records
+                    rt.rows("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
                         .len()
                 })
             };
@@ -6593,9 +6566,7 @@ mod tests {
             drop(publication);
             let mut seen = reader.join().expect("");
             seen += rt
-                .exec("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
-                .result
-                .records
+                .rows("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
                 .len();
             assert_eq!(seen, 21);
         }
@@ -6608,7 +6579,7 @@ mod tests {
         let mut wrong = Vec::new();
         for kind in ["WORK", "FANOUT"] {
             for durability in ["DURABLE", "VOLATILE"] {
-                let rt = RedDBRuntime::in_memory().expect("");
+                let rt = RedDBRuntime::mem();
                 let run = |connection: u64, sql: &str| {
                     set_current_connection_id(connection);
                     let result = rt.execute_query(sql);

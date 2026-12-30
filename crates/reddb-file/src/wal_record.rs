@@ -563,14 +563,14 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
 
     let frame = match record_type {
         MainWalRecordType::PageOwnership => {
-            if format_version != WAL_FILE_VERSION
-                && format_version != crate::wal_header::WAL_FILE_VERSION_V4
-            {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                format_version != WAL_FILE_VERSION
+                    && format_version != crate::wal_header::WAL_FILE_VERSION_V4,
+                io::Error::new(
                     io::ErrorKind::InvalidData,
                     "page ownership record in old WAL",
-                ));
-            }
+                )
+            );
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
                 &mut checksum,
@@ -603,12 +603,13 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let page_id = read_u32_tracked(reader, &mut checksum)?;
             let compression = read_compression_tracked(reader, &mut checksum)?;
             let original_len = read_u32_tracked(reader, &mut checksum)? as usize;
-            if original_len > RESERVED_PAYLOAD_BYTES {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                original_len > RESERVED_PAYLOAD_BYTES,
+                io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("implausible main WAL original page length: {original_len}"),
-                ));
-            }
+                )
+            );
             let compressed = read_bytes_tracked(reader, &mut checksum)?;
             let data = match compression {
                 MainWalCompression::Zstd => {
@@ -706,12 +707,10 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     };
 
     let stored_crc = read_u32_untracked(reader)?;
-    if checksum.finalize() != stored_crc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WAL record checksum mismatch",
-        ));
-    }
+    crate::bail_if!(
+        checksum.finalize() != stored_crc,
+        io::Error::new(io::ErrorKind::InvalidData, "WAL record checksum mismatch",)
+    );
 
     Ok(Some((authority, frame)))
 }

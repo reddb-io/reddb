@@ -72,9 +72,10 @@ pub fn encode_transaction_wal_record_frame(frame: &TransactionWalRecordFrame) ->
 pub fn decode_transaction_wal_record_frame(
     data: &[u8],
 ) -> RdbFileResult<TransactionWalRecordFrame> {
-    if data.len() < TRANSACTION_WAL_RECORD_MIN_LEN {
-        return Err(invalid("transaction WAL record too short"));
-    }
+    crate::bail_if!(
+        data.len() < TRANSACTION_WAL_RECORD_MIN_LEN,
+        invalid("transaction WAL record too short")
+    );
 
     let mut offset = 0;
     let lsn = read_u64(data, &mut offset, "missing transaction WAL entry LSN")?;
@@ -103,13 +104,15 @@ pub fn decode_transaction_wal_record_frame(
         .get(offset)
         .ok_or_else(|| invalid("missing transaction WAL entry checksum"))?;
     let computed = transaction_wal_record_checksum(&data[..offset]);
-    if stored_checksum != computed {
-        return Err(invalid("transaction WAL record checksum mismatch"));
-    }
+    crate::bail_if!(
+        stored_checksum != computed,
+        invalid("transaction WAL record checksum mismatch")
+    );
     offset += TRANSACTION_WAL_RECORD_CHECKSUM_LEN;
-    if offset != data.len() {
-        return Err(invalid("transaction WAL record has trailing bytes"));
-    }
+    crate::bail_if!(
+        offset != data.len(),
+        invalid("transaction WAL record has trailing bytes")
+    );
 
     Ok(TransactionWalRecordFrame {
         lsn,
@@ -182,9 +185,10 @@ pub fn encode_transaction_wal_entry_payload(payload: &TransactionWalEntryPayload
 pub fn decode_transaction_wal_entry_payload(
     data: &[u8],
 ) -> RdbFileResult<(TransactionWalEntryPayload, usize)> {
-    if data.is_empty() {
-        return Err(invalid("empty transaction WAL entry payload"));
-    }
+    crate::bail_if!(
+        data.is_empty(),
+        invalid("empty transaction WAL entry payload")
+    );
 
     let mut offset = 0;
     let tag = read_bytes(
@@ -362,9 +366,7 @@ fn read_bytes<'a>(
     context: &'static str,
 ) -> RdbFileResult<&'a [u8]> {
     let end = offset.saturating_add(len);
-    if end > data.len() {
-        return Err(invalid(context));
-    }
+    crate::bail_if!(end > data.len(), invalid(context));
     let bytes = &data[*offset..end];
     *offset = end;
     Ok(bytes)
@@ -430,12 +432,8 @@ mod tests {
             TransactionWalEntryPayload::Checkpoint {
                 active_txns: vec![1, 2, 3],
             },
-            TransactionWalEntryPayload::Savepoint {
-                name: "sp1".to_string(),
-            },
-            TransactionWalEntryPayload::RollbackToSavepoint {
-                name: "sp1".to_string(),
-            },
+            TransactionWalEntryPayload::Savepoint { name: "sp1".into() },
+            TransactionWalEntryPayload::RollbackToSavepoint { name: "sp1".into() },
             TransactionWalEntryPayload::Compensate { original_lsn: 9 },
             TransactionWalEntryPayload::End,
         ];

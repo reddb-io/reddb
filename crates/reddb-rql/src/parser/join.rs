@@ -22,12 +22,13 @@ impl<'a> Parser<'a> {
                 let join = self.parse_join_query(QueryExpr::Vector(vector))?;
                 return self.with_checked_selects(join);
             }
-            if !self.check(&Token::Select) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !self.check(&Token::Select),
+                ParseError::new(
                     "subquery in FROM must start with SELECT".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             let alias = if self.consume(&Token::As)?
@@ -260,24 +261,23 @@ impl<'a> Parser<'a> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
         let (source, mut table) = if lateral {
-            if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
-                return Err(ParseError::new(
-                    "LATERAL requires CROSS JOIN or LEFT JOIN",
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !matches!(join_type, JoinType::Cross | JoinType::LeftOuter),
+                ParseError::new("LATERAL requires CROSS JOIN or LEFT JOIN", self.position(),)
+            );
             self.advance()?;
             self.expect(Token::LParen)?;
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             (Some(inner), String::new())
         } else if self.consume(&Token::LParen)? {
-            if !self.check(&Token::Select) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !self.check(&Token::Select),
+                ParseError::new(
                     "a subquery after JOIN must start with SELECT",
                     self.position(),
-                ));
-            }
+                )
+            );
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             (Some(inner), String::new())
@@ -317,12 +317,10 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             };
-            if !matches!(join_type, JoinType::Inner) {
-                return Err(ParseError::new(
-                    "USING currently requires INNER JOIN",
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !matches!(join_type, JoinType::Inner),
+                ParseError::new("USING currently requires INNER JOIN", self.position(),)
+            );
             self.expect(Token::LParen)?;
             using_columns = self.parse_ident_list()?;
             self.expect(Token::RParen)?;
@@ -336,12 +334,10 @@ impl<'a> Parser<'a> {
             };
             let mut seen = std::collections::HashSet::new();
             for (index, column) in using_columns.iter().enumerate() {
-                if !seen.insert(column) {
-                    return Err(ParseError::new(
-                        "duplicate column in USING",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !seen.insert(column),
+                    ParseError::new("duplicate column in USING", self.position(),)
+                );
                 let left_field = FieldRef::column(left_name, column);
                 let right_field = FieldRef::column(right_name, column);
                 on_filters.push(Filter::IsNotNull(left_field.clone()));
@@ -451,15 +447,12 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         };
-        if source.source.is_some()
-            || source.distinct
-            || matches!(source.table.as_str(), "any" | "*" | "all")
-        {
-            return Err(ParseError::new(
-                "ASOF JOIN needs a named table on the left",
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            source.source.is_some()
+                || source.distinct
+                || matches!(source.table.as_str(), "any" | "*" | "all"),
+            ParseError::new("ASOF JOIN needs a named table on the left", self.position(),)
+        );
         let outer = self.consume(&Token::Left)?;
         self.expect(Token::Join)?;
         let table = self.parse_collection_name()?;
@@ -467,12 +460,10 @@ impl<'a> Parser<'a> {
             .parse_join_rhs_alias()?
             .unwrap_or_else(|| table.clone());
         let left_name = source.alias.as_deref().unwrap_or(&source.table);
-        if alias.eq_ignore_ascii_case(left_name) || matches!(table.as_str(), "any" | "*" | "all") {
-            return Err(ParseError::new(
-                "ASOF JOIN needs distinct input names",
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            alias.eq_ignore_ascii_case(left_name) || matches!(table.as_str(), "any" | "*" | "all"),
+            ParseError::new("ASOF JOIN needs distinct input names", self.position(),)
+        );
         self.expect(Token::On)?;
         let mut time = false;
         let mut key = false;
@@ -522,18 +513,20 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if !time {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !time,
+            ParseError::new(
                 "ASOF JOIN needs left.timestamp >= right.timestamp",
                 self.position(),
-            ));
-        }
-        if self.is_join_keyword() || self.at_asof_join()? || self.check(&Token::Or) {
-            return Err(ParseError::new(
+            )
+        );
+        crate::bail_if!(
+            self.is_join_keyword() || self.at_asof_join()? || self.check(&Token::Or),
+            ParseError::new(
                 "ASOF JOIN does not support OR or chained joins",
                 self.position(),
-            ));
-        }
+            )
+        );
         let mut lookup = TableQuery::new(&table);
         lookup.alias = Some(alias.clone());
         lookup.where_expr = chain_filters(conditions, Filter::And)
@@ -737,17 +730,16 @@ impl<'a> Parser<'a> {
                 self.expect(Token::By)?;
                 order_by = self.parse_order_by_list()?;
             } else if let Some(parsed_limit) = self.parse_limit_clause()? {
-                if limit.is_some() {
-                    return Err(ParseError::new(
-                        "multiple LIMIT or FETCH clauses",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    limit.is_some(),
+                    ParseError::new("multiple LIMIT or FETCH clauses", self.position(),)
+                );
                 limit = Some(parsed_limit);
             } else if self.consume(&Token::Offset)? {
-                if offset.is_some() {
-                    return Err(ParseError::new("multiple OFFSET clauses", self.position()));
-                }
+                crate::bail_if!(
+                    offset.is_some(),
+                    ParseError::new("multiple OFFSET clauses", self.position())
+                );
                 offset = Some(self.parse_offset_rows()?);
             } else if self.consume(&Token::Return)? {
                 return_ = self.parse_return_list()?;
@@ -841,22 +833,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_join_column(&mut self) -> Result<FieldRef, ParseError> {
-        if matches!(
-            self.peek(),
-            Token::Integer(_)
-                | Token::Float(_)
-                | Token::String(_)
-                | Token::True
-                | Token::False
-                | Token::Null
-                | Token::Dollar
-                | Token::Question
-        ) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            matches!(
+                self.peek(),
+                Token::Integer(_)
+                    | Token::Float(_)
+                    | Token::String(_)
+                    | Token::True
+                    | Token::False
+                    | Token::Null
+                    | Token::Dollar
+                    | Token::Question
+            ),
+            ParseError::new(
                 "ON in this JOIN compares a column of each table, not a value",
                 self.position(),
-            ));
-        }
+            )
+        );
         self.parse_field_ref()
     }
 

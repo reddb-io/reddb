@@ -92,11 +92,10 @@ const PAGED_DEFERRED_PAGES_MAGIC: &[u8; 4] = b"RDF1";
 const PAGED_OWNERSHIP_EPOCH_MAGIC: &[u8; 4] = b"RDOE";
 
 pub fn encode_native_paged_ownership_epoch(out: &mut Vec<u8>, epoch: u64) -> RdbFileResult<()> {
-    if epoch == 0 {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid ownership epoch".into(),
-        ));
-    }
+    crate::bail_if!(
+        epoch == 0,
+        RdbFileError::InvalidOperation("invalid ownership epoch".into(),)
+    );
     out.extend_from_slice(PAGED_OWNERSHIP_EPOCH_MAGIC);
     out.extend_from_slice(&epoch.to_le_bytes());
     Ok(())
@@ -111,20 +110,18 @@ pub fn decode_native_paged_ownership_epoch(
     }
     *pos += 4;
     let epoch = read_native_u64(data, pos, "truncated ownership epoch")?;
-    if epoch == 0 {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid ownership epoch".into(),
-        ));
-    }
+    crate::bail_if!(
+        epoch == 0,
+        RdbFileError::InvalidOperation("invalid ownership epoch".into(),)
+    );
     Ok(Some(epoch))
 }
 
 pub fn encode_native_paged_deferred_pages(out: &mut Vec<u8>, pages: &[u32]) -> RdbFileResult<()> {
-    if pages.contains(&0) || pages.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid deferred page list".into(),
-        ));
-    }
+    crate::bail_if!(
+        pages.contains(&0) || pages.windows(2).any(|pair| pair[0] >= pair[1]),
+        RdbFileError::InvalidOperation("invalid deferred page list".into(),)
+    );
     let count = u32::try_from(pages.len())
         .map_err(|_| RdbFileError::InvalidOperation("too many deferred pages".into()))?;
     out.extend_from_slice(PAGED_DEFERRED_PAGES_MAGIC);
@@ -141,19 +138,17 @@ pub fn decode_native_paged_deferred_pages(data: &[u8], pos: &mut usize) -> RdbFi
     }
     *pos += 4;
     let count = read_native_u32(data, pos, "truncated deferred page count")? as usize;
-    if count > data.len().saturating_sub(*pos) / 4 {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated deferred pages".into(),
-        ));
-    }
+    crate::bail_if!(
+        count > data.len().saturating_sub(*pos) / 4,
+        RdbFileError::InvalidOperation("truncated deferred pages".into(),)
+    );
     let mut pages = Vec::with_capacity(count);
     for _ in 0..count {
         let page = read_native_u32(data, pos, "truncated deferred page")?;
-        if page == 0 || pages.last().is_some_and(|previous| *previous >= page) {
-            return Err(RdbFileError::InvalidOperation(
-                "invalid deferred page order".into(),
-            ));
-        }
+        crate::bail_if!(
+            page == 0 || pages.last().is_some_and(|previous| *previous >= page),
+            RdbFileError::InvalidOperation("invalid deferred page order".into(),)
+        );
         pages.push(page);
     }
     Ok(pages)
@@ -165,11 +160,10 @@ pub fn encode_native_paged_retired_trees(out: &mut Vec<u8>, roots: &[u32]) -> Rd
     out.extend_from_slice(PAGED_RETIRED_TREES_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for root in roots {
-        if *root == 0 {
-            return Err(RdbFileError::InvalidOperation(
-                "zero retired tree root".into(),
-            ));
-        }
+        crate::bail_if!(
+            *root == 0,
+            RdbFileError::InvalidOperation("zero retired tree root".into(),)
+        );
         out.extend_from_slice(&root.to_le_bytes());
     }
     Ok(())
@@ -181,20 +175,18 @@ pub fn decode_native_paged_retired_trees(data: &[u8], pos: &mut usize) -> RdbFil
     }
     *pos += 4;
     let count = read_native_u32(data, pos, "truncated retired tree count")? as usize;
-    if count > data.len().saturating_sub(*pos) / 4 {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated retired tree roots".into(),
-        ));
-    }
+    crate::bail_if!(
+        count > data.len().saturating_sub(*pos) / 4,
+        RdbFileError::InvalidOperation("truncated retired tree roots".into(),)
+    );
     let mut roots = Vec::with_capacity(count);
     let mut seen = std::collections::HashSet::with_capacity(count);
     for _ in 0..count {
         let root = read_native_u32(data, pos, "truncated retired tree root")?;
-        if root == 0 || !seen.insert(root) {
-            return Err(RdbFileError::InvalidOperation(
-                "invalid retired tree root".into(),
-            ));
-        }
+        crate::bail_if!(
+            root == 0 || !seen.insert(root),
+            RdbFileError::InvalidOperation("invalid retired tree root".into(),)
+        );
         roots.push(root);
     }
     Ok(roots)
@@ -317,11 +309,10 @@ pub fn decode_native_entity_record_frame(
         Some(b"RER2") => {
             let len =
                 read_native_varu32(data, &mut pos, "truncated reference vocabulary")? as usize;
-            if len == 0 || len > u16::MAX as usize {
-                return Err(RdbFileError::InvalidOperation(
-                    "invalid reference vocabulary size".into(),
-                ));
-            }
+            crate::bail_if!(
+                len == 0 || len > u16::MAX as usize,
+                RdbFileError::InvalidOperation("invalid reference vocabulary size".into(),)
+            );
             read_native_bytes(data, &mut pos, len, "truncated reference vocabulary")?
         }
         Some(b"RER1") if data.len() >= 8 => &[][..],
@@ -337,11 +328,10 @@ pub fn decode_native_entity_record_body_with_vocab<'a>(
     let mut pos = 0usize;
     let len =
         read_native_varu32(names_with_len, &mut pos, "truncated reference vocabulary")? as usize;
-    if len == 0 || len > u16::MAX as usize || pos.checked_add(len) != Some(names_with_len.len()) {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid reference vocabulary size".into(),
-        ));
-    }
+    crate::bail_if!(
+        len == 0 || len > u16::MAX as usize || pos.checked_add(len) != Some(names_with_len.len()),
+        RdbFileError::InvalidOperation("invalid reference vocabulary size".into(),)
+    );
     let reference_names = &names_with_len[pos..];
     decode_record_body(body, 0, reference_names)
 }
@@ -379,11 +369,10 @@ pub fn encode_native_metadata_overflow_header(
     out: &mut [u8],
     header: NativeMetadataOverflowHeader,
 ) -> RdbFileResult<()> {
-    if out.len() < METADATA_OVERFLOW_HEADER_BYTES {
-        return Err(RdbFileError::InvalidOperation(
-            "metadata overflow header buffer too small".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        out.len() < METADATA_OVERFLOW_HEADER_BYTES,
+        RdbFileError::InvalidOperation("metadata overflow header buffer too small".to_string(),)
+    );
     out[0..4].copy_from_slice(METADATA_OVERFLOW_MAGIC);
     out[4..8].copy_from_slice(&header.format_version.to_le_bytes());
     out[8..12].copy_from_slice(&header.total_payload_bytes.to_le_bytes());
@@ -397,11 +386,10 @@ pub fn decode_native_metadata_overflow_header(
     if data.len() < 4 || &data[..4] != METADATA_OVERFLOW_MAGIC {
         return Ok(None);
     }
-    if data.len() < METADATA_OVERFLOW_HEADER_BYTES {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated metadata overflow header".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        data.len() < METADATA_OVERFLOW_HEADER_BYTES,
+        RdbFileError::InvalidOperation("truncated metadata overflow header".to_string(),)
+    );
     Ok(Some(NativeMetadataOverflowHeader {
         format_version: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
         total_payload_bytes: u32::from_le_bytes([data[8], data[9], data[10], data[11]]),
@@ -413,11 +401,12 @@ pub fn encode_native_metadata_overflow_continuation_header(
     out: &mut [u8],
     header: NativeMetadataOverflowContinuationHeader,
 ) -> RdbFileResult<()> {
-    if out.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES {
-        return Err(RdbFileError::InvalidOperation(
+    crate::bail_if!(
+        out.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES,
+        RdbFileError::InvalidOperation(
             "metadata overflow continuation header buffer too small".to_string(),
-        ));
-    }
+        )
+    );
     out[0..4].copy_from_slice(&header.next_overflow_page_id.to_le_bytes());
     out[4..8].copy_from_slice(&header.chunk_bytes.to_le_bytes());
     Ok(())
@@ -426,11 +415,12 @@ pub fn encode_native_metadata_overflow_continuation_header(
 pub fn decode_native_metadata_overflow_continuation_header(
     data: &[u8],
 ) -> RdbFileResult<NativeMetadataOverflowContinuationHeader> {
-    if data.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES {
-        return Err(RdbFileError::InvalidOperation(
+    crate::bail_if!(
+        data.len() < METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES,
+        RdbFileError::InvalidOperation(
             "truncated metadata overflow continuation header".to_string(),
-        ));
-    }
+        )
+    );
     Ok(NativeMetadataOverflowContinuationHeader {
         next_overflow_page_id: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
         chunk_bytes: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
@@ -449,11 +439,10 @@ pub fn decode_native_paged_metadata_header(
     if data.len() < 4 || &data[..4] != METADATA_MAGIC {
         return Ok(None);
     }
-    if data.len() < METADATA_HEADER_BYTES {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native paged metadata header".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        data.len() < METADATA_HEADER_BYTES,
+        RdbFileError::InvalidOperation("truncated native paged metadata header".to_string(),)
+    );
     Ok(Some(NativePagedMetadataHeader {
         format_version: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
         collection_count: u32::from_le_bytes([data[8], data[9], data[10], data[11]]),
@@ -685,25 +674,23 @@ pub fn encode_native_store_header(version: u32) -> Vec<u8> {
 }
 
 pub fn decode_native_store_header(bytes: &[u8]) -> RdbFileResult<u32> {
-    if bytes.len() < 8 {
-        return Err(RdbFileError::InvalidOperation("File too small".to_string()));
-    }
-    if &bytes[0..4] != STORE_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "Invalid magic bytes - expected RDST".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() < 8,
+        RdbFileError::InvalidOperation("File too small".to_string())
+    );
+    crate::bail_if!(
+        &bytes[0..4] != STORE_MAGIC,
+        RdbFileError::InvalidOperation("Invalid magic bytes - expected RDST".to_string(),)
+    );
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if !is_supported_store_version(version)
-        && !matches!(
-            version,
-            COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
-        )
-    {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "Unsupported version: {version}"
-        )));
-    }
+    crate::bail_if!(
+        !is_supported_store_version(version)
+            && !matches!(
+                version,
+                COMPACT_SNAPSHOT_VERSION | FOREIGN_KEY_SNAPSHOT_VERSION
+            ),
+        RdbFileError::InvalidOperation(format!("Unsupported version: {version}"))
+    );
     Ok(version)
 }
 
@@ -722,11 +709,10 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
     if version < STORE_VERSION_V3 {
         return Ok(bytes);
     }
-    if bytes.len() < 12 {
-        return Err(RdbFileError::InvalidOperation(
-            "File too small for CRC32 verification".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() < 12,
+        RdbFileError::InvalidOperation("File too small for CRC32 verification".to_string(),)
+    );
     let footer_at = bytes.len() - 4;
     let stored_crc = u32::from_le_bytes([
         bytes[footer_at],
@@ -735,11 +721,10 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
         bytes[footer_at + 3],
     ]);
     let computed_crc = native_store_dump_crc32(&bytes[..footer_at]);
-    if stored_crc != computed_crc {
-        return Err(RdbFileError::InvalidOperation(
-            "Binary store CRC32 mismatch — file corrupted".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        stored_crc != computed_crc,
+        RdbFileError::InvalidOperation("Binary store CRC32 mismatch — file corrupted".to_string(),)
+    );
     Ok(&bytes[..footer_at])
 }
 
@@ -795,28 +780,29 @@ pub fn native_store_payload_decoded(
                 RdbFileError::InvalidOperation("truncated compressed snapshot length".into())
             })?;
         let orig_len = u32::from_le_bytes(len_bytes) as usize;
-        if orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES {
-            return Err(RdbFileError::InvalidOperation(format!(
+        crate::bail_if!(
+            orig_len > SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES,
+            RdbFileError::InvalidOperation(format!(
                 "compressed snapshot claims {orig_len} bytes above safety cap"
-            )));
-        }
+            ))
+        );
         let zstd_body = &payload[20..];
         let frame_size = zstd::zstd_safe::get_frame_content_size(zstd_body).map_err(|_| {
             RdbFileError::InvalidOperation("invalid zstd snapshot frame header".into())
         })?;
-        if frame_size != Some(orig_len as u64) {
-            return Err(RdbFileError::InvalidOperation(
+        crate::bail_if!(
+            frame_size != Some(orig_len as u64),
+            RdbFileError::InvalidOperation(
                 "compressed snapshot frame size does not match declared length".into(),
-            ));
-        }
+            )
+        );
         let decompressed = zstd::bulk::decompress(zstd_body, orig_len).map_err(|err| {
             RdbFileError::InvalidOperation(format!("failed to decompress snapshot: {err}"))
         })?;
-        if decompressed.len() != orig_len {
-            return Err(RdbFileError::InvalidOperation(
-                "decompressed snapshot length mismatch".into(),
-            ));
-        }
+        crate::bail_if!(
+            decompressed.len() != orig_len,
+            RdbFileError::InvalidOperation("decompressed snapshot length mismatch".into(),)
+        );
         let mut out = Vec::with_capacity(8 + orig_len);
         out.extend_from_slice(&payload[..8]);
         out.extend_from_slice(&decompressed);
@@ -840,9 +826,10 @@ fn read_native_bytes<'a>(
     let end = pos
         .checked_add(len)
         .ok_or_else(|| RdbFileError::InvalidOperation(err.to_string()))?;
-    if end > data.len() {
-        return Err(RdbFileError::InvalidOperation(err.to_string()));
-    }
+    crate::bail_if!(
+        end > data.len(),
+        RdbFileError::InvalidOperation(err.to_string())
+    );
     let bytes = &data[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -892,11 +879,10 @@ pub(crate) fn read_native_varu32(
     let mut shift = 0u32;
     for _ in 0..5 {
         let byte = read_native_u8(data, pos, err)?;
-        if shift == 28 && byte > 15 {
-            return Err(RdbFileError::InvalidOperation(
-                "native varu32 overflow".into(),
-            ));
-        }
+        crate::bail_if!(
+            shift == 28 && byte > 15,
+            RdbFileError::InvalidOperation("native varu32 overflow".into(),)
+        );
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -917,11 +903,10 @@ pub(crate) fn read_native_varu64(
     let mut shift = 0u32;
     for _ in 0..10 {
         let byte = read_native_u8(data, pos, err)?;
-        if shift == 63 && byte > 1 {
-            return Err(RdbFileError::InvalidOperation(
-                "native varu64 overflow".into(),
-            ));
-        }
+        crate::bail_if!(
+            shift == 63 && byte > 1,
+            RdbFileError::InvalidOperation("native varu64 overflow".into(),)
+        );
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
@@ -1110,11 +1095,10 @@ pub fn encode_native_collection_roots_page(roots: &BTreeMap<String, u64>) -> Vec
 }
 
 pub fn decode_native_collection_roots_page(content: &[u8]) -> RdbFileResult<BTreeMap<String, u64>> {
-    if content.len() < 8 || &content[0..4] != NATIVE_COLLECTION_ROOTS_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native collection roots page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 8 || &content[0..4] != NATIVE_COLLECTION_ROOTS_MAGIC,
+        RdbFileError::InvalidOperation("invalid native collection roots page".to_string(),)
+    );
 
     let count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]) as usize;
     let mut pos = 8usize;
@@ -1191,11 +1175,10 @@ pub fn encode_native_manifest_summary_page(sequence: u64, events: &[ManifestEven
 }
 
 pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<NativeManifestSummary> {
-    if content.len() < 25 || &content[0..4] != NATIVE_MANIFEST_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native manifest summary page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 25 || &content[0..4] != NATIVE_MANIFEST_MAGIC,
+        RdbFileError::InvalidOperation("invalid native manifest summary page".to_string(),)
+    );
 
     let sequence = u64::from_le_bytes([
         content[4],
@@ -1266,11 +1249,12 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
         let snapshot_max = match content.get(pos).copied() {
             Some(1) => {
                 pos += 1;
-                if pos + 8 > content.len() {
-                    return Err(RdbFileError::InvalidOperation(
+                crate::bail_if!(
+                    pos + 8 > content.len(),
+                    RdbFileError::InvalidOperation(
                         "truncated native manifest snapshot_max".to_string(),
-                    ));
-                }
+                    )
+                );
                 let value = u64::from_le_bytes([
                     content[pos],
                     content[pos + 1],
@@ -1417,11 +1401,10 @@ pub fn encode_native_registry_summary_page(summary: &NativeRegistrySummary) -> V
 }
 
 pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<NativeRegistrySummary> {
-    if content.len() < 77 || &content[0..4] != NATIVE_REGISTRY_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native registry summary page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 77 || &content[0..4] != NATIVE_REGISTRY_MAGIC,
+        RdbFileError::InvalidOperation("invalid native registry summary page".to_string(),)
+    );
 
     let collection_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let index_count = u32::from_le_bytes([content[8], content[9], content[10], content[11]]);
@@ -1534,11 +1517,12 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         let updated_at_unix_ms = read_u128(content, &mut pos);
         let last_run_sequence =
             read_flagged_u64(content, &mut pos, "native analytics job run sequence")?;
-        if pos + 2 > content.len() {
-            return Err(RdbFileError::InvalidOperation(
+        crate::bail_if!(
+            pos + 2 > content.len(),
+            RdbFileError::InvalidOperation(
                 "truncated native analytics job metadata count".to_string(),
-            ));
-        }
+            )
+        );
         let metadata_count = u16::from_le_bytes([content[pos], content[pos + 1]]) as usize;
         pos += 2;
         let mut metadata = BTreeMap::new();
@@ -1646,11 +1630,10 @@ pub fn encode_native_recovery_summary_page(summary: &NativeRecoverySummary) -> V
 }
 
 pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<NativeRecoverySummary> {
-    if content.len() < 30 || &content[0..4] != NATIVE_RECOVERY_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native recovery summary page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 30 || &content[0..4] != NATIVE_RECOVERY_MAGIC,
+        RdbFileError::InvalidOperation("invalid native recovery summary page".to_string(),)
+    );
 
     let snapshot_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let export_count = u32::from_le_bytes([content[8], content[9], content[10], content[11]]);
@@ -1739,11 +1722,10 @@ pub fn encode_native_catalog_summary_page(summary: &NativeCatalogSummary) -> Vec
 }
 
 pub fn decode_native_catalog_summary_page(content: &[u8]) -> RdbFileResult<NativeCatalogSummary> {
-    if content.len() < 25 || &content[0..4] != NATIVE_CATALOG_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native catalog summary page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 25 || &content[0..4] != NATIVE_CATALOG_MAGIC,
+        RdbFileError::InvalidOperation("invalid native catalog summary page".to_string(),)
+    );
 
     let collection_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let mut pos = 8usize;
@@ -1806,19 +1788,17 @@ pub fn encode_native_metadata_state_summary_page(summary: &NativeMetadataStateSu
 pub fn decode_native_metadata_state_summary_page(
     content: &[u8],
 ) -> RdbFileResult<NativeMetadataStateSummary> {
-    if content.len() < 22 || &content[0..4] != NATIVE_METADATA_STATE_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native metadata state page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 22 || &content[0..4] != NATIVE_METADATA_STATE_MAGIC,
+        RdbFileError::InvalidOperation("invalid native metadata state page".to_string(),)
+    );
 
     let mut pos = 4usize;
     let protocol_version = read_native_string(content, &mut pos)?;
-    if pos + 16 > content.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native metadata state timestamp".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        pos + 16 > content.len(),
+        RdbFileError::InvalidOperation("truncated native metadata state timestamp".to_string(),)
+    );
     let generated_at_unix_ms = read_u128(content, &mut pos);
     let last_loaded_from = read_flagged_string(content, &mut pos)?;
     let last_healed_at_unix_ms =
@@ -1848,18 +1828,16 @@ pub fn encode_native_blob_page(next_page: u32, chunk: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode_native_blob_page(content: &[u8]) -> RdbFileResult<(u32, Vec<u8>)> {
-    if content.len() < NATIVE_BLOB_PAGE_HEADER_BYTES || &content[0..4] != NATIVE_BLOB_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native blob page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < NATIVE_BLOB_PAGE_HEADER_BYTES || &content[0..4] != NATIVE_BLOB_MAGIC,
+        RdbFileError::InvalidOperation("invalid native blob page".to_string(),)
+    );
     let next_page = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let chunk_len = u32::from_le_bytes([content[8], content[9], content[10], content[11]]) as usize;
-    if NATIVE_BLOB_PAGE_HEADER_BYTES + chunk_len > content.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native blob page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        NATIVE_BLOB_PAGE_HEADER_BYTES + chunk_len > content.len(),
+        RdbFileError::InvalidOperation("truncated native blob page".to_string(),)
+    );
     Ok((
         next_page,
         content[NATIVE_BLOB_PAGE_HEADER_BYTES..NATIVE_BLOB_PAGE_HEADER_BYTES + chunk_len].to_vec(),
@@ -1886,11 +1864,10 @@ pub fn encode_native_vector_artifact_store_page(
 pub fn decode_native_vector_artifact_store_page(
     content: &[u8],
 ) -> RdbFileResult<Vec<NativeVectorArtifactPageSummary>> {
-    if content.len() < 8 || &content[0..4] != NATIVE_VECTOR_ARTIFACT_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid native vector artifact store page".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        content.len() < 8 || &content[0..4] != NATIVE_VECTOR_ARTIFACT_MAGIC,
+        RdbFileError::InvalidOperation("invalid native vector artifact store page".to_string(),)
+    );
     let count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]) as usize;
     let mut pos = 8usize;
     let mut summaries = Vec::with_capacity(page_cap(count, content, pos, 28));

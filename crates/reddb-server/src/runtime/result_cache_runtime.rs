@@ -282,12 +282,12 @@ fn decode_result_cache_payload(
     }
 
     Some((
-        RuntimeQueryResult {
+        RuntimeQueryResult::new(
             query,
             mode,
             statement,
             engine,
-            result: crate::storage::query::unified::UnifiedResult {
+            crate::storage::query::unified::UnifiedResult {
                 columns,
                 records,
                 stats,
@@ -295,9 +295,7 @@ fn decode_result_cache_payload(
             },
             affected_rows,
             statement_type,
-            bookmark: None,
-            notice: None,
-        },
+        ),
         scopes,
         data_epoch,
     ))
@@ -1362,7 +1360,7 @@ mod crash_tests {
 
     #[test]
     fn result_cache_format_waits_for_wal_capture_to_finish() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let during_capture = runtime.result_cache_snapshot().0;
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
@@ -1399,7 +1397,7 @@ mod crash_tests {
     fn uncached_native_read_frame_does_not_initialize_result_cache_format() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let _frame = StatementExecutionFrame::build(
             &runtime,
             StatementIdentity::UncachedText("SEARCH CONTEXT"),
@@ -1430,7 +1428,7 @@ mod crash_tests {
         );
 
         let hits = runtime.inner.result_cache_hits.load(Ordering::Relaxed);
-        assert_eq!(runtime.exec(sql).result.records.len(), 1);
+        assert_eq!(runtime.rows(sql).len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 1,
@@ -1443,7 +1441,7 @@ mod crash_tests {
             runtime.inner.result_blob_entries.read().4.is_empty(),
             "the sweeper moves it to the durable tier"
         );
-        assert_eq!(runtime.exec(sql).result.records.len(), 1);
+        assert_eq!(runtime.rows(sql).len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 2
@@ -1498,7 +1496,7 @@ mod crash_tests {
         assert!(wal_bytes() > before);
 
         runtime.exec("DELETE FROM attachments WHERE id = 1");
-        assert!(runtime.exec(sql).result.records.is_empty());
+        assert!(runtime.rows(sql).is_empty());
     }
 
     #[test]
@@ -1522,9 +1520,7 @@ mod crash_tests {
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
-                .exec("SELECT id FROM promotion_gate ORDER BY id")
-                .result
-                .records
+                .rows("SELECT id FROM promotion_gate ORDER BY id")
                 .len();
             read_tx.send(rows).expect("report read");
         });
@@ -1557,9 +1553,7 @@ mod crash_tests {
         let before = runtime.result_cache_metrics();
         assert_eq!(
             runtime
-                .exec("SELECT id FROM promotion_gate ORDER BY id")
-                .result
-                .records
+                .rows("SELECT id FROM promotion_gate ORDER BY id")
                 .len(),
             2
         );
@@ -1677,11 +1671,7 @@ mod crash_tests {
         let reader = runtime.clone();
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
-            let rows = reader
-                .exec("SELECT id FROM live_gap ORDER BY id")
-                .result
-                .records
-                .len();
+            let rows = reader.rows("SELECT id FROM live_gap ORDER BY id").len();
             read_tx.send(rows).expect("report rows");
         });
         let early = read_rx.recv_timeout(Duration::from_secs(2));
@@ -2023,11 +2013,7 @@ mod crash_tests {
         );
         let before = runtime.result_cache_metrics();
         assert_eq!(
-            runtime
-                .exec("SELECT id FROM warm_fence ORDER BY id")
-                .result
-                .records
-                .len(),
+            runtime.rows("SELECT id FROM warm_fence ORDER BY id").len(),
             1
         );
         assert_eq!(

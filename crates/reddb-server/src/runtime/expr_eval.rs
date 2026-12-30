@@ -316,9 +316,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     ) -> crate::RedDBResult<Option<Value>> {
         if self.in_condition {
             self.wrong_type.set(by_value);
-            return Err(crate::RedDBError::Query(format!(
-                "a condition cannot be evaluated: {what}"
-            )));
+            crate::bail!(Query, "a condition cannot be evaluated: {what}");
         }
         Ok(None)
     }
@@ -368,16 +366,15 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                     crate::RedDBError::Query(message.into())
                 });
         }
-        if matches!(name, "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE") {
-            return Err(crate::RedDBError::Query(format!(
-                "{name} requires a grouped time_bucket_gapfill projection"
-            )));
-        }
-        if name == "CRON_OCCURRENCES" {
-            return Err(crate::RedDBError::Query(
-                "cron_occurrences requires a top-level SELECT projection".into(),
-            ));
-        }
+        crate::bail_if!(
+            matches!(name, "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE"),
+            Query,
+            "{name} requires a grouped time_bucket_gapfill projection"
+        );
+        crate::bail_if!(
+            name == "CRON_OCCURRENCES",
+            crate::RedDBError::query("cron_occurrences requires a top-level SELECT projection")
+        );
         if matches!(name, "CRON" | "CRON_NEXT" | "CRON_OVERLAPS") {
             return reddb_engine::query::runtime::value_functions::evaluate_cron_function(
                 name, args,
@@ -409,11 +406,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 }
                 Err(_) => Err(EvalError::InvalidRegularExpression),
             }
-            .map_err(|error| crate::RedDBError::Query(error.to_string()));
+            .map_err(crate::RedDBError::query);
         }
         if name == "EMBED" {
             let text = args.first().ok_or_else(|| {
-                crate::RedDBError::Query("EMBED needs a text as its first argument".into())
+                crate::RedDBError::query("EMBED needs a text as its first argument")
             })?;
             return embed_text(text, args.get(1)).map(Some);
         }
@@ -435,9 +432,10 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             return function.evaluate(args).map(Some).ok_or_else(|| {
                 self.wrong_type.set(true);
                 let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
-                crate::RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "{name} cannot compare arguments of types {argument_types:?}",
-                ))
+                )
             });
         }
         let result =
@@ -464,9 +462,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         Ok(result)
     }
     fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
-        Err(crate::RedDBError::Query(format!(
-            "numeric overflow in {operation}"
-        )))
+        Err(crate::err!(Query, "numeric overflow in {operation}"))
     }
 }
 
@@ -958,21 +954,21 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         None | Some(Value::Null) => "",
         Some(Value::Text(name)) => name.as_ref(),
         Some(_) => {
-            return Err(crate::RedDBError::Query(
-                "EMBED: the provider must be a text".into(),
+            return Err(crate::RedDBError::query(
+                "EMBED: the provider must be a text",
             ))
         }
     };
     let runtime = super::execution_context::statement_runtime()
-        .ok_or_else(|| crate::RedDBError::Query("EMBED requires an active statement".into()))?;
+        .ok_or_else(|| crate::RedDBError::query("EMBED requires an active statement"))?;
     let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
     super::ai::provider_gate::enforce(&runtime, &provider)?;
-    if !provider.is_openai_compatible() {
-        return Err(crate::RedDBError::Query(format!(
-            "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
-            provider.token()
-        )));
-    }
+    crate::bail_if!(
+        !provider.is_openai_compatible(),
+        Query,
+        "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
+        provider.token()
+    );
     let crate::ai::AiConnection { api_key, api_base } =
         crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
     let request = crate::ai::OpenAiEmbeddingRequest {
@@ -994,7 +990,7 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         .into_iter()
         .next()
         .map(Value::Vector)
-        .ok_or_else(|| crate::RedDBError::Query("EMBED: the provider sent no embedding".into()))
+        .ok_or_else(|| crate::RedDBError::query("EMBED: the provider sent no embedding"))
 }
 
 pub(super) fn dispatch_model_function_public(
@@ -1580,9 +1576,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     );
                     true
                 });
-                if cancelled || scan_res.is_err() {
-                    return Err(());
-                }
+                crate::bail_if!(cancelled || scan_res.is_err(), ());
                 Ok(out)
             };
 
@@ -1636,9 +1630,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
                         true
                     });
-                        if cancelled || scan_res.is_err() {
-                            return Err(());
-                        }
+                        crate::bail_if!(cancelled || scan_res.is_err(), ());
                         Ok(min_ts)
                     };
                 match engine.try_refresh_with_lookback(
@@ -2860,7 +2852,7 @@ mod tests {
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
 
-        let rt = crate::RedDBRuntime::in_memory().expect("");
+        let rt = crate::RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
         );
@@ -2932,7 +2924,7 @@ mod kv_function_tests {
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.fresh = 'visible'");
         assert_eq!(select(&rt, NEW), Value::text("visible"));
@@ -2962,7 +2954,7 @@ mod kv_function_tests {
 
     #[test]
     fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.prior = 'committed'");
         set_current_connection_id(901);

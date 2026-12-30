@@ -76,9 +76,7 @@ pub fn try_is_chain(store: &UnifiedStore, collection: &str) -> RedDBResult<bool>
     match store.try_get_config(&kind_key(collection))? {
         None => Ok(false),
         Some(Value::Text(kind)) => Ok(kind.as_ref() == CHAIN_KIND_TAG),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted collection kind".into(),
-        )),
+        Some(_) => Err(RedDBError::query("invalid persisted collection kind")),
     }
 }
 
@@ -138,9 +136,7 @@ fn visit_chain_rows(
         |entity| {
             let result = match &entity.data {
                 EntityData::Row(row) => consume(row),
-                _ => Err(RedDBError::Query(
-                    "blockchain contains a non-row record".into(),
-                )),
+                _ => Err(RedDBError::query("blockchain contains a non-row record")),
             };
             match result {
                 Ok(()) => true,
@@ -161,9 +157,7 @@ fn chain_row_u64(row: &RowData, field: &str) -> RedDBResult<u64> {
     match row.get_field(field) {
         Some(Value::UnsignedInteger(value)) => Ok(*value),
         Some(Value::Integer(value)) if *value >= 0 => Ok(*value as u64),
-        _ => Err(RedDBError::Query(format!(
-            "invalid blockchain field {field}"
-        ))),
+        _ => Err(crate::err!(Query, "invalid blockchain field {field}")),
     }
 }
 
@@ -172,10 +166,8 @@ fn chain_row_hash(row: &RowData, field: &str) -> RedDBResult<[u8; 32]> {
         Some(Value::Blob(bytes)) => bytes
             .as_slice()
             .try_into()
-            .map_err(|_| RedDBError::Query(format!("invalid blockchain field {field}"))),
-        _ => Err(RedDBError::Query(format!(
-            "invalid blockchain field {field}"
-        ))),
+            .map_err(|_| crate::err!(Query, "invalid blockchain field {field}")),
+        _ => Err(crate::err!(Query, "invalid blockchain field {field}")),
     }
 }
 
@@ -210,7 +202,7 @@ pub fn chain_conflict_error(
         server_now_ms,
         reason.replace('"', "'")
     );
-    crate::api::RedDBError::InvalidOperation(format!("BlockchainConflict:{body}"))
+    crate::err!(InvalidOperation, "BlockchainConflict:{body}")
 }
 
 pub fn now_ms() -> u64 {
@@ -349,9 +341,10 @@ pub fn try_verify_chain_outcome(
 }
 
 fn verify_collected_blocks(blocks: &[Block]) -> RedDBResult<Option<VerifyChainOutcome>> {
-    if blocks.is_empty() {
-        return Err(RedDBError::Query("blockchain has no genesis block".into()));
-    }
+    crate::bail_if!(
+        blocks.is_empty(),
+        RedDBError::query("blockchain has no genesis block")
+    );
     let checked = blocks.len() as u64;
     Ok(Some(match verify_chain(blocks) {
         VerifyReport::Ok => VerifyChainOutcome {
@@ -409,8 +402,8 @@ pub fn try_is_integrity_broken_persisted(
         None => Ok(None),
         Some(Value::Text(tag)) if tag.as_ref() == INTEGRITY_BROKEN => Ok(Some(true)),
         Some(Value::Text(tag)) if tag.as_ref() == INTEGRITY_OK => Ok(Some(false)),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted blockchain integrity flag".into(),
+        Some(_) => Err(RedDBError::query(
+            "invalid persisted blockchain integrity flag",
         )),
     }
 }

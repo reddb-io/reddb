@@ -25,16 +25,15 @@ fn default_max_inflight_per_principal(max_handlers: usize) -> usize {
 }
 
 pub fn validate_max_handlers(value: usize) -> Result<usize, String> {
-    if value == 0 {
-        return Err("http max_handlers must be >= 1".to_string());
-    }
+    crate::bail_if!(value == 0, "http max_handlers must be >= 1".to_string());
     Ok(value)
 }
 
 pub fn validate_execution_workers(value: usize) -> Result<usize, String> {
-    if value == 0 {
-        return Err("http execution_workers must be >= 1".to_string());
-    }
+    crate::bail_if!(
+        value == 0,
+        "http execution_workers must be >= 1".to_string()
+    );
     Ok(value)
 }
 
@@ -43,20 +42,20 @@ pub fn validate_max_inflight_per_principal(value: usize) -> Result<usize, String
 }
 
 pub fn validate_handler_timeout_ms(value: u64) -> Result<u64, String> {
-    if value < MIN_HANDLER_TIMEOUT_MS {
-        return Err(format!(
-            "http handler_timeout_ms must be >= {MIN_HANDLER_TIMEOUT_MS}"
-        ));
-    }
+    crate::bail_if!(
+        value < MIN_HANDLER_TIMEOUT_MS,
+        format!("http handler_timeout_ms must be >= {MIN_HANDLER_TIMEOUT_MS}")
+    );
     Ok(value)
 }
 
 pub fn validate_retry_after_secs(value: u64) -> Result<u64, String> {
-    if !(MIN_RETRY_AFTER_SECS..=MAX_RETRY_AFTER_SECS).contains(&value) {
-        return Err(format!(
+    crate::bail_if!(
+        !(MIN_RETRY_AFTER_SECS..=MAX_RETRY_AFTER_SECS).contains(&value),
+        format!(
             "http retry_after_secs must be in [{MIN_RETRY_AFTER_SECS}, {MAX_RETRY_AFTER_SECS}]"
-        ));
-    }
+        )
+    );
     Ok(value)
 }
 

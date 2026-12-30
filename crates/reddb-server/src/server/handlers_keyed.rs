@@ -328,39 +328,38 @@ fn path_parts(rest: &str) -> Vec<&str> {
 fn keyed_path(collection: &str, key: &str) -> Result<String, HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if !valid_keyed_ident(&collection) {
-        return Err(json_error(
-            400,
-            "collection contains unsupported characters",
-        ));
-    }
-    if key.is_empty() {
-        return Err(json_error(400, "key contains unsupported characters"));
-    }
+    crate::bail_if!(
+        !valid_keyed_ident(&collection),
+        json_error(400, "collection contains unsupported characters",)
+    );
+    crate::bail_if!(
+        key.is_empty(),
+        json_error(400, "key contains unsupported characters")
+    );
     Ok(format!("{collection}.{}", keyed_key_sql_segment(&key)))
 }
 
 fn decoded_http_kv_target(collection: &str, key: &str) -> Result<(String, String), HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if collection.is_empty() || key.is_empty() {
-        return Err(json_error(400, "collection and key are required"));
-    }
+    crate::bail_if!(
+        collection.is_empty() || key.is_empty(),
+        json_error(400, "collection and key are required")
+    );
     Ok((collection, key))
 }
 
 fn keyed_target(collection: &str, key: &str) -> Result<(String, String), HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if !valid_keyed_ident(&collection) {
-        return Err(json_error(
-            400,
-            "collection contains unsupported characters",
-        ));
-    }
-    if !valid_keyed_ident(&key) {
-        return Err(json_error(400, "key contains unsupported characters"));
-    }
+    crate::bail_if!(
+        !valid_keyed_ident(&collection),
+        json_error(400, "collection contains unsupported characters",)
+    );
+    crate::bail_if!(
+        !valid_keyed_ident(&key),
+        json_error(400, "key contains unsupported characters")
+    );
     Ok((collection, key))
 }
 
@@ -539,8 +538,7 @@ mod b130_tests {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(|| {
-                let runtime = RedDBRuntime::in_memory()
-                    .expect("");
+                let runtime = RedDBRuntime::mem();
                 runtime.exec("CREATE KV b130_secrets");
                 runtime
                     .exec("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'");
@@ -578,8 +576,7 @@ mod b130_tests {
                 assert_eq!(permitted.0, 200);
                 assert!(permitted.1.contains("B130_PRIVATE_CANARY"));
 
-                let open = RedDBRuntime::in_memory()
-                    .expect("");
+                let open = RedDBRuntime::mem();
                 open.exec("CREATE KV b130_open");
                 open.exec("KV PUT b130_open.token = 'B130_OPEN_CANARY'");
                 let open_server = RedDBServer::new(open);

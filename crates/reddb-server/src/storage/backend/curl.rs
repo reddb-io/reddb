@@ -65,11 +65,10 @@ fn add_option(
     value: &str,
     shown: &str,
 ) -> Result<(), BackendError> {
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(BackendError::Config(format!(
-            "{shown} contains a line break or a NUL character"
-        )));
-    }
+    crate::bail_if!(
+        value.contains(['\r', '\n', '\0']),
+        BackendError::Config(format!("{shown} contains a line break or a NUL character"))
+    );
     let value = value.replace('\\', "\\\\").replace('"', "\\\"");
     config.push_str(&format!("{option} = \"{value}\"\n"));
     Ok(())
@@ -114,7 +113,7 @@ pub(super) mod tests {
         answer: &str,
         request: impl FnOnce() -> T,
     ) -> (T, Seen) {
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let at = dir.path().display();
         let script = dir.path().join("curl.sh");
         let text = format!(
@@ -129,12 +128,12 @@ done
 cat '{at}/answer'
 "#
         );
-        std::fs::write(&script, text).expect("script");
-        std::fs::write(dir.path().join("answer"), answer).expect("answer");
+        std::fs::write(&script, text).expect("");
+        std::fs::write(dir.path().join("answer"), answer).expect("");
         STAND_IN.set(Some(script));
         let result = request();
         STAND_IN.set(None);
-        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect("read");
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect("");
         let seen = Seen {
             args: read("args"),
             input: read("input"),
@@ -144,7 +143,7 @@ cat '{at}/answer'
             assert_eq!(read("rights").trim(), "-rw-------");
         }
         for file in seen.args.lines().filter_map(|arg| arg.strip_prefix('@')) {
-            assert!(!std::path::Path::new(file).exists(), "{file} stays");
+            assert!(!std::path::Path::new(file).exists());
         }
         (result, seen)
     }
@@ -177,8 +176,8 @@ header = "Authorization: Bearer to\"k\\en"
             let in_address = run(&[], value, &[], None);
             for result in [in_header, in_address] {
                 let text = result.expect_err("refused").to_string();
-                assert!(text.contains("contains a line break"), "{text}");
-                assert!(!text.contains("made-up"), "{text}");
+                assert!(text.contains("contains a line break"));
+                assert!(!text.contains("made-up"));
             }
         }
     }

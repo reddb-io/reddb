@@ -48,11 +48,7 @@ fn view_body_filters_rows_via_select_from_view_impl() {
     exec(&rt, "DROP VIEW active_users");
     assert!(
         rt.execute_query("SELECT * FROM active_users").is_err()
-            || rt
-                .exec("SELECT * FROM active_users")
-                .result
-                .records
-                .is_empty()
+            || rt.rows("SELECT * FROM active_users").is_empty()
     );
 }
 

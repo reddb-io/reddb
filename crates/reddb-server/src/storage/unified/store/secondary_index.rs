@@ -208,11 +208,10 @@ impl UnifiedStore {
             let Some(length) = spec.projector.project(&entity, &mut key)? else {
                 continue;
             };
-            if length > key.len() {
-                return Err(StoreError::Serialization(
-                    "secondary key exceeds its bounded buffer".into(),
-                ));
-            }
+            crate::bail_if!(
+                length > key.len(),
+                StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
+            );
             let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
             posting[..length].copy_from_slice(&key[..length]);
             posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
@@ -294,29 +293,28 @@ impl UnifiedStore {
         optional: bool,
     ) -> Result<(), StoreError> {
         let collection = Self::canonical_collection(collection);
-        if name.is_empty() || name.len() > 1024 || identity.codec_version == 0 {
-            return Err(StoreError::Serialization(
-                "invalid secondary index identity".into(),
-            ));
-        }
+        crate::bail_if!(
+            name.is_empty() || name.len() > 1024 || identity.codec_version == 0,
+            StoreError::Serialization("invalid secondary index identity".into(),)
+        );
         let _publication = self.vault_publication_lock.lock();
-        if self.config.resident_memory_bytes_max.is_none()
-            || (self.commit.is_none() && !self.is_read_only())
-        {
-            return Err(StoreError::Serialization(
+        crate::bail_if!(
+            self.config.resident_memory_bytes_max.is_none()
+                || (self.commit.is_none() && !self.is_read_only()),
+            StoreError::Serialization(
                 "secondary trees require disk residency and durable page ownership".into(),
-            ));
-        }
-        if !self.resident.collections.read().contains_key(collection) {
-            return Err(StoreError::CollectionNotFound(collection.into()));
-        }
+            )
+        );
+        crate::bail_if!(
+            !self.resident.collections.read().contains_key(collection),
+            StoreError::CollectionNotFound(collection.into())
+        );
         let mut specs = self.secondary_index_specs.write();
         let indices = specs.entry(collection.to_owned()).or_default();
-        if !indices.contains_key(name) && indices.len() >= 4096 {
-            return Err(StoreError::Serialization(
-                "too many secondary indexes".into(),
-            ));
-        }
+        crate::bail_if!(
+            !indices.contains_key(name) && indices.len() >= 4096,
+            StoreError::Serialization("too many secondary indexes".into(),)
+        );
         indices.insert(
             name.to_owned(),
             SecondaryIndexSpec {
@@ -709,11 +707,10 @@ impl UnifiedStore {
                 let Some(length) = spec.projector.project(&entity, &mut key)? else {
                     continue;
                 };
-                if length > key.len() {
-                    return Err(StoreError::Serialization(
-                        "secondary key exceeds its bounded buffer".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    length > key.len(),
+                    StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
+                );
                 let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
                 posting[..length].copy_from_slice(&key[..length]);
                 posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());

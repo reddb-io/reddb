@@ -8,7 +8,7 @@ use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_i
 use reddb::RedDBRuntime;
 
 fn read_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 #[test]

@@ -104,10 +104,7 @@ fn a_statement_whose_write_fails_leaves_nothing() {
         let store = runtime.db().store();
         let fail = &store.test_fail_deferred_wal_append;
         fail.store(true, Ordering::Release);
-        let error = runtime
-            .execute_query(statement)
-            .expect_err("a failed write")
-            .to_string();
+        let error = runtime.exec_err(statement).to_string();
         assert!(error.contains("injected"));
         assert!(!fail.load(Ordering::Acquire));
         drop(store);

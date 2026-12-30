@@ -46,9 +46,10 @@ impl HttpTlsProfile {
                 ));
             }
         };
-        if profile != Self::Default && !cfg!(feature = "http-tls-pq") {
-            return Err(PQ_BUILD_REQUIRED.to_string());
-        }
+        crate::bail_if!(
+            profile != Self::Default && !cfg!(feature = "http-tls-pq"),
+            PQ_BUILD_REQUIRED.to_string()
+        );
         Ok(profile)
     }
 }
@@ -95,9 +96,10 @@ pub(crate) fn build_server_config_with_profile(
     let certs = rustls_pemfile::certs(&mut BufReader::new(&cert_pem[..]))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("decode cert PEM: {err}"))?;
-    if certs.is_empty() {
-        return Err("TLS cert PEM contained no certificates".into());
-    }
+    crate::bail_if!(
+        certs.is_empty(),
+        "TLS cert PEM contained no certificates".into()
+    );
     let key = rustls_pemfile::private_key(&mut BufReader::new(&key_pem[..]))
         .map_err(|err| format!("decode key PEM: {err}"))?
         .ok_or("TLS key PEM contained no private key")?;
@@ -118,9 +120,10 @@ pub(crate) fn build_server_config_with_profile(
             rustls_pemfile::certs(&mut BufReader::new(&ca_pem[..]))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("decode mTLS client CA PEM: {err}"))?;
-        if ca_certs.is_empty() {
-            return Err("mTLS client CA PEM contained no certificates".into());
-        }
+        crate::bail_if!(
+            ca_certs.is_empty(),
+            "mTLS client CA PEM contained no certificates".into()
+        );
         for cert in ca_certs {
             roots.add(cert)?;
         }
@@ -152,12 +155,8 @@ pub(crate) fn build_server_config_with_profile(
 
 pub fn auto_generate_dev_cert(dir: &Path) -> Result<HttpTlsConfig, Box<dyn std::error::Error>> {
     let dev_flag = std::env::var("RED_HTTP_TLS_DEV").unwrap_or_default();
-    if !matches!(dev_flag.as_str(), "1" | "true" | "yes" | "on") {
-        return Err(
-            "refusing to auto-generate HTTP TLS cert: set RED_HTTP_TLS_DEV=1 to opt into self-signed dev certs"
-                .into(),
-        );
-    }
+    crate::bail_if!(!matches!(dev_flag.as_str(), "1" | "true" | "yes" | "on"), "refusing to auto-generate HTTP TLS cert: set RED_HTTP_TLS_DEV=1 to opt into self-signed dev certs"
+                .into());
 
     let cert_path = dir.join("http-tls-cert.pem");
     let key_path = dir.join("http-tls-key.pem");
@@ -268,7 +267,7 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let telemetry = Arc::clone(runtime.node_load_telemetry());
         let server = RedDBServer::new(runtime).with_websocket_allowed_origins(vec![ORIGIN.into()]);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");

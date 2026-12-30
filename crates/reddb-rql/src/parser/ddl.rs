@@ -38,13 +38,10 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CONTEXT_INDEX")? {
                 context_index_enabled = self.parse_bool_assign()?;
             } else if self.consume_ident_ci("CONTEXT")? {
-                if !self.consume(&Token::Index)? {
-                    return Err(ParseError::expected(
-                        vec!["INDEX"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Index)?,
+                    ParseError::expected(vec!["INDEX"], self.peek(), self.position(),)
+                );
                 self.expect(Token::On)?;
                 self.expect(Token::LParen)?;
                 loop {
@@ -103,13 +100,10 @@ impl<'a> Parser<'a> {
             if !primary_key && self.consume(&Token::Foreign)? {
                 self.expect(Token::Key)?;
                 let columns = self.parse_constraint_columns()?;
-                if !self.consume_ident_ci("REFERENCES")? {
-                    return Err(ParseError::expected(
-                        vec!["REFERENCES"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("REFERENCES")?,
+                    ParseError::expected(vec!["REFERENCES"], self.peek(), self.position(),)
+                );
                 let parent = self.parse_collection_name()?;
                 let parent_columns = self.parse_constraint_columns()?;
                 let action = if self.consume(&Token::On)? {
@@ -214,9 +208,10 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-        if self.check(&Token::Document) {
-            return Err(ParseError::document_create_table(self.position()));
-        }
+        crate::bail_if!(
+            self.check(&Token::Document),
+            ParseError::document_create_table(self.position())
+        );
 
         let as_select = if temporary && self.consume(&Token::As)? {
             let start = self.position().offset as usize;
@@ -271,13 +266,10 @@ impl<'a> Parser<'a> {
                 if self.consume_ident_ci("CONTEXT_INDEX")? {
                     context_index_enabled = self.parse_bool_assign()?;
                 } else if self.consume_ident_ci("CONTEXT")? {
-                    if !self.consume(&Token::Index)? {
-                        return Err(ParseError::expected(
-                            vec!["INDEX"],
-                            self.peek(),
-                            self.position(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        !self.consume(&Token::Index)?,
+                        ParseError::expected(vec!["INDEX"], self.peek(), self.position(),)
+                    );
                     self.expect(Token::On)?;
                     self.expect(Token::LParen)?;
                     loop {
@@ -294,28 +286,31 @@ impl<'a> Parser<'a> {
                     self.expect(Token::Eq)?;
                     description = Some(self.parse_description()?);
                 } else if self.consume_ident_ci("EMBED")? {
-                    if ai_policy.embed.is_some() {
-                        return Err(ParseError::new(
+                    crate::bail_if!(
+                        ai_policy.embed.is_some(),
+                        ParseError::new(
                             "duplicate EMBED clause in AI policy".to_string(),
                             self.position(),
-                        ));
-                    }
+                        )
+                    );
                     ai_policy.embed = Some(self.parse_ai_embed_policy()?);
                 } else if self.consume_ident_ci("MODERATE")? {
-                    if ai_policy.moderate.is_some() {
-                        return Err(ParseError::new(
+                    crate::bail_if!(
+                        ai_policy.moderate.is_some(),
+                        ParseError::new(
                             "duplicate MODERATE clause in AI policy".to_string(),
                             self.position(),
-                        ));
-                    }
+                        )
+                    );
                     ai_policy.moderate = Some(self.parse_ai_moderate_policy()?);
                 } else if self.consume_ident_ci("VISION")? {
-                    if ai_policy.vision.is_some() {
-                        return Err(ParseError::new(
+                    crate::bail_if!(
+                        ai_policy.vision.is_some(),
+                        ParseError::new(
                             "duplicate VISION clause in AI policy".to_string(),
                             self.position(),
-                        ));
-                    }
+                        )
+                    );
                     ai_policy.vision = Some(self.parse_ai_vision_policy()?);
                 } else if self.consume_ident_ci("APPEND_ONLY")? {
                     append_only = self.parse_bool_assign()?;
@@ -390,13 +385,10 @@ impl<'a> Parser<'a> {
         };
         loop {
             if !append_only && self.consume_ident_ci("APPEND")? {
-                if !self.consume_ident_ci("ONLY")? {
-                    return Err(ParseError::expected(
-                        vec!["ONLY"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("ONLY")?,
+                    ParseError::expected(vec!["ONLY"], self.peek(), self.position(),)
+                );
                 append_only = true;
             } else if as_select.is_none() && self.consume_ident_ci("FLEXIBLE")? {
                 self.assign_schema_mode(
@@ -454,16 +446,17 @@ impl<'a> Parser<'a> {
         next: reddb_types::catalog::SchemaMode,
     ) -> Result<(), ParseError> {
         if let Some(existing) = *slot {
-            if existing != next {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                existing != next,
+                ParseError::new(
                     format!(
                         "conflicting schema mode clauses: '{}' vs '{}'",
                         existing.as_str(),
                         next.as_str()
                     ),
                     self.position(),
-                ));
-            }
+                )
+            );
         }
         *slot = Some(next);
         Ok(())
@@ -609,39 +602,27 @@ impl<'a> Parser<'a> {
         let name = self.parse_collection_name()?;
         let vault_own_master_key =
             if model == CollectionModel::VAULT && self.consume(&Token::With)? {
-                if !self.consume_ident_ci("OWN")? {
-                    return Err(ParseError::expected(
-                        vec!["OWN"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume_ident_ci("MASTER")? {
-                    return Err(ParseError::expected(
-                        vec!["MASTER"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume(&Token::Key)? && !self.consume_ident_ci("KEY")? {
-                    return Err(ParseError::expected(
-                        vec!["KEY"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("OWN")?,
+                    ParseError::expected(vec!["OWN"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume_ident_ci("MASTER")?,
+                    ParseError::expected(vec!["MASTER"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume(&Token::Key)? && !self.consume_ident_ci("KEY")?,
+                    ParseError::expected(vec!["KEY"], self.peek(), self.position(),)
+                );
                 true
             } else {
                 false
             };
         let analytics_config = if model == CollectionModel::GRAPH && self.consume(&Token::With)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("ANALYTICS")?,
+                ParseError::expected(vec!["ANALYTICS"], self.peek(), self.position(),)
+            );
             self.parse_analytics_clause()?
         } else {
             Vec::new()
@@ -679,12 +660,13 @@ impl<'a> Parser<'a> {
                     self.position(),
                 )
             })?;
-            if views.iter().any(|view| view.output == output) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                views.iter().any(|view| view.output == output),
+                ParseError::new(
                     format!("duplicate analytics output '{output_name}'"),
                     self.position(),
-                ));
-            }
+                )
+            );
             let mut view = AnalyticsViewDescriptor {
                 output,
                 algorithm: None,
@@ -725,12 +707,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        if views.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            views.is_empty(),
+            ParseError::new(
                 "WITH ANALYTICS requires at least one output".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(views)
     }
 
@@ -772,13 +755,10 @@ impl<'a> Parser<'a> {
     pub fn parse_create_collection_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-        if !self.consume_ident_ci("KIND")? {
-            return Err(ParseError::expected(
-                vec!["KIND"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("KIND")?,
+            ParseError::expected(vec!["KIND"], self.peek(), self.position(),)
+        );
         let mut kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let part = self.expect_ident_or_keyword()?.to_ascii_lowercase();
@@ -786,20 +766,18 @@ impl<'a> Parser<'a> {
             kind.push_str(&part);
         }
         let (vector_dimension, vector_metric) = if kind == "vector.turbo" {
-            if !self.consume_ident_ci("DIM")? {
-                return Err(ParseError::expected(
-                    vec!["DIM"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("DIM")?,
+                ParseError::expected(vec!["DIM"], self.peek(), self.position(),)
+            );
             let dimension = self.parse_integer()?;
-            if dimension <= 0 {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                dimension <= 0,
+                ParseError::new(
                     "VECTOR DIM must be a positive integer".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             let metric = if self.consume(&Token::Metric)? {
                 self.parse_distance_metric()?
             } else {
@@ -881,32 +859,31 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        if out.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            out.is_empty(),
+            ParseError::new(
                 "SIGNED_BY list must contain at least one pubkey".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(out)
     }
 
     pub fn parse_create_vector_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-        if !self.consume_ident_ci("DIM")? {
-            return Err(ParseError::expected(
-                vec!["DIM"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("DIM")?,
+            ParseError::expected(vec!["DIM"], self.peek(), self.position(),)
+        );
         let dimension = self.parse_integer()?;
-        if dimension <= 0 {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            dimension <= 0,
+            ParseError::new(
                 "VECTOR DIM must be a positive integer".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let dimension = usize::try_from(dimension).map_err(|_| {
             ParseError::new(
                 "VECTOR DIM must be a positive integer".to_string(),
@@ -936,31 +913,33 @@ impl<'a> Parser<'a> {
     fn parse_vector_partition_columns(&mut self) -> Result<Vec<String>, ParseError> {
         let mut columns = Vec::new();
         if self.consume(&Token::LParen)? {
-            if self.check(&Token::RParen) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                self.check(&Token::RParen),
+                ParseError::new(
                     "PARTITION BY requires at least one column".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             loop {
                 let col = self.expect_column_ident()?;
-                if columns
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(&col))
-                {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    columns
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&col)),
+                    ParseError::new(
                         format!("duplicate column '{col}' in PARTITION BY"),
                         self.position(),
-                    ));
-                }
-                if columns.len() >= MAX_VECTOR_PARTITION_COLUMNS {
-                    return Err(ParseError::new(
+                    )
+                );
+                crate::bail_if!(
+                    columns.len() >= MAX_VECTOR_PARTITION_COLUMNS,
+                    ParseError::new(
                         format!(
                             "PARTITION BY supports at most {MAX_VECTOR_PARTITION_COLUMNS} columns"
                         ),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 columns.push(col);
                 if !self.consume(&Token::Comma)? {
                     break;
@@ -1027,16 +1006,12 @@ impl<'a> Parser<'a> {
 
     pub fn parse_alter_table_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Alter)?;
-        if !self.consume(&Token::Table)?
-            && !self.consume(&Token::Collection)?
-            && !self.consume_ident_ci("COLLECTION")?
-        {
-            return Err(ParseError::expected(
-                vec!["TABLE", "COLLECTION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Table)?
+                && !self.consume(&Token::Collection)?
+                && !self.consume_ident_ci("COLLECTION")?,
+            ParseError::expected(vec!["TABLE", "COLLECTION"], self.peek(), self.position(),)
+        );
         let name = self.parse_collection_name()?;
 
         let mut operations = Vec::new();
@@ -1069,23 +1044,17 @@ impl<'a> Parser<'a> {
 
     fn parse_alter_graph_operation(&mut self) -> Result<AlterOperation, ParseError> {
         if self.consume(&Token::Add)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("ANALYTICS")?,
+                ParseError::expected(vec!["ANALYTICS"], self.peek(), self.position(),)
+            );
             let views = self.parse_analytics_clause()?;
             Ok(AlterOperation::AddAnalytics(views))
         } else if self.consume(&Token::Drop)? {
-            if !self.consume_ident_ci("ANALYTICS")? {
-                return Err(ParseError::expected(
-                    vec!["ANALYTICS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("ANALYTICS")?,
+                ParseError::expected(vec!["ANALYTICS"], self.peek(), self.position(),)
+            );
             let output_name = self.parse_analytics_output_name()?;
             let output = reddb_types::catalog::AnalyticsOutput::from_str(&output_name).ok_or_else(|| {
                 ParseError::new(
@@ -1123,13 +1092,10 @@ impl<'a> Parser<'a> {
                 Ok(AlterOperation::AddColumn(col_def))
             }
         } else if self.consume_ident_ci("REVOKE")? {
-            if !self.consume_ident_ci("SIGNER")? {
-                return Err(ParseError::expected(
-                    vec!["SIGNER"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("SIGNER")?,
+                ParseError::expected(vec!["SIGNER"], self.peek(), self.position(),)
+            );
             let pubkey = self.parse_single_signer_hex()?;
             Ok(AlterOperation::RevokeSigner { pubkey })
         } else if self.consume(&Token::Drop)? {
@@ -1217,13 +1183,10 @@ impl<'a> Parser<'a> {
             self.expect(Token::Partition)?;
             let child = self.expect_ident()?;
             self.expect(Token::For)?;
-            if !self.consume_ident_ci("VALUES")? && !self.consume(&Token::Values)? {
-                return Err(ParseError::expected(
-                    vec!["VALUES"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("VALUES")? && !self.consume(&Token::Values)?,
+                ParseError::expected(vec!["VALUES"], self.peek(), self.position(),)
+            );
             let bound = self.collect_remaining_tokens_as_string()?;
             Ok(AlterOperation::AttachPartition { child, bound })
         } else if self.consume(&Token::Detach)? {
@@ -1411,13 +1374,10 @@ impl<'a> Parser<'a> {
         let target_queue = target_queue.unwrap_or_else(|| format!("{source}_events"));
         let all_tenants = if self.consume(&Token::On)? {
             self.expect(Token::All)?;
-            if !self.consume_ident_ci("TENANTS")? {
-                return Err(ParseError::expected(
-                    vec!["TENANTS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("TENANTS")?,
+                ParseError::expected(vec!["TENANTS"], self.peek(), self.position(),)
+            );
             true
         } else {
             false
@@ -1484,21 +1444,23 @@ impl<'a> Parser<'a> {
         let mut explicit_null = false;
         loop {
             if self.match_not_null()? {
-                if explicit_null {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    explicit_null,
+                    ParseError::new(
                         "conflicting NULL and NOT NULL constraints on column",
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 explicit_not_null = true;
                 def.not_null = true;
             } else if self.consume(&Token::Null)? {
-                if explicit_not_null {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    explicit_not_null,
+                    ParseError::new(
                         "conflicting NOT NULL and NULL constraints on column",
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 explicit_null = true;
             } else if self.consume(&Token::Default)? {
                 self.consume(&Token::Eq)?;
@@ -1510,12 +1472,13 @@ impl<'a> Parser<'a> {
                         let value = self.parse_string()?;
                         self.expect(Token::Comma)?;
                         let encoding = self.parse_string()?;
-                        if !encoding.eq_ignore_ascii_case("UTF8") {
-                            return Err(ParseError::new(
+                        crate::bail_if!(
+                            !encoding.eq_ignore_ascii_case("UTF8"),
+                            ParseError::new(
                                 "expected UTF8 encoding for BYTEA default",
                                 self.position(),
-                            ));
-                        }
+                            )
+                        );
                         self.expect(Token::RParen)?;
                         (value, false)
                     } else {
@@ -1534,12 +1497,10 @@ impl<'a> Parser<'a> {
                 def.primary_key = true;
             } else if self.consume_ident_ci("GENERATED")? {
                 use crate::ast::IdentityGeneration;
-                if def.generated.is_some() || def.identity.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate GENERATED column clause",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    def.generated.is_some() || def.identity.is_some(),
+                    ParseError::new("duplicate GENERATED column clause", self.position(),)
+                );
                 let generation = if self.consume_ident_ci("ALWAYS")? {
                     IdentityGeneration::Always
                 } else {
@@ -1553,12 +1514,10 @@ impl<'a> Parser<'a> {
                     def.not_null = true;
                     continue;
                 }
-                if generation == IdentityGeneration::ByDefault {
-                    return Err(ParseError::new(
-                        "GENERATED BY DEFAULT requires AS IDENTITY",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    generation == IdentityGeneration::ByDefault,
+                    ParseError::new("GENERATED BY DEFAULT requires AS IDENTITY", self.position(),)
+                );
                 let source = self.parse_schema_expression_source()?;
                 let is_virtual = if self.consume_ident_ci("STORED")? {
                     false
@@ -1574,20 +1533,19 @@ impl<'a> Parser<'a> {
                 .map_err(|error| ParseError::new(error, self.position()))?;
                 def.generated = Some(expr);
             } else if self.consume_ident_ci("CHECK")? {
-                if def.check.is_some() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    def.check.is_some(),
+                    ParseError::new(
                         "duplicate CHECK; combine predicates with AND",
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 def.check = Some(self.parse_schema_expression()?);
             } else if self.consume_ident_ci("MASKED")? {
-                if def.masking.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate MASKED WITH clause on column",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    def.masking.is_some(),
+                    ParseError::new("duplicate MASKED WITH clause on column", self.position(),)
+                );
                 def.masking = Some(self.parse_column_masking_after_keyword()?);
             } else {
                 break;
@@ -1598,24 +1556,23 @@ impl<'a> Parser<'a> {
             "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
         );
         if is_serial {
-            if explicit_null {
-                return Err(ParseError::new(
-                    "SERIAL column cannot be declared NULL",
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                explicit_null,
+                ParseError::new("SERIAL column cannot be declared NULL", self.position(),)
+            );
             def.not_null = true;
             if def.identity.is_none() && def.default.is_none() && def.generated.is_none() {
                 def.identity = Some(crate::ast::IdentityGeneration::ByDefault);
             }
         }
 
-        if def.identity.is_some() && def.default.is_some() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            def.identity.is_some() && def.default.is_some(),
+            ParseError::new(
                 "an identity column cannot have a separate DEFAULT",
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(def)
     }
 
@@ -1626,13 +1583,10 @@ impl<'a> Parser<'a> {
 
         self.expect(Token::With)?;
         if self.consume(&Token::LParen)? {
-            if !self.consume_ident_ci("FUNCTION")? {
-                return Err(ParseError::expected(
-                    vec!["FUNCTION"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("FUNCTION")?,
+                ParseError::expected(vec!["FUNCTION"], self.peek(), self.position(),)
+            );
             self.expect(Token::Eq)?;
             let spec = self.parse_string()?;
             self.expect(Token::RParen)?;
@@ -1662,12 +1616,13 @@ impl<'a> Parser<'a> {
             self.expect(Token::LParen)?;
             let n = self.parse_integer()?;
             self.expect(Token::RParen)?;
-            if !(1..=64).contains(&n) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !(1..=64).contains(&n),
+                ParseError::new(
                     format!("LAST(n) length must be in 1..=64, got {n}"),
                     self.position(),
-                ));
-            }
+                )
+            );
             return Ok(ColumnMaskingFunction::Last(n as u16));
         }
         if self.consume_ident_ci("EMAIL")? {
@@ -1702,18 +1657,17 @@ impl<'a> Parser<'a> {
             self.expect(Token::Comma)?;
             let suffix = self.parse_integer()?;
             self.expect(Token::RParen)?;
-            if !(0..=64).contains(&prefix) || !(0..=64).contains(&suffix) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !(0..=64).contains(&prefix) || !(0..=64).contains(&suffix),
+                ParseError::new(
                     "PARTIAL prefix and suffix lengths must be in 0..=64",
                     self.position(),
-                ));
-            }
-            if padding.len() > 128 {
-                return Err(ParseError::new(
-                    "PARTIAL padding cannot exceed 128 bytes",
-                    self.position(),
-                ));
-            }
+                )
+            );
+            crate::bail_if!(
+                padding.len() > 128,
+                ParseError::new("PARTIAL padding cannot exceed 128 bytes", self.position(),)
+            );
             return Ok(ColumnMaskingFunction::Partial {
                 prefix: prefix as u16,
                 padding,
@@ -1746,12 +1700,13 @@ impl<'a> Parser<'a> {
             ));
         };
         self.advance()?;
-        if value.trim().is_empty() || value.len() > 2048 {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            value.trim().is_empty() || value.len() > 2048,
+            ParseError::new(
                 "DESCRIPTION must contain 1 to 2048 bytes".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(value)
     }
 
@@ -1786,12 +1741,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             tokens += 1;
-            if depth > 64 || tokens > 1024 {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                depth > 64 || tokens > 1024,
+                ParseError::new(
                     "schema expression exceeds depth or token limit",
                     self.position(),
-                ));
-            }
+                )
+            );
             self.advance()?;
         }
         let end = self.current.start.offset as usize;
@@ -1826,20 +1782,14 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(qualifier) = tz_qualifier {
-                if !self.consume_ident_ci("TIME")? {
-                    return Err(ParseError::expected(
-                        vec!["TIME"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume_ident_ci("ZONE")? {
-                    return Err(ParseError::expected(
-                        vec!["ZONE"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("TIME")?,
+                    ParseError::expected(vec!["TIME"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume_ident_ci("ZONE")?,
+                    ParseError::expected(vec!["ZONE"], self.peek(), self.position(),)
+                );
                 type_name = format!("{type_name} {qualifier} TIME ZONE");
             }
         }
@@ -2072,12 +2022,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        if fields.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            fields.is_empty(),
+            ParseError::new(
                 "EMBED policy requires fields = ('<col>', ...)".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let provider = provider.ok_or_else(|| {
             ParseError::new(
                 "EMBED policy requires provider = '<token>'".to_string(),
@@ -2156,12 +2107,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-        if fields.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            fields.is_empty(),
+            ParseError::new(
                 "MODERATE policy requires fields = ('<col>', ...)".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let provider = provider.ok_or_else(|| {
             ParseError::new(
                 "MODERATE policy requires provider = '<token>'".to_string(),
@@ -2219,12 +2171,13 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })?;
-        if output_kinds.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            output_kinds.is_empty(),
+            ParseError::new(
                 "VISION policy requires outputs = ('<kind>', ...)".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let provider = provider.ok_or_else(|| {
             ParseError::new(
                 "VISION policy requires provider = '<token>'".to_string(),
@@ -2247,14 +2200,12 @@ impl<'a> Parser<'a> {
 
     fn parse_create_table_ttl_clause(&mut self) -> Result<Option<u64>, ParseError> {
         let option_name = self.expect_ident_or_keyword()?;
-        if !option_name.eq_ignore_ascii_case("ttl") {
-            return Err(ParseError::new(
+        crate::bail_if!(!option_name.eq_ignore_ascii_case("ttl"), ParseError::new(
                 format!(
                     "unsupported CREATE TABLE option {option_name:?}; supported options: TTL <duration> [ms|s|m|h|d] (e.g. `WITH TTL 30 m`)"
                 ),
                 self.position(),
             ));
-        }
 
         let ttl_value = self.parse_float()?;
         let ttl_unit = match self.peek() {
@@ -2282,26 +2233,26 @@ impl<'a> Parser<'a> {
             }
         };
 
-        if !ttl_value.is_finite() || ttl_value < 0.0 {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !ttl_value.is_finite() || ttl_value < 0.0,
+            ParseError::new(
                 "TTL must be a finite, non-negative duration".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
 
         let ttl_ms = ttl_value * multiplier_ms;
-        if ttl_ms > u64::MAX as f64 {
-            return Err(ParseError::new(
-                "TTL duration is too large".to_string(),
-                self.position(),
-            ));
-        }
-        if ttl_ms.fract().abs() >= f64::EPSILON {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            ttl_ms > u64::MAX as f64,
+            ParseError::new("TTL duration is too large".to_string(), self.position(),)
+        );
+        crate::bail_if!(
+            ttl_ms.fract().abs() >= f64::EPSILON,
+            ParseError::new(
                 "TTL duration must resolve to a whole number of milliseconds".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
 
         Ok(Some(ttl_ms as u64))
     }
@@ -2357,9 +2308,10 @@ impl<'a> Parser<'a> {
 }
 
 fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
-    if s.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", s.len()));
-    }
+    crate::bail_if!(
+        s.len() != 64,
+        format!("expected 64 hex chars, got {}", s.len())
+    );
     let mut out = [0u8; 32];
     let bytes = s.as_bytes();
     for i in 0..32 {
@@ -3115,7 +3067,7 @@ mod tests {
             create.columns[3].masking,
             Some(ColumnMaskingFunction::Partial {
                 prefix: 0,
-                padding: "***-**-".to_string(),
+                padding: "***-**-".into(),
                 suffix: 4,
             })
         );
@@ -3140,7 +3092,7 @@ mod tests {
             create.columns[9].masking,
             Some(ColumnMaskingFunction::Partial {
                 prefix: 2,
-                padding: "***".to_string(),
+                padding: "***".into(),
                 suffix: 2,
             })
         );

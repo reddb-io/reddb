@@ -107,14 +107,14 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
         .chunks(crate::PAGED_SUPERBLOCK_SLOT_SIZE)
         .enumerate()
     {
-        if crate::database_header_magic_matches(slot)
-            || crate::paged_superblock_slot_generation(slot, copy).is_some()
-        {
-            return Err(RdbFileError::InvalidOperation(format!(
+        crate::bail_if!(
+            crate::database_header_magic_matches(slot)
+                || crate::paged_superblock_slot_generation(slot, copy).is_some(),
+            RdbFileError::InvalidOperation(format!(
                 "{operation} does not support the paged RDDB format; \
                  preserve the source and use a paged-format verifier or recovery tool"
-            )));
-        }
+            ))
+        );
     }
     let catalog_offset = crate::PAGED_PAGE_SIZE as u64;
     let mut catalog = [0u8; crate::PAGED_PAGE_HEADER_SIZE + 4];
@@ -127,15 +127,15 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
                 .expect("fixed page header"),
         );
         let magic = &catalog[crate::PAGED_PAGE_HEADER_SIZE..];
-        if header.page_type == 6
-            && header.page_id == 1
-            && (magic == crate::METADATA_MAGIC || magic == crate::METADATA_OVERFLOW_MAGIC)
-        {
-            return Err(RdbFileError::InvalidOperation(format!(
+        crate::bail_if!(
+            header.page_type == 6
+                && header.page_id == 1
+                && (magic == crate::METADATA_MAGIC || magic == crate::METADATA_OVERFLOW_MAGIC),
+            RdbFileError::InvalidOperation(format!(
                 "{operation} does not support the paged RDDB format; \
                  preserve the source and use a paged-format verifier or recovery tool"
-            )));
-        }
+            ))
+        );
     }
     Ok(())
 }
@@ -178,12 +178,12 @@ fn verify_superblock(
     let identity = format!("superblock:{copy_index}");
     if stored != actual {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "superblock".to_string(),
+            zone_kind: "superblock".into(),
             physical_identity: identity,
             collection: None,
             expected_checksum: Some(hex32(stored)),
             actual_checksum: Some(hex32(actual)),
-            fault_class: Some("bit-rot-evidence".to_string()),
+            fault_class: Some("bit-rot-evidence".into()),
         });
         return Ok(());
     }
@@ -215,12 +215,12 @@ fn verify_manifest(
             > file_len
     {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "manifest".to_string(),
-            physical_identity: "manifest".to_string(),
+            zone_kind: "manifest".into(),
+            physical_identity: "manifest".into(),
             collection: None,
             expected_checksum: Some(hex32(superblock.manifest_checksum)),
             actual_checksum: None,
-            fault_class: Some("torn-write-evidence".to_string()),
+            fault_class: Some("torn-write-evidence".into()),
         });
         return Ok(());
     }
@@ -231,12 +231,12 @@ fn verify_manifest(
     let actual = crc32(&bytes[..bytes.len() - CHECKSUM_LEN]);
     if actual != superblock.manifest_checksum {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "manifest".to_string(),
-            physical_identity: "manifest".to_string(),
+            zone_kind: "manifest".into(),
+            physical_identity: "manifest".into(),
             collection: None,
             expected_checksum: Some(hex32(superblock.manifest_checksum)),
             actual_checksum: Some(hex32(actual)),
-            fault_class: Some("bit-rot-evidence".to_string()),
+            fault_class: Some("bit-rot-evidence".into()),
         });
         return Ok(());
     }
@@ -265,12 +265,12 @@ fn verify_snapshot(
         > file_len
     {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "page".to_string(),
-            physical_identity: "snapshot".to_string(),
+            zone_kind: "page".into(),
+            physical_identity: "snapshot".into(),
             collection: None,
             expected_checksum: Some(hex32(superblock.snapshot_checksum)),
             actual_checksum: None,
-            fault_class: Some("torn-write-evidence".to_string()),
+            fault_class: Some("torn-write-evidence".into()),
         });
         return Ok(());
     }
@@ -281,12 +281,12 @@ fn verify_snapshot(
     let actual = crc32(&bytes);
     if actual != superblock.snapshot_checksum {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "page".to_string(),
-            physical_identity: "snapshot".to_string(),
+            zone_kind: "page".into(),
+            physical_identity: "snapshot".into(),
             collection: None,
             expected_checksum: Some(hex32(superblock.snapshot_checksum)),
             actual_checksum: Some(hex32(actual)),
-            fault_class: Some("bit-rot-evidence".to_string()),
+            fault_class: Some("bit-rot-evidence".into()),
         });
         return Ok(());
     }
@@ -309,12 +309,12 @@ fn verify_wal_boundary(
     };
     if superblock.wal_recovery_boundary > file_len {
         report.findings.push(StorageScrubFinding {
-            zone_kind: "wal".to_string(),
-            physical_identity: "embedded-wal".to_string(),
+            zone_kind: "wal".into(),
+            physical_identity: "embedded-wal".into(),
             collection: None,
             expected_checksum: None,
             actual_checksum: None,
-            fault_class: Some("torn-write-evidence".to_string()),
+            fault_class: Some("torn-write-evidence".into()),
         });
         return Ok(());
     }
@@ -356,16 +356,15 @@ fn missing_authority(zone_kind: &str, physical_identity: &str) -> StorageScrubFi
         collection: None,
         expected_checksum: None,
         actual_checksum: None,
-        fault_class: Some("missing-checksum-authority".to_string()),
+        fault_class: Some("missing-checksum-authority".into()),
     }
 }
 
 fn checksum_trailer(bytes: &[u8]) -> RdbFileResult<u32> {
-    if bytes.len() < CHECKSUM_LEN {
-        return Err(RdbFileError::InvalidOperation(
-            "checksum trailer requires at least four bytes".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() < CHECKSUM_LEN,
+        RdbFileError::InvalidOperation("checksum trailer requires at least four bytes".to_string(),)
+    );
     Ok(u32::from_le_bytes(
         bytes[bytes.len() - CHECKSUM_LEN..].try_into().unwrap(),
     ))

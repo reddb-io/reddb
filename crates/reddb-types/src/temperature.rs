@@ -48,17 +48,16 @@ pub struct Temperature {
 
 impl Temperature {
     pub fn new(minor_units: i64, scale: u8, unit: TemperatureUnit) -> Result<Self, &'static str> {
-        if scale > 18 {
-            return Err("temperature scale exceeds 18");
-        }
+        crate::bail_if!(scale > 18, "temperature scale exceeds 18");
         let value = Self {
             minor_units,
             scale,
             unit,
         };
-        if value.kelvin_fraction().0 < 0 {
-            return Err("temperature is below absolute zero");
-        }
+        crate::bail_if!(
+            value.kelvin_fraction().0 < 0,
+            "temperature is below absolute zero"
+        );
         Ok(value)
     }
 

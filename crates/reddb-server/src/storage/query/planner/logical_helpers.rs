@@ -113,8 +113,7 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
             return AccessPathDecision {
                 path: "document_path_index_seek",
                 index_hint: Some(index.name.clone()),
-                reason: "document path/value index is declared, operational, and enabled"
-                    .to_string(),
+                reason: "document path/value index is declared, operational, and enabled".into(),
                 warning: None,
             };
         }
@@ -127,7 +126,7 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         return AccessPathDecision {
             path: "index_seek",
             index_hint: Some(index.name.clone()),
-            reason: "structured or lexical index is declared, operational, and enabled".to_string(),
+            reason: "structured or lexical index is declared, operational, and enabled".into(),
             warning: None,
         };
     }
@@ -141,7 +140,7 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
     AccessPathDecision {
         path: "table_scan",
         index_hint: None,
-        reason: "no usable declared operational index was available".to_string(),
+        reason: "no usable declared operational index was available".into(),
         warning,
     }
 }
@@ -340,7 +339,7 @@ pub(crate) fn vector_access_path_hint(
         return AccessPathDecision {
             path: "vector_exact_scan",
             index_hint: None,
-            reason: "MODE EXACT evaluates eligible vectors at full precision".to_string(),
+            reason: "MODE EXACT evaluates eligible vectors at full precision".into(),
             warning: None,
         };
     }
@@ -366,7 +365,7 @@ pub(crate) fn vector_access_path_hint(
                 .iter()
                 .find(|index| index.kind == "vector.turbo")
                 .map(|index| index.name.clone()),
-            reason: "runtime uses TurboQuant candidates followed by exact reranking".to_string(),
+            reason: "runtime uses TurboQuant candidates followed by exact reranking".into(),
             warning: None,
         };
     }
@@ -398,7 +397,7 @@ pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
         return AccessPathDecision {
             path: "graph_adjacency_expand",
             index_hint: Some(index.name.clone()),
-            reason: "graph adjacency index is declared, operational, and enabled".to_string(),
+            reason: "graph adjacency index is declared, operational, and enabled".into(),
             warning: None,
         };
     }
@@ -406,7 +405,7 @@ pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
     AccessPathDecision {
         path: "graph_scan",
         index_hint: None,
-        reason: "no usable graph adjacency index was available".to_string(),
+        reason: "no usable graph adjacency index was available".into(),
         warning: view
             .statuses
             .iter()
@@ -602,7 +601,7 @@ mod tests {
 
     fn make_simple_query() -> QueryExpr {
         QueryExpr::Table(TableQuery {
-            table: "hosts".to_string(),
+            table: "hosts".into(),
             columns: vec![Projection::All],
             ..Default::default()
         })

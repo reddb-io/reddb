@@ -32,18 +32,14 @@ impl<'a> Parser<'a> {
             }
             columns.push(column);
             let _ = self.consume(&Token::Asc)? || self.consume(&Token::Desc)?;
-            if (self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")?)
-                && !self.consume(&Token::First)?
-                && !self.consume(&Token::Last)?
-                && !self.consume_ident_ci("FIRST")?
-                && !self.consume_ident_ci("LAST")?
-            {
-                return Err(ParseError::expected(
-                    vec!["FIRST", "LAST"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                (self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")?)
+                    && !self.consume(&Token::First)?
+                    && !self.consume(&Token::Last)?
+                    && !self.consume_ident_ci("FIRST")?
+                    && !self.consume_ident_ci("LAST")?,
+                ParseError::expected(vec!["FIRST", "LAST"], self.peek(), self.position(),)
+            );
             if !self.consume(&Token::Comma)? {
                 break;
             }

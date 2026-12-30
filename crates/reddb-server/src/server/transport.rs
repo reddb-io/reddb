@@ -35,19 +35,18 @@ impl HttpRequest {
         let mut chunk = [0_u8; 2048];
         let header_end = loop {
             let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                read == 0,
+                io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before request headers",
-                ));
-            }
+                )
+            );
             buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > max_body_bytes.saturating_add(16 * 1024) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "request headers too large",
-                ));
-            }
+            crate::bail_if!(
+                buffer.len() > max_body_bytes.saturating_add(16 * 1024),
+                io::Error::new(io::ErrorKind::InvalidData, "request headers too large",)
+            );
             if let Some(position) = find_header_end(&buffer) {
                 break position;
             }
@@ -82,22 +81,24 @@ impl HttpRequest {
             .get("content-length")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        if content_length > max_body_bytes {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            content_length > max_body_bytes,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request body exceeds configured limit",
-            ));
-        }
+            )
+        );
 
         let total_needed = header_end + 4 + content_length;
         while buffer.len() < total_needed {
             let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                read == 0,
+                io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before request body",
-                ));
-            }
+                )
+            );
             buffer.extend_from_slice(&chunk[..read]);
         }
 
@@ -266,8 +267,8 @@ mod transport_tests {
 
     #[test]
     fn map_runtime_error_covers_each_variant() {
-        assert_eq!(map_runtime_error(&RedDBError::NotFound("x".into())).0, 404);
-        assert_eq!(map_runtime_error(&RedDBError::ReadOnly("x".into())).0, 403);
+        assert_eq!(map_runtime_error(&RedDBError::not_found("x")).0, 404);
+        assert_eq!(map_runtime_error(&RedDBError::read_only("x")).0, 403);
         assert_eq!(
             map_runtime_error(&RedDBError::MovedRedirect(reddb_wire::MovedRedirect {
                 slot: Some(42),
@@ -281,14 +282,9 @@ mod transport_tests {
             .0,
             421
         );
-        assert_eq!(
-            map_runtime_error(&RedDBError::InvalidConfig("x".into())).0,
-            400
-        );
-        assert_eq!(map_runtime_error(&RedDBError::Query("x".into())).0, 400);
-        let policy_deny = map_runtime_error(&RedDBError::Query(
-            "permission denied: principal=`alice` action=`kv:write` resource=`kv:private.key` denied by IAM policy".into()
-        ));
+        assert_eq!(map_runtime_error(&RedDBError::invalid_config("x")).0, 400);
+        assert_eq!(map_runtime_error(&RedDBError::query("x")).0, 400);
+        let policy_deny = map_runtime_error(&RedDBError::query("permission denied: principal=`alice` action=`kv:write` resource=`kv:private.key` denied by IAM policy"));
         assert_eq!(policy_deny, (403, "forbidden".to_string()));
         let column = format!("{}column `email` of `docs`", crate::runtime::DENIED_COLUMN);
         assert_eq!(
@@ -304,15 +300,12 @@ mod transport_tests {
             (403, shared)
         );
         assert_eq!(
-            map_runtime_error(&RedDBError::Query(
-                "parser input says denied by IAM policy".into()
-            ))
-            .0,
+            map_runtime_error(&RedDBError::query("parser input says denied by IAM policy")).0,
             400
         );
         assert_eq!(
-            map_runtime_error(&RedDBError::Query(
-                "ask_primary_sync_unavailable: connect failed".into()
+            map_runtime_error(&RedDBError::query(
+                "ask_primary_sync_unavailable: connect failed"
             ))
             .0,
             503
@@ -337,25 +330,13 @@ mod transport_tests {
             .0,
             409
         );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("storage:1:0".into())).0,
-            507
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("rate:1:0".into())).0,
-            429
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("duration:1:0".into())).0,
-            504
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("payload:1:0".into())).0,
-            413
-        );
-        assert_eq!(map_runtime_error(&RedDBError::Internal("x".into())).0, 500);
-        assert_eq!(map_runtime_error(&RedDBError::Engine("x".into())).0, 500);
-        assert_eq!(map_runtime_error(&RedDBError::Catalog("x".into())).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::quota("storage:1:0")).0, 507);
+        assert_eq!(map_runtime_error(&RedDBError::quota("rate:1:0")).0, 429);
+        assert_eq!(map_runtime_error(&RedDBError::quota("duration:1:0")).0, 504);
+        assert_eq!(map_runtime_error(&RedDBError::quota("payload:1:0")).0, 413);
+        assert_eq!(map_runtime_error(&RedDBError::internal("x")).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::engine("x")).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::catalog("x")).0, 500);
         assert_eq!(map_runtime_error(&RedDBError::VersionUnavailable).0, 500);
         assert_eq!(
             map_runtime_error(&RedDBError::MaterializationLimitExceeded {
@@ -378,7 +359,7 @@ mod transport_tests {
     #[test]
     fn run_use_case_maps_err_through_helper() {
         let resp = run_use_case::<i32, _, _>(
-            || Err(crate::api::RedDBError::NotFound("missing".into())),
+            || Err(crate::api::RedDBError::not_found("missing")),
             |_| JsonValue::Null,
         );
         assert_eq!(resp.status, 404);
@@ -404,9 +385,10 @@ mod transport_tests {
                 self.saw_owned_body |= buffers
                     .iter()
                     .any(|buffer| buffer.as_ptr() == self.body_pointer);
-                if std::mem::take(&mut self.interrupt) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
+                crate::bail_if!(
+                    std::mem::take(&mut self.interrupt),
+                    io::ErrorKind::Interrupted.into()
+                );
                 let mut written = 0;
                 for buffer in buffers {
                     let length = buffer.len().min(7 - written);

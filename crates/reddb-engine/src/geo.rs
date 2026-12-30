@@ -328,13 +328,11 @@ mod tests {
         for (text, expected) in [("38.76000000", 38.76), ("-77.15000000", -77.15)] {
             assert_eq!(
                 numeric_value_to_f64(&Value::DecimalText(text.to_string())),
-                Some(expected),
-                "storage side must read exact decimal {text}"
+                Some(expected)
             );
             assert_eq!(
                 json_number_to_f64(&crate::json::Value::Decimal(text.to_string())),
-                Some(expected),
-                "json side must read exact decimal {text}"
+                Some(expected)
             );
         }
     }
@@ -348,7 +346,7 @@ mod tests {
     #[test]
     fn test_haversine_zero_distance() {
         let d = haversine_km(0.0, 0.0, 0.0, 0.0);
-        assert!(d.abs() < 0.001, "same point: {d} km");
+        assert!(d.abs() < 0.001);
     }
 
     #[test]
@@ -360,7 +358,7 @@ mod tests {
     #[test]
     fn test_vincenty_paris_london() {
         let d = vincenty_km(48.8566, 2.3522, 51.5074, -0.1278);
-        assert!((d - 343.5).abs() < 2.0, "Vincenty Paris-London: {d} km");
+        assert!((d - 343.5).abs() < 2.0);
     }
 
     #[test]
@@ -372,7 +370,7 @@ mod tests {
     #[test]
     fn test_vincenty_new_york_tokyo() {
         let d = vincenty_km(40.7128, -74.0060, 35.6762, 139.6503);
-        assert!((d - 10838.0).abs() < 50.0, "NY-Tokyo: {d} km");
+        assert!((d - 10838.0).abs() < 50.0);
     }
 
     #[test]
@@ -384,7 +382,7 @@ mod tests {
     #[test]
     fn test_bearing_east() {
         let b = bearing(0.0, 0.0, 0.0, 1.0);
-        assert!((b - 90.0).abs() < 1.0, "east bearing: {b}°");
+        assert!((b - 90.0).abs() < 1.0);
     }
 
     #[test]
@@ -397,8 +395,8 @@ mod tests {
     #[test]
     fn test_destination() {
         let (lat, lon) = destination(0.0, 0.0, 0.0, 111.32);
-        assert!((lat - 1.0).abs() < 0.1, "destination lat: {lat}");
-        assert!(lon.abs() < 0.1, "destination lon: {lon}");
+        assert!((lat - 1.0).abs() < 0.1);
+        assert!(lon.abs() < 0.1);
     }
 
     #[test]
@@ -450,8 +448,7 @@ mod tests {
             recognize_geo_value(&json_value(
                 r#"{"type":"Point","coordinates":[103.8198,1.3521]}"#
             )),
-            Some((1.3521, 103.8198)),
-            "GeoJSON coordinates are [longitude, latitude], not [latitude, longitude]"
+            Some((1.3521, 103.8198))
         );
     }
 
@@ -494,7 +491,7 @@ mod tests {
             json_value(r#"not json"#),
             Value::text("38.76,-77.15".to_string()),
         ] {
-            assert_eq!(recognize_geo_value(&value), None, "{value:?}");
+            assert_eq!(recognize_geo_value(&value), None);
         }
 
         let string_fields = fields(&[

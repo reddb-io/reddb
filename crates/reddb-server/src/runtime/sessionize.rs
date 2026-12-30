@@ -16,10 +16,9 @@ pub(crate) fn apply(
         .clone()
         .or_else(|| contract.and_then(|c| c.session_key.clone()))
         .ok_or_else(|| {
-            RedDBError::Query(
+            RedDBError::query(
                 "MissingSessionKey: SESSIONIZE BY <col> not supplied and source collection \
-                 has no SESSION_KEY descriptor default"
-                    .to_string(),
+                 has no SESSION_KEY descriptor default",
             )
         })?;
 
@@ -27,10 +26,9 @@ pub(crate) fn apply(
         .gap_ms
         .or_else(|| contract.and_then(|c| c.session_gap_ms))
         .ok_or_else(|| {
-            RedDBError::Query(
+            RedDBError::query(
                 "MissingSessionKey: SESSIONIZE GAP <duration> not supplied and source \
-                 collection has no SESSION_GAP descriptor default"
-                    .to_string(),
+                 collection has no SESSION_GAP descriptor default",
             )
         })?;
 
@@ -38,12 +36,12 @@ pub(crate) fn apply(
         .order_col
         .clone()
         .or_else(|| contract.and_then(super::retention_filter::resolve_timestamp_column));
-    if !records.is_empty() && records.iter().all(|r| r.get(&actor_col).is_none()) {
-        return Err(RedDBError::Query(format!(
-            "MissingSessionKey: column {actor_col:?} not present on any row produced by the \
+    crate::bail_if!(
+        !records.is_empty() && records.iter().all(|r| r.get(&actor_col).is_none()),
+        Query,
+        "MissingSessionKey: column {actor_col:?} not present on any row produced by the \
              query — check the projection includes the SESSIONIZE BY column"
-        )));
-    }
+    );
     records.sort_by(|a, b| {
         let ka = a.get(&actor_col).map(value_actor_key).unwrap_or_default();
         let kb = b.get(&actor_col).map(value_actor_key).unwrap_or_default();
@@ -168,21 +166,21 @@ mod tests {
 
     fn explicit_clause(gap_ms: u64) -> SessionizeClause {
         SessionizeClause {
-            actor_col: Some("user_id".to_string()),
+            actor_col: Some("user_id".into()),
             gap_ms: Some(gap_ms),
-            order_col: Some("ts".to_string()),
+            order_col: Some("ts".into()),
         }
     }
 
     fn descriptor_contract() -> CollectionContract {
         CollectionContract {
-            name: "events".to_string(),
+            name: "events".into(),
             declared_model: CollectionModel::TABLE,
             schema_mode: SchemaMode::SemiStructured,
             origin: ContractOrigin::Explicit,
             version: 1,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-            session_key: Some("user_id".to_string()),
+            session_key: Some("user_id".into()),
             session_gap_ms: Some(30_000),
 
             ..Default::default()

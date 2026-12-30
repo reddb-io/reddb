@@ -2,7 +2,7 @@ use super::super::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(beside: bool) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let run = |sql: &str| {
         runtime.exec(sql);
     };

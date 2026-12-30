@@ -9,9 +9,8 @@ use reddb_types::Value;
 use std::collections::HashSet;
 
 fn unknown_order() -> RedDBError {
-    RedDBError::Query(
-        "INSERT ... SELECT * needs a source with declared columns; name the columns in the SELECT"
-            .into(),
+    RedDBError::query(
+        "INSERT ... SELECT * needs a source with declared columns; name the columns in the SELECT",
     )
 }
 
@@ -29,9 +28,10 @@ impl RedDBRuntime {
         let result = self.execute_query_expr(select.clone())?.result;
         let names = if self.gives_columns_in_order(&db, &read) {
             let has = |name: &str| result.columns.iter().any(|column| column == name);
-            if is_star(&read) && (result.columns.is_empty() || has("rid") && has("rcollection")) {
-                return Err(unknown_order());
-            }
+            crate::bail_if!(
+                is_star(&read) && (result.columns.is_empty() || has("rid") && has("rcollection")),
+                unknown_order()
+            );
             result.columns.clone()
         } else {
             self.column_names(&db, &read, Some(&result))
@@ -39,12 +39,12 @@ impl RedDBRuntime {
         };
         self.refuse_undeclared_values(&db, &read, &names, &result.records)?;
         let mut seen = HashSet::new();
-        if names.iter().any(|name| !seen.insert(name)) {
-            return Err(RedDBError::Query(
+        crate::bail_if!(
+            names.iter().any(|name| !seen.insert(name)),
+            RedDBError::query(
                 "INSERT SELECT needs distinct output names; assign aliases to repeated names"
-                    .into(),
-            ));
-        }
+            )
+        );
         let rows = result
             .records
             .iter()
@@ -95,9 +95,7 @@ impl RedDBRuntime {
         for record in records {
             let mut fields = record.iter_fields();
             if let Some((name, _)) = fields.find(|(name, value)| is_lost(record, name, value)) {
-                return Err(RedDBError::Query(format!(
-                    "column \"{name}\" is not declared in \"{table}\"; name the columns in the SELECT"
-                )));
+                crate::bail!(Query, "column \"{name}\" is not declared in \"{table}\"; name the columns in the SELECT");
             }
         }
         Ok(())

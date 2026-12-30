@@ -703,7 +703,7 @@ fn v11_average_metadata_still_counts_after_a_codec_upgrade() {
 
 #[test]
 fn invalid_tiers_are_rejected_before_creating_storage() {
-    let rt = RedDBRuntime::in_memory().expect("");
+    let rt = RedDBRuntime::mem();
     for spec in ["0s:raw:avg", "1h:raw:sum, 1h:raw:avg"] {
         let sql = format!("CREATE METRICS sre RETENTION 3 h DOWNSAMPLE {spec}");
         assert!(rt.execute_query(&sql).is_err());
@@ -715,7 +715,7 @@ fn invalid_tiers_are_rejected_before_creating_storage() {
 
 #[test]
 fn new_writes_and_receipt_replay_do_not_double_count() {
-    let rt = RedDBRuntime::in_memory().expect("");
+    let rt = RedDBRuntime::mem();
     create(&rt, "sum");
     let start = hour(1);
     let contract = rt.db().collection_contract("sre").expect("");

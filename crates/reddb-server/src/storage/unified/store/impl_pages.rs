@@ -421,18 +421,16 @@ fn existing_overflow_chain(pager: &Pager) -> Result<Vec<u32>, PagerError> {
     let mut pages = Vec::new();
     let mut seen = std::collections::HashSet::new();
     while next != 0 {
-        if !seen.insert(next) || pages.len() >= pager.page_count()? as usize {
-            return Err(PagerError::InvalidDatabase(
-                "cyclic metadata overflow chain".into(),
-            ));
-        }
+        crate::bail_if!(
+            !seen.insert(next) || pages.len() >= pager.page_count()? as usize,
+            PagerError::InvalidDatabase("cyclic metadata overflow chain".into(),)
+        );
         let ov = pager.read_page(next)?;
         digest.add_page(ov.as_bytes());
-        if ov.page_type()? != crate::storage::engine::PageType::Overflow {
-            return Err(PagerError::InvalidDatabase(
-                "invalid metadata overflow page type".into(),
-            ));
-        }
+        crate::bail_if!(
+            ov.page_type()? != crate::storage::engine::PageType::Overflow,
+            PagerError::InvalidDatabase("invalid metadata overflow page type".into(),)
+        );
         let ob = ov.as_bytes();
         let nn = reddb_file::decode_native_metadata_overflow_continuation_header(&ob[cs..])
             .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?
@@ -446,12 +444,13 @@ fn existing_overflow_chain(pager: &Pager) -> Result<Vec<u32>, PagerError> {
 
 fn verify_catalog_digest(pager: &Pager, digest: [u8; 32]) -> Result<(), PagerError> {
     let reference = pager.manifest_reference()?;
-    if reference.page_id != 0 && reference.digest != digest {
-        return Err(PagerError::InvalidDatabase(format!(
+    crate::bail_if!(
+        reference.page_id != 0 && reference.digest != digest,
+        PagerError::InvalidDatabase(format!(
             "catalog page {} generation proof does not match the superblock",
             reference.page_id
-        )));
-    }
+        ))
+    );
     Ok(())
 }
 
@@ -653,21 +652,15 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
             return Ok(Some(bytes[cs..].to_vec()));
         }
     };
-    if bytes.len() < cs + META_V3_PAGE1_HEADER {
-        return Err(page_integrity(
-            1,
-            None,
-            "metadata overflow header is truncated",
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() < cs + META_V3_PAGE1_HEADER,
+        page_integrity(1, None, "metadata overflow header is truncated",)
+    );
     let total = header.total_payload_bytes as usize;
-    if total == 0 || total > 64 * 1024 * 1024 {
-        return Err(page_integrity(
-            meta_page.page_id(),
-            None,
-            "catalog exceeds metadata budget",
-        ));
-    }
+    crate::bail_if!(
+        total == 0 || total > 64 * 1024 * 1024,
+        page_integrity(meta_page.page_id(), None, "catalog exceeds metadata budget",)
+    );
     let mut next = header.next_overflow_page_id;
     let mut payload: Vec<u8> = Vec::with_capacity(total);
     let first_take = total.min(META_V3_FIRST_PAYLOAD_CAP);
@@ -676,38 +669,31 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
     );
     let mut seen = std::collections::HashSet::new();
     while next != 0 && payload.len() < total {
-        if !seen.insert(next)
-            || seen.len()
-                >= pager
-                    .page_count()
-                    .map_err(|err| page_integrity(next, None, err.to_string()))?
-                    as usize
-        {
-            return Err(page_integrity(next, None, "cyclic metadata overflow chain"));
-        }
+        crate::bail_if!(
+            !seen.insert(next)
+                || seen.len()
+                    >= pager.page_count().map_err(|err| page_integrity(
+                        next,
+                        None,
+                        err.to_string()
+                    ))? as usize,
+            page_integrity(next, None, "cyclic metadata overflow chain")
+        );
         let ov = pager
             .read_page(next)
             .map_err(|err| page_integrity(next, None, err.to_string()))?;
         digest.add_page(ov.as_bytes());
-        if ov
-            .page_type()
-            .map_err(|err| page_integrity(next, None, err.to_string()))?
-            != crate::storage::engine::PageType::Overflow
-        {
-            return Err(page_integrity(
-                next,
-                None,
-                "invalid metadata overflow page type",
-            ));
-        }
+        crate::bail_if!(
+            ov.page_type()
+                .map_err(|err| page_integrity(next, None, err.to_string()))?
+                != crate::storage::engine::PageType::Overflow,
+            page_integrity(next, None, "invalid metadata overflow page type",)
+        );
         let ob = ov.as_bytes();
-        if ob.len() < cs + META_V3_OVERFLOW_HEADER {
-            return Err(page_integrity(
-                next,
-                None,
-                "metadata overflow continuation is truncated",
-            ));
-        }
+        crate::bail_if!(
+            ob.len() < cs + META_V3_OVERFLOW_HEADER,
+            page_integrity(next, None, "metadata overflow continuation is truncated",)
+        );
         let continuation =
             reddb_file::decode_native_metadata_overflow_continuation_header(&ob[cs..])
                 .map_err(|err| page_integrity(next, None, err.to_string()))?;
@@ -720,13 +706,10 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
         );
         next = nn;
     }
-    if payload.len() != total || next != 0 {
-        return Err(page_integrity(
-            1,
-            None,
-            "metadata overflow chain is incomplete",
-        ));
-    }
+    crate::bail_if!(
+        payload.len() != total || next != 0,
+        page_integrity(1, None, "metadata overflow chain is incomplete",)
+    );
     verify_catalog_digest(pager, digest.finish())
         .map_err(|error| page_integrity(meta_page.page_id(), None, error.to_string()))?;
     Ok(Some(payload))
@@ -972,22 +955,19 @@ impl UnifiedStore {
                     .seal_page_proofs()
                     .map_err(|error| page_integrity(tree.root_page_id(), None, error.to_string()))?
                 {
-                    if root != 0 && proofs.insert(root, proof).is_some_and(|old| old != proof) {
-                        return Err(page_integrity(
-                            root,
-                            None,
-                            "conflicting tree generation proofs",
-                        ));
-                    }
+                    crate::bail_if!(
+                        root != 0 && proofs.insert(root, proof).is_some_and(|old| old != proof),
+                        page_integrity(root, None, "conflicting tree generation proofs",)
+                    );
                 }
             }
-            if live
-                .values()
-                .chain(keys.values().flat_map(PublishedKeyIndex::trees))
-                .any(|tree| tree.root_page_id() != 0 && !proofs.contains_key(&tree.root_page_id()))
-            {
-                return Err(page_integrity(1, None, "live tree has no generation proof"));
-            }
+            crate::bail_if!(
+                live.values()
+                    .chain(keys.values().flat_map(PublishedKeyIndex::trees))
+                    .any(|tree| tree.root_page_id() != 0
+                        && !proofs.contains_key(&tree.root_page_id())),
+                page_integrity(1, None, "live tree has no generation proof")
+            );
         }
         let proofs_ms = lap();
         let (pending_pages, published_pages) = pager
@@ -1538,11 +1518,12 @@ impl UnifiedStore {
             active: reclaimed_prewrite.is_some(),
         };
         let epoch = if let Some((pre_epoch, mut page_ids)) = reclaimed_prewrite {
-            if self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch {
-                return Err(StoreError::Io(std::io::Error::other(
+            crate::bail_if!(
+                self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch,
+                StoreError::Io(std::io::Error::other(
                     "reclaimed prewrite ownership epoch is no longer active",
-                )));
-            }
+                ))
+            );
             if !page_ids.is_empty() {
                 page_ids.sort_unstable();
                 let count = page_ids.len();
@@ -1949,10 +1930,8 @@ impl UnifiedStore {
                 .fence_required_capabilities(reddb_file::FILE_CAPABILITY_DISK_RESIDENCY)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
-        if config.resident_memory_bytes_max.is_none() && header.requires_disk_residency() {
-            return Err(StoreError::Io(std::io::Error::new(std::io::ErrorKind::Unsupported,
+        crate::bail_if!(config.resident_memory_bytes_max.is_none() && header.requires_disk_residency(), StoreError::Io(std::io::Error::new(std::io::ErrorKind::Unsupported,
                 "this database was prepared for disk residency; reopen with the disk-resident storage profile")));
-        }
 
         let wal_path = reddb_file::layout::unified_wal_path(path);
         let commit = Some(Arc::new(
@@ -2286,9 +2265,8 @@ impl UnifiedStore {
         &self,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<CatalogLoadOutcome, StoreError> {
-        let pager = match &self.pager {
-            Some(p) => p,
-            None => return Ok(CatalogLoadOutcome::default()),
+        let Some(pager) = &self.pager else {
+            return Ok(CatalogLoadOutcome::default());
         };
         let page_count = pager.page_count().map_err(|e| {
             StoreError::Io(std::io::Error::other(format!(
@@ -2307,33 +2285,32 @@ impl UnifiedStore {
             let prepared = header.requires_disk_residency();
             let proofs = reddb_file::native_store::decode_native_paged_catalog_tree_proofs(content)
                 .map_err(|error| StoreError::Serialization(error.to_string()))?;
-            if proofs.is_some()
-                && (header.required_capabilities
-                    & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
-                    == 0
-                    || pager
-                        .manifest_reference()
-                        .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
-                        .page_id
-                        == 0)
-            {
-                return Err(page_integrity(
+            crate::bail_if!(
+                proofs.is_some()
+                    && (header.required_capabilities
+                        & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+                        == 0
+                        || pager
+                            .manifest_reference()
+                            .map_err(|error| StoreError::Io(std::io::Error::other(
+                                error.to_string()
+                            )))?
+                            .page_id
+                            == 0),
+                page_integrity(
                     1,
                     None,
                     "tree proofs require an independently sealed catalog and reader capability",
-                ));
-            }
-            if proofs.as_ref().is_some_and(|proofs| {
-                proofs.iter().any(|(&root, proof)| {
-                    root >= header.page_count || proof.reference.page_id >= header.page_count
-                })
-            }) {
-                return Err(page_integrity(
-                    1,
-                    None,
-                    "tree proof points outside allocation",
-                ));
-            }
+                )
+            );
+            crate::bail_if!(
+                proofs.as_ref().is_some_and(|proofs| {
+                    proofs.iter().any(|(&root, proof)| {
+                        root >= header.page_count || proof.reference.page_id >= header.page_count
+                    })
+                }),
+                page_integrity(1, None, "tree proof points outside allocation",)
+            );
             let resume = if prepared {
                 reddb_file::native_resume::decode_catalog_resume(content)
                     .map_err(|error| StoreError::Serialization(error.to_string()))?
@@ -2414,26 +2391,26 @@ impl UnifiedStore {
                         .collections
                         .get(&collision.loser)
                         .expect("collision loser is present");
-                    if std::iter::once(loser_state.root_page)
-                        .chain(loser_state.key_index_root)
-                        .chain(
-                            loser_state
-                                .secondary_indices
-                                .values()
-                                .map(|index| index.root_page),
-                        )
-                        .filter(|root| *root != 0)
-                        .any(|root| live_roots.contains(&root))
-                    {
-                        return Err(page_integrity(
+                    crate::bail_if!(
+                        std::iter::once(loser_state.root_page)
+                            .chain(loser_state.key_index_root)
+                            .chain(
+                                loser_state
+                                    .secondary_indices
+                                    .values()
+                                    .map(|index| index.root_page),
+                            )
+                            .filter(|root| *root != 0)
+                            .any(|root| live_roots.contains(&root)),
+                        page_integrity(
                             1,
                             None,
                             format!(
                                 "empty collection '{}' aliases a live collection root",
                                 collision.loser
                             ),
-                        ));
-                    }
+                        )
+                    );
                 }
                 reddb_engine::storage::system_collection_names::migration_plan(
                     resume
@@ -2452,16 +2429,12 @@ impl UnifiedStore {
                     )
                 })?;
                 for state in resume.collections.values() {
-                    if !state.secondary_indices.is_empty()
-                        && header.version
-                            < reddb_file::file_format::PAGE_SECONDARY_INDEX_FILE_VERSION
-                    {
-                        return Err(page_integrity(
-                            1,
-                            None,
-                            "secondary roots require the file format fence",
-                        ));
-                    }
+                    crate::bail_if!(
+                        !state.secondary_indices.is_empty()
+                            && header.version
+                                < reddb_file::file_format::PAGE_SECONDARY_INDEX_FILE_VERSION,
+                        page_integrity(1, None, "secondary roots require the file format fence",)
+                    );
                     for root in std::iter::once(state.root_page)
                         .chain(state.key_index_root)
                         .chain(
@@ -2471,13 +2444,14 @@ impl UnifiedStore {
                                 .map(|index| index.root_page),
                         )
                     {
-                        if root >= page_count {
-                            return Err(page_integrity(
+                        crate::bail_if!(
+                            root >= page_count,
+                            page_integrity(
                                 root,
                                 None,
                                 "published root exceeds the database page count",
-                            ));
-                        }
+                            )
+                        );
                     }
                 }
                 self.resident
@@ -2540,13 +2514,10 @@ impl UnifiedStore {
                         let root =
                             reddb_file::decode_native_paged_collection_root(content, &mut root_pos)
                                 .map_err(|err| page_integrity(1, None, err.to_string()))?;
-                        if roots.insert(root.collection, root.root_page).is_some() {
-                            return Err(page_integrity(
-                                1,
-                                None,
-                                "duplicate raw collection identity",
-                            ));
-                        }
+                        crate::bail_if!(
+                            roots.insert(root.collection, root.root_page).is_some(),
+                            page_integrity(1, None, "duplicate raw collection identity",)
+                        );
                     }
                     for &(legacy, canonical) in
                         reddb_engine::storage::system_collection_names::LEGACY_NAMES
@@ -2622,15 +2593,13 @@ impl UnifiedStore {
                     )
                     .to_owned();
                     if let Some(previous) = source_names.insert(name.clone(), stored_name.clone()) {
-                        if previous != stored_name {
-                            return Err(page_integrity(
+                        crate::bail_if!(previous != stored_name, page_integrity(
                                 1,
                                 None,
                                 format!(
                                     "catalog contains both legacy collection '{previous}' and canonical collection '{name}'"
                                 ),
                             ));
-                        }
                     }
                     migrated_catalog |= name != stored_name;
                     let _ = self.create_collection_in_memory(&name);
@@ -2886,11 +2855,11 @@ impl UnifiedStore {
                     pos += 4;
 
                     for _ in 0..cross_ref_count {
-                        let cross_ref =
-                            match reddb_file::decode_native_paged_cross_ref(content, &mut pos) {
-                                Ok(cross_ref) => cross_ref,
-                                Err(_) => break,
-                            };
+                        let Ok(cross_ref) =
+                            reddb_file::decode_native_paged_cross_ref(content, &mut pos)
+                        else {
+                            break;
+                        };
                         let source_id = EntityId::new(cross_ref.source_id);
                         let target_id = EntityId::new(cross_ref.target_id);
                         let ref_type = RefType::from_byte(cross_ref.ref_type);
@@ -2946,18 +2915,14 @@ impl UnifiedStore {
                         .map(|tree| tree.root_page_id()),
                 );
                 for root in retired {
-                    if live_roots.contains(&root)
-                        || root
-                            >= pager
-                                .page_count()
-                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                    {
-                        return Err(page_integrity(
-                            root,
-                            None,
-                            "retired root aliases a live or missing page",
-                        ));
-                    }
+                    crate::bail_if!(
+                        live_roots.contains(&root)
+                            || root
+                                >= pager.page_count().map_err(|e| StoreError::Io(
+                                    std::io::Error::other(e.to_string())
+                                ))?,
+                        page_integrity(root, None, "retired root aliases a live or missing page",)
+                    );
                     self.retired_btrees.lock().push(RetiredBTree {
                         tree: Arc::new(restore_published_tree(pager, root, proofs.as_ref())?),
                         published: true,
@@ -2974,30 +2939,27 @@ impl UnifiedStore {
                         proofs.as_ref(),
                     )?));
                 }
-                if proofs.as_ref().is_some_and(|proofs| {
-                    proofs.iter().any(|(root, proof)| {
-                        let owns = |id| {
-                            live_roots.contains(id)
-                                || already_retired.contains(id)
-                                || empty_duplicate_roots.contains(id)
-                        };
-                        !owns(root) || owns(&proof.reference.page_id)
-                    })
-                }) {
-                    return Err(page_integrity(
-                        1,
-                        None,
-                        "unowned or aliased tree generation proof",
-                    ));
-                }
+                crate::bail_if!(
+                    proofs.as_ref().is_some_and(|proofs| {
+                        proofs.iter().any(|(root, proof)| {
+                            let owns = |id| {
+                                live_roots.contains(id)
+                                    || already_retired.contains(id)
+                                    || empty_duplicate_roots.contains(id)
+                            };
+                            !owns(root) || owns(&proof.reference.page_id)
+                        })
+                    }),
+                    page_integrity(1, None, "unowned or aliased tree generation proof",)
+                );
                 let deferred = reddb_file::decode_native_paged_deferred_pages(content, &mut pos)
                     .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                if deferred
-                    .iter()
-                    .any(|id| live_roots.contains(id) || empty_duplicate_roots.contains(id))
-                {
-                    return Err(page_integrity(1, None, "deferred page aliases a live root"));
-                }
+                crate::bail_if!(
+                    deferred
+                        .iter()
+                        .any(|id| live_roots.contains(id) || empty_duplicate_roots.contains(id)),
+                    page_integrity(1, None, "deferred page aliases a live root")
+                );
                 pager
                     .restore_deferred_reclamation(&deferred)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -3496,11 +3458,12 @@ impl UnifiedStore {
         let checkpoint = if let Some(commit) = &self.commit {
             let boundary = commit.checkpoint_boundary();
             if let Some((pre_epoch, pre_page_ids)) = ready_prewrite {
-                if self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch {
-                    return Err(StoreError::Io(std::io::Error::other(
+                crate::bail_if!(
+                    self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch,
+                    StoreError::Io(std::io::Error::other(
                         "adopted prewrite ownership epoch is no longer active",
-                    )));
-                }
+                    ))
+                );
                 adopted_prewrite = Some((pre_epoch, pre_page_ids.into_iter().collect()));
                 Some((commit, pre_epoch, boundary))
             } else {
@@ -4443,10 +4406,7 @@ mod checkpoint_work_tests {
     }
 
     fn assert_reopen_rows(rt: &crate::RedDBRuntime, deleted: bool, amount_at_nine: i64) {
-        let rows = rt
-            .exec("SELECT id, amount FROM reopen_items ORDER BY id")
-            .result
-            .records;
+        let rows = rt.rows("SELECT id, amount FROM reopen_items ORDER BY id");
         assert_eq!(rows.len(), if deleted { 9_999 } else { 10_000 });
         let ids = (0i64..10_000).filter(|&id| !deleted || id != 7);
         for (row, id) in rows.iter().zip(ids) {
@@ -4517,10 +4477,8 @@ mod checkpoint_work_tests {
             ));
         };
         let verify = |rt: &crate::RedDBRuntime, count: usize| {
-            let rows = rt
-                .exec("SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC")
-                .result
-                .records;
+            let rows =
+                rt.rows("SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC");
             assert_eq!(rows.len(), count);
             for (n, row) in rows.iter().enumerate() {
                 assert_eq!(row.get("value"), Some(&Value::Float(n as f64)));
@@ -5907,7 +5865,7 @@ mod checkpoint_work_tests {
             .expect("");
         let wal_upsert = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
-                collection: "red_queue_meta".to_string(),
+                collection: "red_queue_meta".into(),
                 record: UnifiedStore::serialize_entity_record(
                     &UnifiedEntity::table_row(
                         EntityId::new(2),
@@ -5923,7 +5881,7 @@ mod checkpoint_work_tests {
         .expect("");
         let wal_delete = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::DeleteEntityRecord {
-                collection: "red_queue_meta".to_string(),
+                collection: "red_queue_meta".into(),
                 entity_id: EntityId::new(1).raw(),
             },
         )
@@ -6756,10 +6714,7 @@ mod checkpoint_work_tests {
     }
 
     fn b145_visible(rt: &crate::RedDBRuntime, expected: usize) {
-        let rows = rt
-            .exec("SELECT content FROM emb ORDER BY content")
-            .result
-            .records;
+        let rows = rt.rows("SELECT content FROM emb ORDER BY content");
         assert_eq!(rows.len(), expected);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(
@@ -6767,10 +6722,9 @@ mod checkpoint_work_tests {
                 Some(&Value::text(format!("item-{i:02}")))
             );
         }
-        let hits = rt
-            .exec("VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64")
-            .result
-            .records;
+        let hits = rt.rows(
+            "VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64",
+        );
         assert_eq!(hits.len(), expected);
     }
 
@@ -6926,9 +6880,7 @@ mod checkpoint_work_tests {
                 ("SELECT key, value FROM scratch ORDER BY key", "value"),
             ] {
                 let mut actual = runtime
-                    .exec(sql)
-                    .result
-                    .records
+                    .rows(sql)
                     .iter()
                     .map(|row| match row.get(column) {
                         Some(Value::Text(text)) => text.to_string(),

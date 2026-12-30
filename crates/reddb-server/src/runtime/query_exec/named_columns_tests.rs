@@ -17,7 +17,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<Fields> {
 
 #[test]
 fn a_row_has_the_same_fields_alone_and_among_others() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let run = |sql: &str| {
         runtime.exec(sql);
     };

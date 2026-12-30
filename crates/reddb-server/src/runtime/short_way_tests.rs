@@ -368,7 +368,7 @@ fn left_out(missed: &str) -> bool {
 
 #[test]
 fn an_update_with_its_values_in_the_text_takes_the_short_way() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     for table in ["short", "long"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)"),
@@ -456,7 +456,7 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
 
 #[tokio::test]
 async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+    let runtime = Arc::new(RedDBRuntime::mem());
     for table in ["open", "guarded"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),

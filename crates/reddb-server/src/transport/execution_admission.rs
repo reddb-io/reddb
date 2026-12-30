@@ -81,18 +81,14 @@ impl AnalyticsReservePolicy {
     }
 
     pub fn validate_for_active_max(self, active_max: usize) -> Result<(), String> {
-        if self.analytics_max_concurrency > active_max {
-            return Err(format!(
+        crate::bail_if!(self.analytics_max_concurrency > active_max, format!(
                 "{ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} ({}) exceeds execution admission active_max ({active_max})",
                 self.analytics_max_concurrency
             ));
-        }
-        if self.oltp_reserved_slots > 0 && self.oltp_reserved_slots >= active_max {
-            return Err(format!(
+        crate::bail_if!(self.oltp_reserved_slots > 0 && self.oltp_reserved_slots >= active_max, format!(
                 "{OLTP_RESERVED_SLOTS_CONFIG_KEY} ({}) must be strictly less than execution admission active_max ({active_max}) so analytics retains at least 1 slot",
                 self.oltp_reserved_slots
             ));
-        }
         Ok(())
     }
 

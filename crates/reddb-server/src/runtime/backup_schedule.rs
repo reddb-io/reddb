@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_new_interval_counts_and_the_answer_says_that_all_copies_stay() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.set_config_tree(INTERVAL, &crate::serde_json::Value::Number(300.0));
         let settings = runtime.stored_backup_settings();
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn the_number_that_old_versions_stored_is_not_a_wish_of_the_user() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         assert_eq!(runtime.stored_backup_settings().keep, None);
         store.set_config_tree(
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn settings_work_at_once_or_are_refused() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for wrong in [
             "backup.interval_secs = 0",
             "backup.interval_secs = '5m'",

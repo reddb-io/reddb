@@ -7,7 +7,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
 }
 
 fn table(columns: &str, more: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     run(&runtime, &format!("CREATE TABLE t ({columns})"));
     for sql in more {
         run(&runtime, sql);
@@ -139,7 +139,7 @@ fn an_upsert_of_several_rows_keeps_a_unique_column() {
 
 #[test]
 fn a_refused_large_update_changes_no_row() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     run(&runtime, "CREATE TABLE t (id INT, v INT UNIQUE)");
     let count = 20_000;
     let ids: Vec<i32> = (0..count).collect();

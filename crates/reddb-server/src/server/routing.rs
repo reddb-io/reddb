@@ -1427,7 +1427,7 @@ mod tests {
     fn b108_tenant_ec_routes_fail_closed_over_http() {
         use crate::auth::{AuthConfig, AuthStore, Role};
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime
             .exec("CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)");
         runtime.exec(
@@ -1745,7 +1745,7 @@ mod tests {
     fn b112_tenant_search_modes_filter_before_returning_entities() {
         use crate::auth::{AuthConfig, AuthStore, Role};
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime
             .exec(
                 "CREATE TABLE b112_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, secret TEXT) TENANT BY (tenant_id)",
@@ -3916,7 +3916,7 @@ mod tests {
 
     #[test]
     fn http_request_counter_collapses_raw_paths_to_route_template() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
         let _ = server.route(request("/catalog/collections/users"));
         let _ = server.route(request("/catalog/collections/orders"));
@@ -4083,7 +4083,7 @@ mod tests {
 
     #[test]
     fn canonical_v1_alias_rewrites_to_legacy_dispatch_path() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/v1/capabilities"));
@@ -4101,7 +4101,7 @@ mod tests {
 
     #[test]
     fn auth_routes_dispatch_from_catalog() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
 
         let matched = RedDBServer::discovered_route("POST", "/auth/login").expect("");
@@ -4242,7 +4242,7 @@ mod tests {
 
     #[test]
     fn streaming_served_commands_are_recognized_by_the_streaming_entry() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
 
         let mut input = request_with("POST", "/streams/input", b"{}\n".to_vec());
@@ -4303,7 +4303,7 @@ mod tests {
             server.route(request).status
         };
         if let Ok(case) = std::env::var(CASE) {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let server = RedDBServer::new(runtime);
             let open = |token: Option<&str>| {
                 let answers = [
@@ -4450,7 +4450,7 @@ mod tests {
 
     #[test]
     fn get_query_explains_post_contract() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/query"));
@@ -4510,7 +4510,7 @@ mod tests {
 
     #[test]
     fn deprecated_catalog_endpoint_returns_deprecation_headers() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/catalog/indexes/status"));
@@ -4546,7 +4546,7 @@ mod tests {
         let previous = std::env::var_os("RED_ADMIN_TOKEN");
         std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth = std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6061,7 +6061,7 @@ mod tests {
 
         assert_eq!(query("INSERT INTO orders (id) VALUES (1)").status, 200);
         query("ROLLBACK");
-        let rows = server.runtime.exec("SELECT id FROM orders").result.records;
+        let rows = server.runtime.rows("SELECT id FROM orders");
         assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
@@ -7016,7 +7016,7 @@ mod tests {
             .expect("")
             .key;
 
-        let no_auth = RedDBServer::new(RedDBRuntime::in_memory().expect(""));
+        let no_auth = RedDBServer::new(RedDBRuntime::mem());
         assert_eq!(
             b108_http(&no_auth, None, "POST", "/admin/readonly", "{}").0,
             200
@@ -7552,7 +7552,7 @@ mod tests {
 
     #[test]
     fn b118a_http_x_reddb_read_only_header_enforces_403_and_isolates_rw_sibling() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)");
         runtime.exec("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')");
         let server = RedDBServer::new(runtime);

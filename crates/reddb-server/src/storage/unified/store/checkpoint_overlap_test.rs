@@ -57,9 +57,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
     const CHILD: &str = "REDDB_TEST_COLD_PRIMARY_CUT_PATH";
     const CHECKPOINT: &str = "REDDB_TEST_COLD_PRIMARY_CUT_FINISH";
     let values = |db: &RedDBRuntime| -> Vec<_> {
-        db.exec("SELECT v FROM cut_rows ORDER BY v")
-            .result
-            .records
+        db.rows("SELECT v FROM cut_rows ORDER BY v")
             .iter()
             .map(|r| r.get("v").unwrap().clone())
             .collect()
@@ -186,7 +184,7 @@ fn checkpoint_keeps_the_read_source_of_an_untouched_cold_table() {
     drop((before, after, manager, db));
     let db = open(&path);
     for (table, expected) in [("untouched_table", 42), ("changed_table", 2)] {
-        let rows = db.exec(&format!("SELECT v FROM {table}")).result.records;
+        let rows = db.rows(&format!("SELECT v FROM {table}"));
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("v"),
@@ -275,17 +273,14 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
         assert_ne!(child.status.code(), Some(BLOCKED));
         assert_eq!(child.status.code(), Some(ACKNOWLEDGED));
         let db = open(&path);
-        let rows = db.exec("SELECT v FROM checkpoint_b").result.records;
+        let rows = db.rows("SELECT v FROM checkpoint_b");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
         let mut expected: Vec<i64> = (0..ROWS as i64).collect();
         if mode != "interrupted" {
             expected.insert(0, if mode == "changed" { -2 } else { -1 });
         }
-        let rows = db
-            .exec("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000")
-            .result
-            .records;
+        let rows = db.rows("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000");
         let actual: Vec<_> = rows
             .iter()
             .map(|row| row.get("v").unwrap().clone())
@@ -420,7 +415,7 @@ fn sparse_catalog_recovery(
         ),
     };
     let db = open(&path);
-    let written = db.exec("SELECT v FROM sparse_b").result.records;
+    let written = db.rows("SELECT v FROM sparse_b");
     if committed {
         assert_eq!(
             written.first().and_then(|row| row.get("v")),
@@ -429,7 +424,7 @@ fn sparse_catalog_recovery(
     } else {
         assert!(written.is_empty());
     }
-    let rows = db.exec("SELECT v FROM sparse_a ORDER BY v").result.records;
+    let rows = db.rows("SELECT v FROM sparse_a ORDER BY v");
     let actual: Vec<_> = rows
         .iter()
         .map(|row| row.get("v").unwrap().clone())

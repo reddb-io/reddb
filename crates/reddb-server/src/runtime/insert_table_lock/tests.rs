@@ -221,7 +221,7 @@ fn a_left_out_column_is_stored_as_by_name() {
 
 #[test]
 fn a_left_out_column_has_the_index_entries_as_by_name() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     fill_both_ways(&runtime);
     let entries = |table: &str| {
         let indexes = runtime.index_store_ref();

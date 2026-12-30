@@ -186,9 +186,7 @@ mod tests {
                 &storage,
                 distance::DistanceMetric::Cosine,
                 |work| {
-                    if charged + work > 32 {
-                        return Err("exhausted");
-                    }
+                    crate::bail_if!(charged + work > 32, "exhausted");
                     charged += work;
                     Ok(())
                 },

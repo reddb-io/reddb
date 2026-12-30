@@ -207,7 +207,7 @@ mod tests {
     use crate::runtime::RedDBRuntime;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     fn set(items: &[&str]) -> HashSet<String> {
@@ -563,7 +563,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE docs (owner TEXT, body TEXT)",
             "CREATE TABLE secrets (owner TEXT, body TEXT)",
@@ -622,7 +622,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_similar_filters_policy_before_topk_and_uses_frame_identity() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         for sql in [
             "CREATE VECTOR embeddings DIM 2 METRIC cosine",
             "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1.0,0.0],'denied') WITH METADATA (owner='bob')",

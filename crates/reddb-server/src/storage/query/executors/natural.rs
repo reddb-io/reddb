@@ -147,12 +147,10 @@ impl NaturalExecutor {
             }
         }
 
-        if result.is_empty() {
-            return Err(ExecutionError::new(format!(
-                "No path found from {} to {}",
-                source, target
-            )));
-        }
+        crate::bail_if!(
+            result.is_empty(),
+            ExecutionError::new(format!("No path found from {} to {}", source, target))
+        );
 
         Ok(())
     }

@@ -386,14 +386,13 @@ fn probe_existing_path(path: &Path) -> FsProfile {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     };
-    let file = match std::fs::OpenOptions::new()
+    let Ok(file) = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
-    {
-        Ok(f) => f,
-        Err(_) => return FsProfile::unknown(),
+    else {
+        return FsProfile::unknown();
     };
     let is_remote = is_windows_remote_path(path);
     probe_windows_handle(&file, is_remote)

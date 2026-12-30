@@ -333,15 +333,13 @@ impl<'a> PostingPlan<'a> {
                 timing.sorted_trees += 1;
             }
             let removed: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
-            if !bucket
-                .tree
-                .change_sorted(&removed, &bucket.added)
-                .map_err(failed)?
-            {
-                return Err(StoreError::Serialization(
-                    "validated index posting disappeared".into(),
-                ));
-            }
+            crate::bail_if!(
+                !bucket
+                    .tree
+                    .change_sorted(&removed, &bucket.added)
+                    .map_err(failed)?,
+                StoreError::Serialization("validated index posting disappeared".into(),)
+            );
         }
         Ok(timing)
     }
@@ -1612,14 +1610,16 @@ impl UnifiedStore {
                                 .collect();
                             let removed: Vec<&[u8]> =
                                 removed.iter().map(|key| key.as_slice()).collect();
-                            if !tree
-                                .change_sorted(&removed, &[])
-                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                            {
-                                return Err(StoreError::Serialization(
+                            crate::bail_if!(
+                                !tree
+                                    .change_sorted(&removed, &[])
+                                    .map_err(|e| StoreError::Io(std::io::Error::other(
+                                        e.to_string()
+                                    )))?,
+                                StoreError::Serialization(
                                     "validated physical row disappeared".into(),
-                                ));
-                            }
+                                )
+                            );
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.len();
                             let posting_timing = postings.apply()?;
@@ -1817,7 +1817,7 @@ mod catalog_count_tests {
 
     fn assert_count(rt: &RedDBRuntime, visible: usize) {
         set_current_connection_id(1);
-        let rows = rt.exec("SELECT id FROM c ORDER BY id").result.records;
+        let rows = rt.rows("SELECT id FROM c ORDER BY id");
         assert_eq!(rows.len(), visible);
         rt.db()
             .store()
@@ -1912,10 +1912,7 @@ mod catalog_count_tests {
         assert_eq!(report.unclassified_pages, 0);
         let reopened = open(&path);
         assert_count(&reopened, expected);
-        let ids = reopened
-            .exec("SELECT id FROM c WHERE grp = 900000")
-            .result
-            .records;
+        let ids = reopened.rows("SELECT id FROM c WHERE grp = 900000");
         assert_eq!(ids.len(), usize::from(committed));
         set_current_connection_id(original);
     }

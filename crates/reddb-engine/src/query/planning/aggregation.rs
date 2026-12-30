@@ -141,9 +141,7 @@ pub fn prepare_aggregate_runtime_plan(
         .map(|clause| rewrite_aggregate_order_by_refs(clause, &visible_outputs, &mut hidden))
         .collect();
 
-    if hidden.depth_error {
-        return Err(DEPTH_ERROR);
-    }
+    crate::bail_if!(hidden.depth_error, DEPTH_ERROR);
     let mut aggregate_projections = effective_projections.into_iter()
         .filter(|projection| matches!(projection, Projection::Function(name, _) if is_aggregate_function(base_function_name(name))))
         .collect::<Vec<_>>();
@@ -737,9 +735,10 @@ fn inspect_nodes<'a>(
 ) -> Result<(), &'static str> {
     let mut pending: Vec<_> = roots.into_iter().map(|root| (root, 0)).collect();
     while let Some((node, depth)) = pending.pop() {
-        if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
-            return Err(DEPTH_ERROR);
-        }
+        crate::bail_if!(
+            depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH,
+            DEPTH_ERROR
+        );
         if !inspect(&node)? {
             continue;
         }

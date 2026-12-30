@@ -469,7 +469,7 @@ fn redact_removes_the_value() {
     ];
     for (insert, redact, shown) in cases {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let run = |statement: &str| {
                 let result = runtime.execute_query(statement);
                 seen(&result.unwrap_or_else(|error| panic!("{statement}: {error}")))

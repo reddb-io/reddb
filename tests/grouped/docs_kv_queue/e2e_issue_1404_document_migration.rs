@@ -99,11 +99,9 @@ fn as_int(value: Option<&Value>) -> i64 {
 }
 
 fn read_fingerprint(rt: &RedDBRuntime, collection: &str) -> Vec<(String, i64, String)> {
-    rt.exec(&format!(
+    rt.rows(&format!(
         "SELECT name, score, city FROM {collection} ORDER BY name"
     ))
-    .result
-    .records
     .iter()
     .map(|record| {
         (
@@ -148,9 +146,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         pre_users = read_fingerprint(&rt, "users");
         pre_orders = read_fingerprint(&rt, "orders");
         pre_filtered = rt
-            .exec("SELECT name FROM users WHERE score > 25 ORDER BY name")
-            .result
-            .records
+            .rows("SELECT name FROM users WHERE score > 25 ORDER BY name")
             .iter()
             .map(|r| as_text(r.get("name")))
             .collect::<Vec<_>>();
@@ -192,9 +188,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     assert_eq!(read_fingerprint(&rt, "users"), pre_users);
     assert_eq!(read_fingerprint(&rt, "orders"), pre_orders);
     let post_filtered = rt
-        .exec("SELECT name FROM users WHERE score > 25 ORDER BY name")
-        .result
-        .records
+        .rows("SELECT name FROM users WHERE score > 25 ORDER BY name")
         .iter()
         .map(|r| as_text(r.get("name")))
         .collect::<Vec<_>>();

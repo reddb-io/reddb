@@ -22,41 +22,42 @@ impl TemporaryTables {
         source: CreateTableSelect,
         parameters: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
-        if is_universal_entity_source(&table.name) {
-            return Err(unsupported("CREATE TABLE AS with a reserved relation name"));
-        }
+        crate::bail_if!(
+            is_universal_entity_source(&table.name),
+            unsupported("CREATE TABLE AS with a reserved relation name")
+        );
         let engine = self.engine.as_ref().expect("temporary runtime initialized");
         let refs = relation_refs(&source.query);
         let temporary_source = refs.iter().any(|name| self.names.contains(name));
-        if temporary_source && refs.iter().any(|name| !self.names.contains(name)) {
-            return Err(unsupported(
-                "queries combining temporary and persistent relations",
-            ));
-        }
+        crate::bail_if!(
+            temporary_source && refs.iter().any(|name| !self.names.contains(name)),
+            unsupported("queries combining temporary and persistent relations",)
+        );
         let (reader, expr) = if temporary_source {
             (engine, *source.query)
         } else if refs.is_empty() {
             (primary, *source.query)
         } else {
-            let parsed = reddb_rql::parser::parse(&source.sql)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let parsed = reddb_rql::parser::parse(&source.sql).map_err(RedDBError::query)?;
             (primary, parsed.query)
         };
-        let mut expr = reddb_engine::query::parameters::bind(&expr, parameters)
-            .map_err(|err| RedDBError::Query(err.to_string()))?;
+        let mut expr =
+            reddb_engine::query::parameters::bind(&expr, parameters).map_err(RedDBError::query)?;
         let QueryExpr::Table(select) = &mut expr else {
             return Err(unsupported("CREATE TABLE AS with a non-table SELECT"));
         };
-        if !matches!(select.source, None | Some(TableSource::Name(_))) {
-            return Err(unsupported("CREATE TABLE AS with a derived source"));
-        }
+        crate::bail_if!(
+            !matches!(select.source, None | Some(TableSource::Name(_))),
+            unsupported("CREATE TABLE AS with a derived source")
+        );
         let ddl_epoch = reader.ddl_epoch();
         let contract = if table_query_is_implicit_scalar_select(select) {
             None
         } else {
-            if is_universal_entity_source(&select.table) {
-                return Err(unsupported("CREATE TABLE AS with a universal RQL source"));
-            }
+            crate::bail_if!(
+                is_universal_entity_source(&select.table),
+                unsupported("CREATE TABLE AS with a universal RQL source")
+            );
             Some(
                 reader
                     .db()
@@ -86,33 +87,27 @@ impl TemporaryTables {
                     "create table as",
                 ));
             }
-            return Err(RedDBError::Query(format!(
-                "Table '{}' already exists",
-                table.name
-            )));
+            crate::bail!(Query, "Table '{}' already exists", table.name);
         }
         let selected = reader.execute_prepared_query(&source.sql, expr)?.result;
-        if contract.is_some() && ddl_epoch != reader.ddl_epoch() {
-            return Err(RedDBError::Query(
-                "source schema changed during CREATE TABLE AS".into(),
-            ));
-        }
+        crate::bail_if!(
+            contract.is_some() && ddl_epoch != reader.ddl_epoch(),
+            RedDBError::query("source schema changed during CREATE TABLE AS")
+        );
         table.columns = columns?;
         let names: Vec<_> = table
             .columns
             .iter()
             .map(|column| column.name.clone())
             .collect();
-        if names.iter().collect::<HashSet<_>>().len() != names.len() {
-            return Err(RedDBError::Query(
-                "duplicate column in CREATE TABLE AS".into(),
-            ));
-        }
-        if !selected.records.is_empty() && names != selected.columns {
-            return Err(RedDBError::Query(
-                "unexpected projection in CREATE TABLE AS".into(),
-            ));
-        }
+        crate::bail_if!(
+            names.iter().collect::<HashSet<_>>().len() != names.len(),
+            RedDBError::query("duplicate column in CREATE TABLE AS")
+        );
+        crate::bail_if!(
+            !selected.records.is_empty() && names != selected.columns,
+            RedDBError::query("unexpected projection in CREATE TABLE AS")
+        );
         let values: Vec<_> = selected
             .records
             .into_iter()
@@ -177,9 +172,7 @@ fn ctas_column(
         } => lookup(column),
         _ => None,
     };
-    let ty = type_expr(expr, &scope)
-        .map_err(|err| RedDBError::Query(err.to_string()))?
-        .ty;
+    let ty = type_expr(expr, &scope).map_err(RedDBError::query)?.ty;
     let ty = match ty {
         DataType::Nullable => DataType::Text,
         DataType::Unknown => return Err(unsupported("an untyped CREATE TABLE AS column")),

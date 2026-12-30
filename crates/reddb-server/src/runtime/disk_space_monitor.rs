@@ -131,9 +131,7 @@ impl FanotifyWatcher {
                 libc::O_RDONLY as libc::c_uint,
             )
         };
-        if fd < 0 {
-            return Err(());
-        }
+        crate::bail_if!(fd < 0, ());
 
         let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
             Ok(s) => s,
@@ -221,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_changed_threshold_applies_to_the_next_check() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         let store = runtime.db().store();
         let monitor = DiskSpaceMonitor::new("/tmp", move || {
             runtime.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)

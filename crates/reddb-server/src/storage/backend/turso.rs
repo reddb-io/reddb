@@ -55,11 +55,10 @@ impl TursoBackend {
             let stderr = stderr.replace(&url, "the address");
             let code = output.status.code().unwrap_or(-1);
 
-            if code == 22 {
-                return Err(BackendError::Auth(format!(
-                    "turso HTTP error (exit {code}): {stderr}"
-                )));
-            }
+            crate::bail_if!(
+                code == 22,
+                BackendError::Auth(format!("turso HTTP error (exit {code}): {stderr}"))
+            );
 
             return Err(BackendError::Transport(format!(
                 "turso pipeline failed (exit {code}): {stderr}"
@@ -91,18 +90,14 @@ impl TursoBackend {
     }
 
     fn extract_first_blob(response: &str) -> Result<Option<String>, BackendError> {
-        let rows_start = match response.find("\"rows\"") {
-            Some(pos) => pos,
-            None => {
-                return Err(BackendError::Internal(
-                    "turso response missing \"rows\" field".into(),
-                ))
-            }
+        let Some(rows_start) = response.find("\"rows\"") else {
+            return Err(BackendError::Internal(
+                "turso response missing \"rows\" field".into(),
+            ));
         };
         let after_rows = &response[rows_start..];
-        let arr_start = match after_rows.find("[[") {
-            Some(pos) => pos,
-            None => return Ok(None),
+        let Some(arr_start) = after_rows.find("[[") else {
+            return Ok(None);
         };
         if let Some(bracket_pos) = after_rows.find('[') {
             let after_bracket = after_rows[bracket_pos + 1..].trim_start();

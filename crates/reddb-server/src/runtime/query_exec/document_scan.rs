@@ -1322,9 +1322,7 @@ fn evaluate_doc_equal_any(
         _ => return Ok(FilterVerdict::Unknown),
     };
     let result = equal_any(needle, &array, |left, right| {
-        if matches!(right, Value::Secret(_)) {
-            return Err(());
-        }
+        crate::bail_if!(matches!(right, Value::Secret(_)), ());
         Ok(runtime_values_equal(left, right))
     });
     Ok(match result {
@@ -2049,11 +2047,16 @@ fn execute_borrowed_document_select_core(
         |doc: &BorrowedDocumentEnvelope<'_>| -> Result<Option<UnifiedRecord>, ()> {
             if let Some(cf) = compiled_filter {
                 let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-                if resolve_field_offsets_last_wins(doc.body, None, &filter_root_strs, &mut offsets)
-                    .is_err()
-                {
-                    return Err(());
-                }
+                crate::bail_if!(
+                    resolve_field_offsets_last_wins(
+                        doc.body,
+                        None,
+                        &filter_root_strs,
+                        &mut offsets
+                    )
+                    .is_err(),
+                    ()
+                );
                 match cf.evaluate(doc, &offsets, table_name) {
                     Ok(FilterVerdict::False | FilterVerdict::Unknown) => {
                         if let Some(counts) = &observed {
@@ -2105,9 +2108,10 @@ fn execute_borrowed_document_select_core(
             if let Some(counts) = &observed {
                 counts.entity_rows.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            if entity_record_contains_secret_on_cols(&record, projected_roots) {
-                return Err(None);
-            }
+            crate::bail_if!(
+                entity_record_contains_secret_on_cols(&record, projected_roots),
+                None
+            );
             if let Some(f) = raw_filter {
                 match evaluate_runtime_filter_result_with_db(
                     Some(db),
@@ -2927,11 +2931,12 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                                 doc: &BorrowedDocumentEnvelope<'_>|
      -> Result<bool, Option<RedDBError>> {
         let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-        if !root_strs.is_empty()
-            && resolve_field_offsets_last_wins(doc.body, None, &root_strs, &mut offsets).is_err()
-        {
-            return Err(None);
-        }
+        crate::bail_if!(
+            !root_strs.is_empty()
+                && resolve_field_offsets_last_wins(doc.body, None, &root_strs, &mut offsets)
+                    .is_err(),
+            None
+        );
         if let Some(cf) = compiled_filter.as_ref() {
             match cf.evaluate(doc, &offsets, table_name) {
                 Ok(FilterVerdict::False | FilterVerdict::Unknown) => {
@@ -2968,9 +2973,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             for src in &group_sources {
                 let resolved =
                     resolve_doc_field(src, doc, &offsets, table_name).map_err(|_| None)?;
-                if matches!(resolved, ResolvedDocValue::BailSecret) {
-                    return Err(None);
-                }
+                crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
                 let owned = resolved
                     .to_owned_value(doc.body)
                     .map_err(|_| None)?
@@ -2989,9 +2992,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 DocAggOp::CountOnly { slot_idx, field } => {
                     let resolved =
                         resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    if matches!(resolved, ResolvedDocValue::BailSecret) {
-                        return Err(None);
-                    }
+                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
                     if resolved.is_non_null() {
                         state.count_only[*slot_idx] += 1;
                     }
@@ -2999,9 +3000,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 DocAggOp::SumCount { slot_idx, field } => {
                     let resolved =
                         resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    if matches!(resolved, ResolvedDocValue::BailSecret) {
-                        return Err(None);
-                    }
+                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
                     if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
                         match input {
                             DocSumInput::Int(v) => state.add_sum_int_sample(*slot_idx, v),
@@ -3012,9 +3011,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 DocAggOp::SumCountSq { slot_idx, field } => {
                     let resolved =
                         resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    if matches!(resolved, ResolvedDocValue::BailSecret) {
-                        return Err(None);
-                    }
+                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
                     if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
                         let n = match input {
                             DocSumInput::Int(v) => {
@@ -3032,9 +3029,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 DocAggOp::MinMax { slot, field } => {
                     let resolved =
                         resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    if matches!(resolved, ResolvedDocValue::BailSecret) {
-                        return Err(None);
-                    }
+                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
                     if let Some(v) = resolved.to_owned_value(doc.body).map_err(|_| None)? {
                         state.accumulate(&NativeAggregateHost, slot, v);
                     }
@@ -3066,9 +3061,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         if let Some(counts) = &observed {
             counts.entity_rows.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        if entity_record_contains_secret_on_cols(&record, None) {
-            return Err(None);
-        }
+        crate::bail_if!(entity_record_contains_secret_on_cols(&record, None), None);
         if let Some(f) = effective_filter {
             match evaluate_runtime_filter_result_with_db(
                 Some(db),
@@ -3105,9 +3098,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             for fref in &group_field_refs {
                 let v = resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
                     .unwrap_or(Value::Null);
-                if matches!(v, Value::Secret(_)) {
-                    return Err(None);
-                }
+                crate::bail_if!(matches!(v, Value::Secret(_)), None);
                 gvals.push(v);
             }
             if gvals.len() == 1 {
@@ -3131,9 +3122,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             if let Some(v) =
                 resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
             {
-                if matches!(v, Value::Secret(_)) {
-                    return Err(None);
-                }
+                crate::bail_if!(matches!(v, Value::Secret(_)), None);
                 state.accumulate(&NativeAggregateHost, slot, v);
             }
         }
@@ -4889,8 +4878,8 @@ mod tests {
         contract
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
-                name: "email".to_string(),
-                data_type: "TEXT".to_string(),
+                name: "email".into(),
+                data_type: "TEXT".into(),
                 masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
                 ..Default::default()
             });

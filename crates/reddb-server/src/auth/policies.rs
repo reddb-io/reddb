@@ -178,9 +178,10 @@ impl Error for PolicyError {}
 
 impl Policy {
     pub fn from_json_str(s: &str) -> Result<Policy, PolicyError> {
-        if s.len() > MAX_POLICY_BYTES {
-            return Err(PolicyError::PolicyTooLarge(s.len()));
-        }
+        crate::bail_if!(
+            s.len() > MAX_POLICY_BYTES,
+            PolicyError::PolicyTooLarge(s.len())
+        );
         let value: Value = serde_json::from_str(s).map_err(PolicyError::InvalidJson)?;
         let policy = Policy::from_json_value(&value)?;
         policy.validate()?;
@@ -192,33 +193,31 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {
-        if self.statements.is_empty() {
-            return Err(PolicyError::EmptyStatements);
-        }
-        if self.statements.len() > MAX_STATEMENTS {
-            return Err(PolicyError::TooManyStatements(self.statements.len()));
-        }
+        crate::bail_if!(self.statements.is_empty(), PolicyError::EmptyStatements);
+        crate::bail_if!(
+            self.statements.len() > MAX_STATEMENTS,
+            PolicyError::TooManyStatements(self.statements.len())
+        );
 
         let mut seen_sids: Vec<&str> = Vec::new();
         for st in &self.statements {
             if let Some(sid) = st.sid.as_deref() {
-                if seen_sids.contains(&sid) {
-                    return Err(PolicyError::DuplicateSid(sid.to_string()));
-                }
+                crate::bail_if!(
+                    seen_sids.contains(&sid),
+                    PolicyError::DuplicateSid(sid.to_string())
+                );
                 seen_sids.push(sid);
             }
-            if st.actions.is_empty() {
-                return Err(PolicyError::EmptyActions);
-            }
-            if st.actions.len() > MAX_ACTIONS {
-                return Err(PolicyError::TooManyActions(st.actions.len()));
-            }
-            if st.resources.is_empty() {
-                return Err(PolicyError::EmptyResources);
-            }
-            if st.resources.len() > MAX_RESOURCES {
-                return Err(PolicyError::TooManyResources(st.resources.len()));
-            }
+            crate::bail_if!(st.actions.is_empty(), PolicyError::EmptyActions);
+            crate::bail_if!(
+                st.actions.len() > MAX_ACTIONS,
+                PolicyError::TooManyActions(st.actions.len())
+            );
+            crate::bail_if!(st.resources.is_empty(), PolicyError::EmptyResources);
+            crate::bail_if!(
+                st.resources.len() > MAX_RESOURCES,
+                PolicyError::TooManyResources(st.resources.len())
+            );
             for a in &st.actions {
                 validate_action(a)?;
             }
@@ -412,12 +411,13 @@ impl Condition {
         };
         let tenant_match = obj.get("tenant_match").and_then(|v| v.as_bool());
         let mfa = obj.get("mfa").and_then(|v| v.as_bool());
-        if obj.contains_key("system_owned") {
-            return Err(PolicyError::InvalidCondition(
+        crate::bail_if!(
+            obj.contains_key("system_owned"),
+            PolicyError::InvalidCondition(
                 "condition.system_owned is no longer supported; use explicit user/policy resources"
                     .into(),
-            ));
-        }
+            )
+        );
         let platform_scoped = obj.get("platform_scoped").and_then(|v| v.as_bool());
 
         let source_ip = match obj.get("source_ip") {
@@ -557,9 +557,10 @@ fn compile_resource(s: &str) -> Result<ResourcePattern, PolicyError> {
     let (kind, name) = s
         .split_once(':')
         .ok_or_else(|| PolicyError::InvalidResource(format!("expected `kind:name`, got `{s}`")))?;
-    if kind.is_empty() || name.is_empty() {
-        return Err(PolicyError::InvalidResource(s.to_string()));
-    }
+    crate::bail_if!(
+        kind.is_empty() || name.is_empty(),
+        PolicyError::InvalidResource(s.to_string())
+    );
     Ok(ResourcePattern::Exact {
         kind: kind.to_string(),
         name: name.to_string(),
@@ -643,19 +644,16 @@ fn parse_ts_value(v: &Value) -> Result<u128, PolicyError> {
 
 fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
     let bad = || PolicyError::InvalidCondition(format!("not rfc3339: {s}"));
-    if s.len() < 20 {
-        return Err(bad());
-    }
+    crate::bail_if!(s.len() < 20, bad());
     let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
-        return Err(bad());
-    }
+    crate::bail_if!(
+        bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T',
+        bad()
+    );
     let year: i64 = s[0..4].parse().map_err(|_| bad())?;
     let month: u32 = s[5..7].parse().map_err(|_| bad())?;
     let day: u32 = s[8..10].parse().map_err(|_| bad())?;
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return Err(bad());
-    }
+    crate::bail_if!(bytes[13] != b':' || bytes[16] != b':', bad());
     let hour: u64 = s[11..13].parse().map_err(|_| bad())?;
     let minute: u64 = s[14..16].parse().map_err(|_| bad())?;
     let second: u64 = s[17..19].parse().map_err(|_| bad())?;
@@ -682,9 +680,7 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
                 idx += 1;
             }
             b'+' | b'-' => {
-                if bytes.len() < idx + 6 || bytes[idx + 3] != b':' {
-                    return Err(bad());
-                }
+                crate::bail_if!(bytes.len() < idx + 6 || bytes[idx + 3] != b':', bad());
                 let sign: i64 = if bytes[idx] == b'+' { 1 } else { -1 };
                 let oh: i64 = s[idx + 1..idx + 3].parse().map_err(|_| bad())?;
                 let om: i64 = s[idx + 4..idx + 6].parse().map_err(|_| bad())?;
@@ -694,16 +690,12 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
             _ => return Err(bad()),
         }
     }
-    if idx != bytes.len() {
-        return Err(bad());
-    }
+    crate::bail_if!(idx != bytes.len(), bad());
 
     let days = days_from_civil(year, month as i64, day as i64);
     let total_secs =
         days * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64 - offset_secs;
-    if total_secs < 0 {
-        return Err(bad());
-    }
+    crate::bail_if!(total_secs < 0, bad());
     Ok((total_secs as u128) * 1000 + millis as u128)
 }
 
@@ -718,14 +710,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 fn parse_hhmm(s: &str) -> Result<u16, PolicyError> {
     let bad = || PolicyError::InvalidCondition(format!("HH:MM expected, got {s}"));
-    if s.len() != 5 || s.as_bytes()[2] != b':' {
-        return Err(bad());
-    }
+    crate::bail_if!(s.len() != 5 || s.as_bytes()[2] != b':', bad());
     let h: u16 = s[0..2].parse().map_err(|_| bad())?;
     let m: u16 = s[3..5].parse().map_err(|_| bad())?;
-    if h >= 24 || m >= 60 {
-        return Err(bad());
-    }
+    crate::bail_if!(h >= 24 || m >= 60, bad());
     Ok(h * 60 + m)
 }
 
@@ -784,9 +772,10 @@ fn parse_cidr(s: &str) -> Result<IpCidr, PolicyError> {
         IpAddr::V4(_) => 32,
         IpAddr::V6(_) => 128,
     };
-    if prefix_len > max {
-        return Err(PolicyError::InvalidCidr(format!("prefix > {max} in {s}")));
-    }
+    crate::bail_if!(
+        prefix_len > max,
+        PolicyError::InvalidCidr(format!("prefix > {max} in {s}"))
+    );
     Ok(IpCidr { addr, prefix_len })
 }
 

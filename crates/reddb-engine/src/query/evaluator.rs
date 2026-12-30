@@ -311,13 +311,14 @@ fn eval_binary(
                 }
                 _ => array,
             };
-            if !matches!(array, Value::Null | Value::Array(_)) {
-                return Err(EvalError::OperatorMismatch {
+            crate::bail_if!(
+                !matches!(array, Value::Null | Value::Array(_)),
+                EvalError::OperatorMismatch {
                     op,
                     lhs: l.data_type(),
                     rhs: array.data_type(),
-                });
-            }
+                }
+            );
             let result = super::runtime::values::equal_any(&l, &array, |left, right| {
                 refuse_unnamed_variant(left, right)?;
                 Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
@@ -557,9 +558,7 @@ fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
             .expect("integer division overload must have signed integer operands"),
         DataType::Float => {
             let denom = as_f64(&r);
-            if denom == 0.0 {
-                return Err(EvalError::DivisionByZero);
-            }
+            crate::bail_if!(denom == 0.0, EvalError::DivisionByZero);
             checked_float_binop(BinOp::Div, as_f64(&l) / denom)
         }
         other => Err(EvalError::OperatorMismatch {
@@ -635,7 +634,7 @@ fn checked_float_binop(op: BinOp, value: f64) -> Result<Value, EvalError> {
     } else {
         Err(EvalError::InvalidNumericResult {
             function: format!("{op:?}"),
-            reason: "result is NaN or infinite".to_string(),
+            reason: "result is NaN or infinite".into(),
         })
     }
 }
@@ -776,7 +775,7 @@ fn eval_cast(
             EvalError::CastFailed {
                 from: src,
                 to: target,
-                reason: "numeric overflow".to_string(),
+                reason: "numeric overflow".into(),
             }
         });
     }
@@ -843,11 +842,10 @@ fn eval_function(
             .evaluate_exists(&query.query, &parameters)
             .map(Value::Boolean);
     }
-    if name.eq_ignore_ascii_case("CRON_OCCURRENCES") {
-        return Err(EvalError::CronFailed(
-            "cron_occurrences requires a top-level SELECT projection".into(),
-        ));
-    }
+    crate::bail_if!(
+        name.eq_ignore_ascii_case("CRON_OCCURRENCES"),
+        EvalError::CronFailed("cron_occurrences requires a top-level SELECT projection".into(),)
+    );
     if name.eq_ignore_ascii_case("COALESCE") {
         for arg in args {
             let v = evaluate_with_literal_decoder(arg, row, decode_literal)?;
@@ -1127,65 +1125,45 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             }),
         },
         "SQRT" => unary_math(name, args, |x| {
-            if x < 0.0 {
-                return Err("input must be greater than or equal to zero");
-            }
+            crate::bail_if!(x < 0.0, "input must be greater than or equal to zero");
             Ok(x.sqrt())
         }),
         "POWER" | "POW" => binary_math(name, args, |base, exp| Ok(base.powf(exp))),
         "EXP" => unary_math(name, args, |x| Ok(x.exp())),
         "LN" => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.ln())
         }),
         "LOG" if args.len() == 1 => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log10())
         }),
         "LOG" => binary_math(name, args, |base, x| {
-            if base <= 0.0 {
-                return Err("base must be greater than zero");
-            }
-            if base == 1.0 {
-                return Err("base must not equal one");
-            }
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(base <= 0.0, "base must be greater than zero");
+            crate::bail_if!(base == 1.0, "base must not equal one");
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log(base))
         }),
         "LOG10" => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log10())
         }),
         "SIN" => unary_math(name, args, |x| Ok(x.sin())),
         "COS" => unary_math(name, args, |x| Ok(x.cos())),
         "TAN" => unary_math(name, args, |x| Ok(x.tan())),
         "ASIN" | "ARCSIN" => unary_math(name, args, |x| {
-            if !(-1.0..=1.0).contains(&x) {
-                return Err("input must be between -1 and 1");
-            }
+            crate::bail_if!(!(-1.0..=1.0).contains(&x), "input must be between -1 and 1");
             Ok(x.asin())
         }),
         "ACOS" | "ARCCOS" => unary_math(name, args, |x| {
-            if !(-1.0..=1.0).contains(&x) {
-                return Err("input must be between -1 and 1");
-            }
+            crate::bail_if!(!(-1.0..=1.0).contains(&x), "input must be between -1 and 1");
             Ok(x.acos())
         }),
         "ATAN" | "ARCTAN" => unary_math(name, args, |x| Ok(x.atan())),
         "ATAN2" => binary_math(name, args, |y, x| Ok(y.atan2(x))),
         "COT" => unary_math(name, args, |x| {
             let tan = x.tan();
-            if tan == 0.0 {
-                return Err("input must not produce zero tangent");
-            }
+            crate::bail_if!(tan == 0.0, "input must not produce zero tangent");
             Ok(1.0 / tan)
         }),
         "DEGREES" => unary_math(name, args, |x| Ok(x.to_degrees())),
@@ -1236,12 +1214,13 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
 }
 
 fn trim_function(name: &str, args: &[Value], left: bool, right: bool) -> Result<Value, EvalError> {
-    if args.len() != 1 {
-        return Err(EvalError::UnknownFunction {
+    crate::bail_if!(
+        args.len() != 1,
+        EvalError::UnknownFunction {
             name: name.to_string(),
             args: args.iter().map(|v| v.data_type()).collect(),
-        });
-    }
+        }
+    );
 
     match &args[0] {
         Value::Text(s) => {
@@ -1307,7 +1286,7 @@ fn checked_math_result(name: &str, value: f64) -> Result<Value, EvalError> {
     } else {
         Err(EvalError::InvalidNumericResult {
             function: name.to_string(),
-            reason: "result is NaN or infinite".to_string(),
+            reason: "result is NaN or infinite".into(),
         })
     }
 }
@@ -1343,7 +1322,7 @@ fn json_extract_value(input: &Value, path: &Value, as_text: bool) -> Value {
 fn json_parse_value(input: &Value) -> Result<Value, EvalError> {
     let Value::Text(text) = input else {
         return Err(EvalError::UnknownFunction {
-            name: "JSON_PARSE".to_string(),
+            name: "JSON_PARSE".into(),
             args: vec![input.data_type()],
         });
     };
@@ -1490,9 +1469,7 @@ fn eval_in_list(
     row: &dyn Row,
     decode_literal: &impl Fn(&Value) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
-    if values.is_empty() {
-        return Err(EvalError::EmptyInList);
-    }
+    crate::bail_if!(values.is_empty(), EvalError::EmptyInList);
     let needle = evaluate_with_literal_decoder(target, row, decode_literal)?;
     if needle.is_null() {
         return Ok(Value::Null);
@@ -1891,7 +1868,7 @@ mod tests {
     #[test]
     fn unknown_function_surfaces_as_eval_error() {
         let expr = Expr::FunctionCall {
-            name: "no_such_fn".to_string(),
+            name: "no_such_fn".into(),
             args: vec![lit(Value::Integer(1))],
             span: Span::synthetic(),
         };
@@ -1908,7 +1885,7 @@ mod tests {
     #[test]
     fn coalesce_returns_first_non_null() {
         let expr = Expr::FunctionCall {
-            name: "COALESCE".to_string(),
+            name: "COALESCE".into(),
             args: vec![
                 lit(Value::Null),
                 lit(Value::Null),
@@ -1924,7 +1901,7 @@ mod tests {
     #[test]
     fn coalesce_all_null_returns_null() {
         let expr = Expr::FunctionCall {
-            name: "COALESCE".to_string(),
+            name: "COALESCE".into(),
             args: vec![lit(Value::Null), lit(Value::Null)],
             span: Span::synthetic(),
         };
@@ -1935,7 +1912,7 @@ mod tests {
     #[test]
     fn variadic_concat_owns_null_semantics() {
         let expr = Expr::FunctionCall {
-            name: "CONCAT".to_string(),
+            name: "CONCAT".into(),
             args: vec![
                 lit(Value::Text(Arc::from("red"))),
                 lit(Value::Null),
@@ -1950,7 +1927,7 @@ mod tests {
     #[test]
     fn upper_lower_dispatch_through_function_catalog() {
         let expr = Expr::FunctionCall {
-            name: "UPPER".to_string(),
+            name: "UPPER".into(),
             args: vec![lit(Value::Text(Arc::from("hello")))],
             span: Span::synthetic(),
         };
@@ -1961,7 +1938,7 @@ mod tests {
     #[test]
     fn length_of_null_propagates() {
         let expr = Expr::FunctionCall {
-            name: "LENGTH".to_string(),
+            name: "LENGTH".into(),
             args: vec![lit(Value::Null)],
             span: Span::synthetic(),
         };
@@ -2079,8 +2056,8 @@ mod tests {
         };
         let expr = Expr::Column {
             field: FieldRef::TableColumn {
-                table: "t".to_string(),
-                column: "x".to_string(),
+                table: "t".into(),
+                column: "x".into(),
             },
             span: Span::synthetic(),
         };
@@ -2092,8 +2069,8 @@ mod tests {
         let row = |_: &FieldRef| -> Option<Value> { None };
         let expr = Expr::Column {
             field: FieldRef::TableColumn {
-                table: "t".to_string(),
-                column: "missing".to_string(),
+                table: "t".into(),
+                column: "missing".into(),
             },
             span: Span::synthetic(),
         };

@@ -41,15 +41,9 @@ pub fn probe_existing_store(path: &Path) -> Result<(), MissingStoreReason> {
         }
         Err(_) => return Err(MissingStoreReason::NotRegularFile),
     };
-    if metadata.is_dir() {
-        return Err(MissingStoreReason::PathIsDirectory);
-    }
-    if !metadata.is_file() {
-        return Err(MissingStoreReason::NotRegularFile);
-    }
-    if metadata.len() == 0 {
-        return Err(MissingStoreReason::EmptyFile);
-    }
+    crate::bail_if!(metadata.is_dir(), MissingStoreReason::PathIsDirectory);
+    crate::bail_if!(!metadata.is_file(), MissingStoreReason::NotRegularFile);
+    crate::bail_if!(metadata.len() == 0, MissingStoreReason::EmptyFile);
     let mut head = Vec::with_capacity(PROBE_BYTES);
     std::fs::File::open(path)
         .and_then(|file| file.take(PROBE_BYTES as u64).read_to_end(&mut head))

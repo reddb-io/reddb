@@ -83,15 +83,12 @@ impl KeyDictionary {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, KeyDictError> {
-        if data.len() < 5 {
-            return Err(KeyDictError::TruncatedData);
-        }
-        if &data[0..4] != MAGIC.as_slice() {
-            return Err(KeyDictError::BadMagic);
-        }
-        if data[4] != VERSION {
-            return Err(KeyDictError::UnsupportedVersion(data[4]));
-        }
+        crate::bail_if!(data.len() < 5, KeyDictError::TruncatedData);
+        crate::bail_if!(&data[0..4] != MAGIC.as_slice(), KeyDictError::BadMagic);
+        crate::bail_if!(
+            data[4] != VERSION,
+            KeyDictError::UnsupportedVersion(data[4])
+        );
 
         let mut cursor = 5;
         let (count, n) = read_varint(&data[cursor..])?;
@@ -104,9 +101,7 @@ impl KeyDictionary {
             let end = cursor
                 .checked_add(len as usize)
                 .ok_or(KeyDictError::TruncatedData)?;
-            if end > data.len() {
-                return Err(KeyDictError::TruncatedData);
-            }
+            crate::bail_if!(end > data.len(), KeyDictError::TruncatedData);
             let name =
                 std::str::from_utf8(&data[cursor..end]).map_err(|_| KeyDictError::InvalidName)?;
             dict.intern(name);

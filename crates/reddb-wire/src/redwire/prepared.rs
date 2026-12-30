@@ -168,9 +168,7 @@ fn read_bytes<'a>(
     err: PreparedPayloadError,
 ) -> Result<&'a [u8], PreparedPayloadError> {
     let end = pos.checked_add(len).ok_or(err.clone())?;
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -198,7 +196,7 @@ mod tests {
             decode_prepare_payload(&bytes).unwrap(),
             PreparePayload {
                 stmt_id: 42,
-                sql: "SELECT * FROM users WHERE id = ?".to_string(),
+                sql: "SELECT * FROM users WHERE id = ?".into(),
             }
         );
     }

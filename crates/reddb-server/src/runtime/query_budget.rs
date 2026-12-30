@@ -141,7 +141,7 @@ impl<'a> Scope<'a> {
                     (current < maximum).then(|| current + 1)
                 })
                 .map_err(|current| {
-                    RedDBError::QuotaExceeded(format!("rate:query_concurrency:{current}:{maximum}"))
+                    crate::err!(QuotaExceeded, "rate:query_concurrency:{current}:{maximum}")
                 })?;
             scope.slot = Some(slots);
         }
@@ -201,21 +201,20 @@ impl QueryCancellationHandle {
     #[inline]
     pub(crate) fn check(&self) -> RedDBResult<()> {
         if let Some(flag) = &self.cancelled {
-            if flag.load(Ordering::Acquire) {
-                return Err(RedDBError::QuotaExceeded(
-                    "duration:query_cancelled:request_deadline".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                flag.load(Ordering::Acquire),
+                RedDBError::quota("duration:query_cancelled:request_deadline")
+            );
         }
         if let Some((started, max)) = self.deadline {
             let elapsed = started.elapsed();
-            if elapsed >= max {
-                return Err(RedDBError::QuotaExceeded(format!(
-                    "duration:query_ms:{}:{}",
-                    elapsed.as_millis(),
-                    max.as_millis()
-                )));
-            }
+            crate::bail_if!(
+                elapsed >= max,
+                QuotaExceeded,
+                "duration:query_ms:{}:{}",
+                elapsed.as_millis(),
+                max.as_millis()
+            );
         }
         Ok(())
     }
@@ -242,14 +241,12 @@ pub(crate) fn charge_output(bytes: usize) -> RedDBResult<()> {
             .output_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         slot.set(Some(budget));
-        if budget
-            .output_max
-            .is_some_and(|maximum| budget.output_bytes > maximum)
-        {
-            return Err(result_limit_error(
-                budget.output_max.expect("configured output limit"),
-            ));
-        }
+        crate::bail_if!(
+            budget
+                .output_max
+                .is_some_and(|maximum| budget.output_bytes > maximum),
+            result_limit_error(budget.output_max.expect("configured output limit"),)
+        );
         Ok(())
     })
 }
@@ -257,11 +254,10 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
     if durable_publication_active() {
         return Ok(());
     }
-    if request_cancelled() {
-        return Err(RedDBError::QuotaExceeded(
-            "duration:query_cancelled:request_deadline".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request_cancelled(),
+        RedDBError::quota("duration:query_cancelled:request_deadline")
+    );
     CURRENT.with(|slot| {
         let Some(mut budget) = slot.get() else {
             return Ok(());
@@ -277,11 +273,12 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
         }
         slot.set(Some(budget));
         if budget.failed {
-            Err(RedDBError::QuotaExceeded(format!(
+            Err(crate::err!(
+                QuotaExceeded,
                 "duration:query_ms:{}:{}",
                 budget.started.elapsed().as_millis(),
                 budget.duration_max.map_or(0, |value| value.as_millis())
-            )))
+            ))
         } else {
             Ok(())
         }
@@ -289,10 +286,11 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
 }
 
 fn result_limit_error(maximum: u64) -> RedDBError {
-    RedDBError::QuotaExceeded(format!(
+    crate::err!(
+        QuotaExceeded,
         "payload:result_bytes:{}:{maximum}",
         maximum.saturating_add(1)
-    ))
+    )
 }
 
 pub(super) fn check_result(
@@ -310,15 +308,15 @@ pub(super) fn check_result(
     for column in &result.result.columns {
         used = used.saturating_add(column.len());
     }
-    if used > limit
-        || result
-            .result
-            .pre_serialized_json
-            .as_ref()
-            .is_some_and(|value| value.len() > limit)
-    {
-        return Err(result_limit_error(maximum));
-    }
+    crate::bail_if!(
+        used > limit
+            || result
+                .result
+                .pre_serialized_json
+                .as_ref()
+                .is_some_and(|value| value.len() > limit),
+        result_limit_error(maximum)
+    );
     let mut used = empty_payload(result)
         .to_string_compact_limited(limit)
         .ok_or_else(|| result_limit_error(maximum))?
@@ -553,7 +551,7 @@ mod tests {
     ) {
         use std::sync::mpsc;
 
-        let runtime = super::super::RedDBRuntime::in_memory().expect("");
+        let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec(
             "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
@@ -669,16 +667,12 @@ mod tests {
             result
         };
         assert_eq!(result.affected_rows, u64::try_from(count).expect(""));
-        assert!(runtime
-            .exec("SELECT id FROM cancellation_rows")
-            .result
-            .records
-            .is_empty());
+        assert!(runtime.rows("SELECT id FROM cancellation_rows").is_empty());
     }
 
     #[test]
     fn request_deadline_after_durable_update_publication_finishes_maintenance() {
-        let runtime = super::super::RedDBRuntime::in_memory().expect("");
+        let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')");
 

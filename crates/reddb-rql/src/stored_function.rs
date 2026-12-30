@@ -98,12 +98,10 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(Token::As)?;
                 let body = self.parse_string()?;
-                if body.len() > FUNCTION_SOURCE_BYTES_MAX || body.trim().is_empty() {
-                    return Err(ParseError::new(
-                        "function body must contain 1..65536 bytes",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    body.len() > FUNCTION_SOURCE_BYTES_MAX || body.trim().is_empty(),
+                    ParseError::new("function body must contain 1..65536 bytes", self.position(),)
+                );
                 Ok(FunctionCommand::Create {
                     definition: FunctionDefinition {
                         name,
@@ -129,12 +127,13 @@ impl<'a> Parser<'a> {
                 let mut arguments = Vec::new();
                 if !self.check(&Token::RParen) {
                     loop {
-                        if arguments.len() == FUNCTION_PARAMETERS_MAX {
-                            return Err(ParseError::new(
+                        crate::bail_if!(
+                            arguments.len() == FUNCTION_PARAMETERS_MAX,
+                            ParseError::new(
                                 "at most 32 function arguments are supported",
                                 self.position(),
-                            ));
-                        }
+                            )
+                        );
                         arguments.push(self.parse_expr()?);
                         if !self.consume(&Token::Comma)? {
                             break;
@@ -181,19 +180,18 @@ impl<'a> Parser<'a> {
         let mut parameters: Vec<FunctionParameter> = Vec::new();
         if !self.check(&Token::RParen) {
             loop {
-                if parameters.len() == FUNCTION_PARAMETERS_MAX {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    parameters.len() == FUNCTION_PARAMETERS_MAX,
+                    ParseError::new(
                         "at most 32 function parameters are supported",
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let name = self.expect_ident()?;
-                if parameters.iter().any(|parameter| parameter.name == name) {
-                    return Err(ParseError::new(
-                        "duplicate function parameter name",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    parameters.iter().any(|parameter| parameter.name == name),
+                    ParseError::new("duplicate function parameter name", self.position(),)
+                );
                 parameters.push(FunctionParameter {
                     name,
                     sql_type: self.parse_column_type()?,
@@ -217,14 +215,15 @@ pub fn parse_function_body(body: &str) -> Result<Vec<(String, QueryExpr)>, Parse
     let mut parser = Parser::with_limits(body, limits)?;
     let mut statements = Vec::new();
     while !parser.check(&Token::Eof) {
-        if statements.len() == FUNCTION_STATEMENTS_MAX {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            statements.len() == FUNCTION_STATEMENTS_MAX,
+            ParseError::new(
                 "at most 32 function statements are supported",
                 parser.position(),
-            ));
-        }
+            )
+        );
         let start = parser.position().offset;
-        if !matches!(
+        crate::bail_if!(!matches!(
             parser.peek(),
             Token::Select
                 | Token::From
@@ -237,26 +236,22 @@ pub fn parse_function_body(body: &str) -> Result<Vec<(String, QueryExpr)>, Parse
                 | Token::Queue
                 | Token::Kv
                 | Token::Search
-        ) && !matches!(parser.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("QUEUE") || word.eq_ignore_ascii_case("KV") || word.eq_ignore_ascii_case("SEARCH"))
-        {
-            return Err(ParseError::new("function bodies allow data queries and mutations only; DDL, transaction control and nested CALL are unsupported", parser.position()));
-        }
+        ) && !matches!(parser.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("QUEUE") || word.eq_ignore_ascii_case("KV") || word.eq_ignore_ascii_case("SEARCH")), ParseError::new("function bodies allow data queries and mutations only; DDL, transaction control and nested CALL are unsupported", parser.position()));
         let query = parser.parse_query_expr()?;
         let end = parser.position().offset;
         statements.push((body[start as usize..end as usize].trim().to_string(), query));
-        if !parser.consume(&Token::Semi)? && !parser.check(&Token::Eof) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !parser.consume(&Token::Semi)? && !parser.check(&Token::Eof),
+            ParseError::new(
                 "expected semicolon between function statements",
                 parser.position(),
-            ));
-        }
+            )
+        );
     }
-    if statements.is_empty() {
-        return Err(ParseError::new(
-            "function body must not be empty",
-            parser.position(),
-        ));
-    }
+    crate::bail_if!(
+        statements.is_empty(),
+        ParseError::new("function body must not be empty", parser.position(),)
+    );
     Ok(statements)
 }
 

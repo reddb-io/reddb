@@ -15,7 +15,7 @@ fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 #[test]

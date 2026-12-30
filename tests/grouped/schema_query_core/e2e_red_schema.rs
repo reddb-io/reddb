@@ -316,12 +316,12 @@ fn table_read_policy(id: &str) -> Policy {
 fn registry_draft(id: &str, schema: &str, managed: bool) -> ConfigRegistryDraft {
     ConfigRegistryDraft {
         id: id.to_string(),
-        resource_type: "policy".to_string(),
+        resource_type: "policy".into(),
         schema: schema.to_string(),
         mutability: Mutability::MutableViaGovernance,
         sensitivity: Sensitivity::Internal,
         managed,
-        required_action: "policy:put".to_string(),
+        required_action: "policy:put".into(),
         required_resource: format!("policy:{id}"),
         evidence_requirement: EvidenceRequirement::Metadata,
     }
@@ -1937,13 +1937,10 @@ fn red_stats_exposes_checkpoint_projection_lag() {
 
     rt.checkpoint().expect("");
 
-    let after_checkpoint = rt
-        .exec(
-            "SELECT * FROM red.stats WHERE collection = 'events' \
+    let after_checkpoint = rt.rows(
+        "SELECT * FROM red.stats WHERE collection = 'events' \
              AND metric IN ('last_materialized_lsn', 'projection_lag')",
-        )
-        .result
-        .records;
+    );
 
     let materialized = after_checkpoint
         .iter()
@@ -1960,13 +1957,10 @@ fn red_stats_exposes_checkpoint_projection_lag() {
 
     exec(&rt, "INSERT INTO events (id, name) VALUES (2, 'updated')");
 
-    let after_write = rt
-        .exec(
-            "SELECT * FROM red.stats WHERE collection = 'events' \
+    let after_write = rt.rows(
+        "SELECT * FROM red.stats WHERE collection = 'events' \
              AND metric = 'projection_lag'",
-        )
-        .result
-        .records;
+    );
     let lag = after_write.first().expect("");
     assert!(uint_field(lag, "value") > 0);
 

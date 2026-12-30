@@ -41,14 +41,11 @@ fn open(path: &Path, paged: bool) -> RedDBRuntime {
 fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
     let rt = open(path, paged);
     let unique = if standalone { "" } else { " UNIQUE" };
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "CREATE TABLE assets (id INTEGER, token UUID{unique}, payload TEXT)"
-    ))
-    .expect("");
-    rt.execute_query("CREATE TABLE other_rows (id INTEGER)")
-        .expect("");
-    rt.execute_query("CREATE UNIQUE INDEX assets_token ON assets (token) USING HASH")
-        .expect("");
+    ));
+    rt.exec("CREATE TABLE other_rows (id INTEGER)");
+    rt.exec("CREATE UNIQUE INDEX assets_token ON assets (token) USING HASH");
     for (offset, token) in tokens.iter().enumerate() {
         let id = 1001 + offset as u64;
         let mut entity = UnifiedEntity::table_row(
@@ -83,8 +80,7 @@ fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
             .set_metadata(TABLE, EntityId::new(id), metadata)
             .expect("");
     }
-    rt.execute_query("CREATE INDEX sorted_token ON assets (token) USING BTREE")
-        .expect("");
+    rt.exec("CREATE INDEX sorted_token ON assets (token) USING BTREE");
     rt.checkpoint().expect("");
 }
 
@@ -150,11 +146,7 @@ fn opens_files_written_by_1_46_0() {
         }
         for _ in 0..2 {
             let rt = open(&path, false);
-            let rows = rt
-                .execute_query("SELECT id,token,payload FROM assets ORDER BY id")
-                .expect("")
-                .result
-                .records;
+            let rows = rt.rows("SELECT id,token,payload FROM assets ORDER BY id");
             assert_eq!(rows.len(), 2);
             for (row, (id, key, payload)) in rows
                 .iter()
@@ -192,10 +184,7 @@ fn assert_healed(rt: &RedDBRuntime) {
     assert_eq!(token(rt, 1001), uuid(UUID));
     assert_eq!(token(rt, 1002), uuid(SECOND));
     for (id, key) in [(1001, ALT), (1002, SECOND)] {
-        let found = rt
-            .exec(&format!("SELECT id FROM assets WHERE token = '{key}'"))
-            .result
-            .records;
+        let found = rt.rows(&format!("SELECT id FROM assets WHERE token = '{key}'"));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].get("id"), Some(&Value::Integer(id)));
         let error = rt.exec_err(&format!(
@@ -262,15 +251,7 @@ fn heals_embedded_and_paged_rows_and_serializes_racing_inserts() {
         drop(rt);
         let reopened = open(&path, paged);
         assert_healed(&reopened);
-        assert_eq!(
-            reopened
-                .execute_query("SELECT id FROM assets")
-                .expect("")
-                .result
-                .records
-                .len(),
-            5
-        );
+        assert_eq!(reopened.rows("SELECT id FROM assets").len(), 5);
     }
 }
 
@@ -296,21 +277,14 @@ fn collisions_preserve_both_originals_and_fence_only_the_affected_table() {
             }
             assert_eq!(token(&rt, 1001), Value::text(UUID));
             assert_eq!(token(&rt, 1002), second);
-            assert_eq!(
-                rt.execute_query("SELECT id FROM assets")
-                    .expect("")
-                    .result
-                    .records
-                    .len(),
-                2
-            );
+            assert_eq!(rt.rows("SELECT id FROM assets").len(), 2);
             for sql in [
                 "INSERT INTO assets (id) VALUES (9)",
                 "UPDATE assets SET id=9",
                 "DELETE FROM assets",
                 "TRUNCATE TABLE assets",
             ] {
-                let err = rt.execute_query(sql).expect_err("fenced");
+                let err = rt.exec_err(sql);
                 assert!(err.to_string().contains("legacy UUID UNIQUE repair"));
             }
             let patch = rt
@@ -330,8 +304,7 @@ fn collisions_preserve_both_originals_and_fence_only_the_affected_table() {
             assert!([patch, delete]
                 .iter()
                 .all(|err| err.to_string().contains("legacy UUID UNIQUE repair")));
-            rt.execute_query(&format!("INSERT INTO other_rows (id) VALUES ({reopening})"))
-                .expect("");
+            rt.exec(&format!("INSERT INTO other_rows (id) VALUES ({reopening})"));
         }
     }
 }
@@ -425,14 +398,7 @@ fn crash_during_repair_and_after_wal_commit() {
                 assert!(skipped);
             }
             assert_healed(&rt);
-            assert_eq!(
-                rt.execute_query("SELECT id FROM assets")
-                    .expect("")
-                    .result
-                    .records
-                    .len(),
-                2
-            );
+            assert_eq!(rt.rows("SELECT id FROM assets").len(), 2);
             rt.checkpoint().expect("");
             if paged {
                 assert!(rt.verify_persisted_indexes(TABLE).expect("").is_empty());
@@ -484,8 +450,7 @@ fn verified_checkpoint_with_new_legacy_wal_does_not_mask_collision() {
         {
             let rt = open(&path, paged);
             assert!(!OBSERVATION.get().unwrap().0);
-            rt.execute_query("INSERT INTO other_rows (id) VALUES (7)")
-                .unwrap();
+            rt.exec("INSERT INTO other_rows (id) VALUES (7)");
             rt.checkpoint().unwrap();
         }
         let mut child = Command::new(std::env::current_exe().unwrap());
@@ -502,21 +467,11 @@ fn verified_checkpoint_with_new_legacy_wal_does_not_mask_collision() {
             let diagnostic = rt.legacy_uuid_unique_diagnostic(TABLE).unwrap_or_else(|| {
                 panic!(
                     "{paged} {:?}",
-                    rt.execute_query("SELECT id, token, payload FROM assets ORDER BY id")
-                        .unwrap()
-                        .result
-                        .records
+                    rt.rows("SELECT id, token, payload FROM assets ORDER BY id")
                 );
             });
             assert!(diagnostic.contains("1001 and 1002"));
-            assert_eq!(
-                rt.execute_query("SELECT id FROM assets")
-                    .unwrap()
-                    .result
-                    .records
-                    .len(),
-                2
-            );
+            assert_eq!(rt.rows("SELECT id FROM assets").len(), 2);
             rt.checkpoint().unwrap();
         }
     }
@@ -529,8 +484,7 @@ fn newly_unique_column_requires_new_verification() {
         let path = dir.path().join("shape.rdb");
         {
             let rt = open(&path, paged);
-            rt.execute_query("CREATE TABLE assets (token UUID UNIQUE, other UUID)")
-                .unwrap();
+            rt.exec("CREATE TABLE assets (token UUID UNIQUE, other UUID)");
             let schema = rt
                 .db()
                 .store()
@@ -557,8 +511,7 @@ fn newly_unique_column_requires_new_verification() {
         {
             let rt = open(&path, paged);
             assert!(OBSERVATION.get().unwrap().0);
-            rt.execute_query("CREATE UNIQUE INDEX assets_other ON assets (other) USING HASH")
-                .unwrap();
+            rt.exec("CREATE UNIQUE INDEX assets_other ON assets (other) USING HASH");
             rt.checkpoint().unwrap();
         }
         let rt = open(&path, paged);
@@ -618,8 +571,7 @@ fn measure_verified_uuid_reopen() {
         let path = seed.join("assets.rdb");
         {
             let rt = open(&path, paged);
-            rt.execute_query("CREATE TABLE assets (token UUID UNIQUE, payload TEXT)")
-                .unwrap();
+            rt.exec("CREATE TABLE assets (token UUID UNIQUE, payload TEXT)");
             for start in (0..rows).step_by(1024) {
                 let batch = (start..rows.min(start + 1024))
                     .map(|i| {

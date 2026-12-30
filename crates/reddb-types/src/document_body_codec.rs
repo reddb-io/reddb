@@ -113,16 +113,18 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
     let directory_len = fields.len() * ENTRY_SIZE;
     let mut values_start = 7 + directory_len;
     for (key, _) in fields {
-        if key.len() > u16::MAX as usize {
-            return Err(DocBodyError::FieldLimitExceeded);
-        }
+        crate::bail_if!(
+            key.len() > u16::MAX as usize,
+            DocBodyError::FieldLimitExceeded
+        );
         values_start = values_start
             .checked_add(key.len())
             .ok_or(DocBodyError::OffsetOutOfBounds)?;
     }
-    if values_start > u32::MAX as usize {
-        return Err(DocBodyError::OffsetOutOfBounds);
-    }
+    crate::bail_if!(
+        values_start > u32::MAX as usize,
+        DocBodyError::OffsetOutOfBounds
+    );
 
     let start = out.len();
     out.reserve(values_start);
@@ -196,9 +198,7 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
 
     for (key_len, _val_offset) in table {
         let key_end = key_cursor + key_len as usize;
-        if key_end > data.len() {
-            return Err(DocBodyError::OffsetOutOfBounds);
-        }
+        crate::bail_if!(key_end > data.len(), DocBodyError::OffsetOutOfBounds);
         let key = std::str::from_utf8(&data[key_cursor..key_end])
             .map_err(|_| DocBodyError::InvalidFieldName)?
             .to_string();
@@ -216,9 +216,7 @@ pub fn read_field_by_name(data: &[u8], name: &str) -> Result<Option<Value>, DocB
 
     for (key_len, val_offset) in table {
         let key_end = key_cursor + key_len as usize;
-        if key_end > data.len() {
-            return Err(DocBodyError::OffsetOutOfBounds);
-        }
+        crate::bail_if!(key_end > data.len(), DocBodyError::OffsetOutOfBounds);
         let key_bytes = &data[key_cursor..key_end];
         key_cursor = key_end;
 
@@ -233,9 +231,7 @@ pub fn read_field_by_name(data: &[u8], name: &str) -> Result<Option<Value>, DocB
 
 pub fn decode_value_at_offset(data: &[u8], val_offset: u32) -> Result<Value, DocBodyError> {
     let off = val_offset as usize;
-    if off >= data.len() {
-        return Err(DocBodyError::OffsetOutOfBounds);
-    }
+    crate::bail_if!(off >= data.len(), DocBodyError::OffsetOutOfBounds);
     let (value, _) = value_codec::decode(&data[off..])?;
     Ok(value)
 }
@@ -271,9 +267,7 @@ pub fn fold_text_array_at_offset<'a, T>(
     }
     let (count, header) = read_varint(payload)?;
     let mut rest = &payload[header..];
-    if count > rest.len() as u64 {
-        return Err(ValueError::TruncatedData.into());
-    }
+    crate::bail_if!(count > rest.len() as u64, ValueError::TruncatedData.into());
     for _ in 0..count {
         let (&tag, tail) = rest.split_first().ok_or(ValueError::TruncatedData)?;
         rest = tail;
@@ -407,20 +401,14 @@ pub fn visit_field_offsets_with_dict<'a>(
     dict: Option<&'a KeyDictionary>,
     mut visit: impl FnMut(&'a str, u32),
 ) -> Result<(), DocBodyError> {
-    if data.len() < 7 {
-        return Err(DocBodyError::TruncatedData);
-    }
-    if &data[0..4] != MAGIC.as_slice() {
-        return Err(DocBodyError::BadMagic);
-    }
+    crate::bail_if!(data.len() < 7, DocBodyError::TruncatedData);
+    crate::bail_if!(&data[0..4] != MAGIC.as_slice(), DocBodyError::BadMagic);
     let version = data[4];
     let n = u16::from_le_bytes([data[5], data[6]]) as usize;
     match version {
         VERSION => {
             let table_end = 7 + n * ENTRY_SIZE;
-            if data.len() < table_end {
-                return Err(DocBodyError::TruncatedData);
-            }
+            crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
             let mut key_cursor = table_end;
             for entry in data[7..table_end].chunks_exact(ENTRY_SIZE) {
                 let key_len = u16::from_le_bytes([entry[0], entry[1]]) as usize;
@@ -441,9 +429,7 @@ pub fn visit_field_offsets_with_dict<'a>(
                 return Err(DocBodyError::UnsupportedVersion(VERSION_DICT));
             };
             let table_end = 7 + n * DICT_ENTRY_SIZE;
-            if data.len() < table_end {
-                return Err(DocBodyError::TruncatedData);
-            }
+            crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
             let mut key_cursor = table_end;
             for entry in data[7..table_end].chunks_exact(DICT_ENTRY_SIZE) {
                 let kind = entry[0];
@@ -544,21 +530,13 @@ pub fn parse_header(data: &[u8]) -> Result<(usize, Vec<(u16, u32)>), DocBodyErro
 fn parse_header_entries(
     data: &[u8],
 ) -> Result<(usize, impl ExactSizeIterator<Item = (u16, u32)> + '_), DocBodyError> {
-    if data.len() < 7 {
-        return Err(DocBodyError::TruncatedData);
-    }
-    if &data[0..4] != MAGIC.as_slice() {
-        return Err(DocBodyError::BadMagic);
-    }
-    if data[4] != VERSION {
-        return Err(version_error(data[4]));
-    }
+    crate::bail_if!(data.len() < 7, DocBodyError::TruncatedData);
+    crate::bail_if!(&data[0..4] != MAGIC.as_slice(), DocBodyError::BadMagic);
+    crate::bail_if!(data[4] != VERSION, version_error(data[4]));
 
     let n = u16::from_le_bytes([data[5], data[6]]) as usize;
     let table_end = 7 + n * ENTRY_SIZE;
-    if data.len() < table_end {
-        return Err(DocBodyError::TruncatedData);
-    }
+    crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
 
     let entries = data[7..table_end].chunks_exact(ENTRY_SIZE).map(|entry| {
         let key_len = u16::from_le_bytes([entry[0], entry[1]]);
@@ -575,9 +553,7 @@ pub fn encode_with_dictionary(
     out: &mut Vec<u8>,
 ) -> Result<(), DocBodyError> {
     let n = fields.len();
-    if n > u16::MAX as usize {
-        return Err(DocBodyError::FieldLimitExceeded);
-    }
+    crate::bail_if!(n > u16::MAX as usize, DocBodyError::FieldLimitExceeded);
     let mut key_buf: Vec<u8> = Vec::new();
     let mut val_buf: Vec<u8> = Vec::new();
     let mut kinds: Vec<u8> = Vec::with_capacity(n);
@@ -591,9 +567,10 @@ pub fn encode_with_dictionary(
             refs.push(id);
         } else {
             let kb = key.as_bytes();
-            if kb.len() > u16::MAX as usize {
-                return Err(DocBodyError::FieldLimitExceeded);
-            }
+            crate::bail_if!(
+                kb.len() > u16::MAX as usize,
+                DocBodyError::FieldLimitExceeded
+            );
             kinds.push(KEY_KIND_INLINE);
             refs.push(kb.len() as u32);
             key_buf.extend_from_slice(kb);
@@ -637,9 +614,7 @@ pub fn decode_with_dictionary(
                 .to_string(),
             KEY_KIND_INLINE => {
                 let key_end = key_cursor + key_ref as usize;
-                if key_end > data.len() {
-                    return Err(DocBodyError::OffsetOutOfBounds);
-                }
+                crate::bail_if!(key_end > data.len(), DocBodyError::OffsetOutOfBounds);
                 let name = std::str::from_utf8(&data[key_cursor..key_end])
                     .map_err(|_| DocBodyError::InvalidFieldName)?
                     .to_string();
@@ -657,21 +632,13 @@ pub fn decode_with_dictionary(
 }
 
 pub fn parse_dict_header(data: &[u8]) -> Result<(usize, Vec<DictEntry>), DocBodyError> {
-    if data.len() < 7 {
-        return Err(DocBodyError::TruncatedData);
-    }
-    if &data[0..4] != MAGIC.as_slice() {
-        return Err(DocBodyError::BadMagic);
-    }
-    if data[4] != VERSION_DICT {
-        return Err(version_error(data[4]));
-    }
+    crate::bail_if!(data.len() < 7, DocBodyError::TruncatedData);
+    crate::bail_if!(&data[0..4] != MAGIC.as_slice(), DocBodyError::BadMagic);
+    crate::bail_if!(data[4] != VERSION_DICT, version_error(data[4]));
 
     let n = u16::from_le_bytes([data[5], data[6]]) as usize;
     let table_end = 7 + n * DICT_ENTRY_SIZE;
-    if data.len() < table_end {
-        return Err(DocBodyError::TruncatedData);
-    }
+    crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
 
     let mut table = Vec::with_capacity(n);
     for i in 0..n {

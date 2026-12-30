@@ -107,13 +107,13 @@ impl RedDBRuntime {
         query: &CreateTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".into()));
-        }
+        crate::bail_if!(
+            super::impl_ddl::is_system_schema_name(&query.name),
+            RedDBError::query("system schema is read-only")
+        );
         for spec in &query.downsample_policies {
-            crate::storage::timeseries::retention::DownsamplePolicy::parse(spec).ok_or_else(
-                || RedDBError::Query(format!("invalid downsample policy '{}'", spec)),
-            )?;
+            crate::storage::timeseries::retention::DownsamplePolicy::parse(spec)
+                .ok_or_else(|| crate::err!(Query, "invalid downsample policy '{}'", spec))?;
         }
 
         let store = self.inner.db.snapshot().store();
@@ -126,15 +126,12 @@ impl RedDBRuntime {
                     "create",
                 ));
             }
-            return Err(RedDBError::Query(format!(
-                "timeseries '{}' already exists",
-                query.name
-            )));
+            crate::bail!(Query, "timeseries '{}' already exists", query.name);
         }
         self.refuse_name_of_a_view(&query.name)?;
         store
             .create_collection(&query.name)
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(ttl_ms) = query.retention_ms {
             self.inner
                 .db
@@ -150,7 +147,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         save_timeseries_metadata(store.as_ref(), query)?;
 
         let spec = match &query.hypertable {
@@ -186,7 +183,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .persist_metadata()
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let columns: Vec<String> = query
             .hypertable
             .as_ref()
@@ -236,9 +233,10 @@ impl RedDBRuntime {
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
         self.vcs_reject_destructive_ddl(&query.name)?;
-        if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".into()));
-        }
+        crate::bail_if!(
+            super::impl_ddl::is_system_schema_name(&query.name),
+            RedDBError::query("system schema is read-only")
+        );
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -247,10 +245,7 @@ impl RedDBRuntime {
                     "drop",
                 ));
             }
-            return Err(RedDBError::NotFound(format!(
-                "timeseries '{}' not found",
-                query.name
-            )));
+            crate::bail!(NotFound, "timeseries '{}' not found", query.name);
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
@@ -274,7 +269,7 @@ impl RedDBRuntime {
             .unregister(&query.name);
         store
             .drop_collection(&query.name)
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.inner
             .db
             .snapshot()
@@ -283,14 +278,14 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .remove_collection_contract(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         remove_timeseries_records(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
             .db
             .snapshot()
             .persist_metadata()
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
                 collection: query.name.clone(),
@@ -463,9 +458,7 @@ impl RedDBRuntime {
                         meta.id.start_ns,
                         0,
                     )
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("columnar seal failed: {err:?}"))
-                    })?;
+                    .map_err(|err| crate::err!(Internal, "columnar seal failed: {err:?}"))?;
                     let clock_proof = if columnar_enabled
                         && ts_clock_count_enabled()
                         && !registry.is_clock_proof_pressure_shed()
@@ -535,8 +528,7 @@ impl RedDBRuntime {
         if changed {
             let persist = || {
                 let db = self.inner.db.snapshot();
-                db.persist_metadata()
-                    .map_err(|e| RedDBError::Internal(e.to_string()))
+                db.persist_metadata().map_err(RedDBError::internal)
             };
             match pages {
                 Some(pages) => pages.publish(persist)?,
@@ -797,23 +789,27 @@ impl RedDBRuntime {
                     match peek_column_block_version(&bytes) {
                         Some(COLUMN_BLOCK_VERSION_V1) => {}
                         Some(v) => {
-                            return Err(RedDBError::Internal(format!(
+                            crate::bail!(
+                                Internal,
                                 "chunk {} @ {} carries unsupported columnar format version {v}",
-                                meta.id.hypertable, meta.id.start_ns
-                            )));
+                                meta.id.hypertable,
+                                meta.id.start_ns
+                            );
                         }
                         None => {
-                            return Err(RedDBError::Internal(format!(
+                            crate::bail!(
+                                Internal,
                                 "chunk {} @ {} is flagged columnar but its block is not RDCC",
-                                meta.id.hypertable, meta.id.start_ns
-                            )));
+                                meta.id.hypertable,
+                                meta.id.start_ns
+                            );
                         }
                     }
                     let scan = crate::storage::timeseries::chunk::query_column_block_range(
                         &bytes, start_ns, end_ns,
                     )
                     .map_err(|err| {
-                        RedDBError::Internal(format!("columnar read-bridge decode failed: {err:?}"))
+                        crate::err!(Internal, "columnar read-bridge decode failed: {err:?}")
                     })?;
                     out.extend(scan.points.iter().map(|p| (p.timestamp_ns, p.value)));
                 }
@@ -848,7 +844,7 @@ fn series_catalog_rows(
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
     Ok(rows)
 }
 
@@ -879,9 +875,7 @@ impl TimeseriesBatchInterner {
             let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
             let manager = store
                 .get_collection(TIMESERIES_SERIES_COLLECTION)
-                .ok_or_else(|| {
-                    RedDBError::Internal("timeseries series dictionary missing".into())
-                })?;
+                .ok_or_else(|| RedDBError::internal("timeseries series dictionary missing"))?;
             let mut by_metric: HashMap<String, HashMap<String, u64>> = HashMap::new();
             let mut next_id = 0u64;
             let mut count = 0usize;
@@ -906,7 +900,7 @@ impl TimeseriesBatchInterner {
                     }
                     true
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.collections.insert(
                 collection.to_string(),
                 CollectionSeriesCache {
@@ -933,11 +927,7 @@ impl TimeseriesBatchInterner {
         let ceiling = *cache
             .ceiling
             .get_or_insert_with(|| timeseries_max_series_per_collection(store, collection));
-        if cache.count >= ceiling {
-            return Err(RedDBError::Query(format!(
-                "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
-            )));
-        }
+        crate::bail_if!(cache.count >= ceiling, Query, "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}");
 
         let series_id = cache.next_id;
         let mut fields = HashMap::new();
@@ -968,7 +958,7 @@ impl TimeseriesBatchInterner {
                     }),
                 ),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
 
         cache.next_id = series_id.saturating_add(1);
         cache.count += 1;
@@ -995,7 +985,7 @@ impl TimeseriesBatchInterner {
         let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
         let manager = store
             .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".into()))?;
+            .ok_or_else(|| RedDBError::internal("timeseries tag index missing"))?;
 
         if self.tag_index.is_none() {
             let mut loaded = HashMap::new();
@@ -1014,7 +1004,7 @@ impl TimeseriesBatchInterner {
                     }
                     true
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.tag_index = Some(loaded);
         }
         let tag_index = self.tag_index.as_mut().expect("loaded tag index");
@@ -1035,13 +1025,13 @@ impl TimeseriesBatchInterner {
                     set_row_field(row, "series_ids", series_ids_value(&ids));
                     manager
                         .update(entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                     store
                         .persist_entity_refs_to_pager_wal_only(
                             TIMESERIES_TAG_INDEX_COLLECTION,
                             &[entity],
                         )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
                 continue;
             }
@@ -1068,7 +1058,7 @@ impl TimeseriesBatchInterner {
             );
             let inserted_id = store
                 .insert_auto(TIMESERIES_TAG_INDEX_COLLECTION, entity.clone())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             entity.id = inserted_id;
             tag_index.insert(key, entity);
         }
@@ -1118,7 +1108,7 @@ fn rebuild_timeseries_series_cache(
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
     Ok(TimeseriesSeriesCache {
         generation: Arc::new(()),
         stamp,
@@ -1265,7 +1255,7 @@ pub(super) fn intern_timeseries_insert(
     let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
     let manager = store
         .get_collection(TIMESERIES_SERIES_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".into()))?;
+        .ok_or_else(|| RedDBError::internal("timeseries series dictionary missing"))?;
     let _publication = store.vault_publication_lock.lock();
     let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
     let (next_id, current_count) = {
@@ -1293,11 +1283,11 @@ pub(super) fn intern_timeseries_insert(
     };
 
     let ceiling = timeseries_max_series_per_collection(store, collection);
-    if current_count >= ceiling {
-        return Err(RedDBError::Query(format!(
-            "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
-        )));
-    }
+    crate::bail_if!(
+        current_count >= ceiling,
+        Query,
+        "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
+    );
 
     let series_id = next_id;
     let mut fields = HashMap::new();
@@ -1328,7 +1318,7 @@ pub(super) fn intern_timeseries_insert(
                 }),
             ),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
     let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
@@ -1431,7 +1421,7 @@ fn maintain_timeseries_tag_index(
     let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
     let manager = store
         .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".into()))?;
+        .ok_or_else(|| RedDBError::internal("timeseries tag index missing"))?;
 
     for (tag_key, tag_value) in tags {
         let existing = series_catalog_rows(&manager, |entity| {
@@ -1454,13 +1444,13 @@ fn maintain_timeseries_tag_index(
                 set_row_field(row, "series_ids", series_ids_value(&ids));
                 manager
                     .update(entity.clone())
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 store
                     .persist_entity_refs_to_pager_wal_only(
                         TIMESERIES_TAG_INDEX_COLLECTION,
                         &[&entity],
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             continue;
         }
@@ -1489,7 +1479,7 @@ fn maintain_timeseries_tag_index(
                     }),
                 ),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
     }
 
     Ok(())
@@ -1843,7 +1833,7 @@ pub(crate) fn load_timeseries_series_tags_map(
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
     Ok(map)
 }
 
@@ -2416,7 +2406,7 @@ fn save_timeseries_metadata(
                 }),
             ),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
 
     Ok(())
 }
@@ -3676,7 +3666,7 @@ mod hydration_tests {
 
     #[test]
     fn multi_row_insert_reuses_interleaved_tags_and_distinguishes_metrics_and_types() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TIMESERIES latency");
         let before = INSERT_SERIES_HITS.with(std::cell::Cell::get);
         let result = runtime.exec(
@@ -3745,7 +3735,7 @@ mod hydration_tests {
 
     #[test]
     fn invalid_tags_after_batch_hit_leave_no_points() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TIMESERIES latency");
         let error = runtime.exec_err(
             r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
@@ -4263,10 +4253,7 @@ mod hydration_tests {
         drop(rt);
         let reopened = open();
         let sql = format!("SELECT COUNT(*) AS n FROM meters WHERE {window}");
-        assert_eq!(
-            reopened.exec(&sql).result.records[0].get("n"),
-            Some(&Value::Integer(2298))
-        );
+        assert_eq!(reopened.rows(&sql)[0].get("n"), Some(&Value::Integer(2298)));
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4358,7 +4345,7 @@ mod hydration_tests {
 
     #[test]
     fn time_blocks_are_complete_with_a_full_buffer_and_a_wrong_counter() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'");
         for i in 0..8u64 {
             for block in 0..6u64 {
@@ -4473,9 +4460,7 @@ mod hydration_tests {
         assert_eq!(fence.blocks.len(), 16);
         assert_eq!(fence.blocks[0].max_ts, 2046);
         drop(pressure);
-        let rows = rt.exec(
-            "SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64",
-        ).result.records;
+        let rows = rt.rows("SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64",);
         let ids = rows
             .iter()
             .map(|row| field_as_u64(row.get("value").expect("")).expect(""))
@@ -4874,7 +4859,7 @@ mod hydration_tests {
 
     #[test]
     fn b78_default_off_reference_mode_has_zero_slots_and_zero_shadow() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE ts_ref (series INT, ts BIGINT, val BIGINT, user_id BIGINT)");
         const BASE: u64 = 1_797_721_200_000_000_000;
@@ -4920,7 +4905,7 @@ mod hydration_tests {
 
     #[test]
     fn b78_admission_3_of_8_recency_2_and_explore_and_pairs_controls() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
@@ -4986,7 +4971,7 @@ mod hydration_tests {
         const STEP: u64 = 15_000_000_000;
         const WIN: u64 = 5 * MIN;
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TIMESERIES ts_native");
         rt.exec("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'");
@@ -5054,9 +5039,9 @@ mod hydration_tests {
                      FROM ts_mutable WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
                 );
 
-                let r_native = rt.exec(&native_sql).result.records[0].clone();
-                let r_hyper = rt.exec(&hyper_sql).result.records[0].clone();
-                let r_mutable = rt.exec(&mutable_sql).result.records[0].clone();
+                let r_native = rt.rows(&native_sql)[0].clone();
+                let r_hyper = rt.rows(&hyper_sql)[0].clone();
+                let r_mutable = rt.rows(&mutable_sql)[0].clone();
 
                 assert_eq!(r_native.get("n"), r_hyper.get("n"));
                 assert_eq!(r_native.get("av"), r_hyper.get("av"));
@@ -5088,9 +5073,9 @@ mod hydration_tests {
             "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
              FROM ts_mutable WHERE series = 0 AND ts >= {final_lo} AND ts < {final_hi}"
         );
-        let opt_in_row = rt.exec(&check_sql).result.records[0].clone();
+        let opt_in_row = rt.rows(&check_sql)[0].clone();
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'");
-        let raw_row = rt.exec(&check_sql).result.records[0].clone();
+        let raw_row = rt.rows(&check_sql)[0].clone();
         for col in ["n", "s", "mn", "mx", "av"] {
             assert_eq!(opt_in_row.get(col), raw_row.get(col));
         }
@@ -5101,7 +5086,7 @@ mod hydration_tests {
         const BASE: u64 = 1_797_721_200_000_000_000;
         const MIN: u64 = 60_000_000_000;
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
@@ -5193,7 +5178,7 @@ mod hydration_tests {
         const MIN: u64 = 60_000_000_000;
         const STEP: u64 = 15_000_000_000;
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         for p in 4u8..=18u8 {
             let out = b78_parse_json_scalar(

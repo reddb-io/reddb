@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn b125_miss_or_publication_change_scans_before_delete() {
-        let rt = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let rt = Arc::new(RedDBRuntime::mem());
         exec(&rt, "CREATE TABLE pk_probe (id INT PRIMARY KEY, v INT)");
         exec(
             &rt,
@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn b125_reused_key_and_invisible_insert_preserve_delete_snapshot() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         exec(&rt, "CREATE TABLE pk_probe (id INT PRIMARY KEY, v INT)");
         exec(&rt, "INSERT INTO pk_probe (id,v) VALUES (1,10),(3,30)");
         let sql = "DELETE FROM pk_probe WHERE id = 1";
@@ -1322,7 +1322,7 @@ mod tests {
     }
 
     fn document_counters() -> RedDBRuntime {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         exec(&rt, "CREATE DOCUMENT counters");
         exec(&rt, "CREATE INDEX counters_id ON counters USING HASH (id)");
         exec(
@@ -1571,7 +1571,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_duplicate_user_id_updates_all_matches() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
 
         for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1625,7 +1625,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
 
         for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1714,7 +1714,7 @@ mod tests {
 
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         exec(&rt, "CREATE DOCUMENT idless_docs");
         exec(
             &rt,

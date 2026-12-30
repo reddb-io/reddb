@@ -24,13 +24,11 @@ impl RedDBRuntime {
         if model == Some(CollectionModel::Document) && input.operations.is_empty() {
             self.check_columns_read(&input.collection, fields_or_orders(&input.payload))?;
         }
-        if model == Some(CollectionModel::KV)
-            && columns.iter().any(|name| name.eq_ignore_ascii_case("key"))
-        {
-            return Err(RedDBError::Query(
-                "KV key cannot be updated; delete and insert a new key instead".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            model == Some(CollectionModel::KV)
+                && columns.iter().any(|name| name.eq_ignore_ascii_case("key")),
+            RedDBError::query("KV key cannot be updated; delete and insert a new key instead")
+        );
         let identity = contract
             .iter()
             .filter_map(|contract| contract.table_def.as_ref())
@@ -43,10 +41,11 @@ impl RedDBRuntime {
                     && columns.contains(&column.name)
             });
         match identity {
-            Some(column) => Err(RedDBError::Query(format!(
+            Some(column) => Err(crate::err!(
+                Query,
                 "cannot update identity column '{}' to a non-default value",
                 column.name
-            ))),
+            )),
             None => Ok(()),
         }
     }
@@ -188,7 +187,7 @@ mod tests {
     fn input(payload: &str, operations: &[(&str, &str)]) -> PatchEntityInput {
         let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("");
         PatchEntityInput {
-            collection: "t".to_string(),
+            collection: "t".into(),
             id: EntityId::new(1),
             payload: json(payload),
             operations: operations

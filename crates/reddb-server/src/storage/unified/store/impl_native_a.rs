@@ -115,11 +115,10 @@ impl UnifiedStore {
                 "native manifest summary requires paged mode".to_string(),
             ));
         };
-        if page_id == 0 {
-            return Err(StoreError::Serialization(
-                "native manifest summary page is not set".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            page_id == 0,
+            StoreError::Serialization("native manifest summary page is not set".to_string(),)
+        );
 
         let page = pager
             .read_page(page_id)

@@ -93,7 +93,7 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
 
 #[test]
 fn a_server_without_a_data_file_refuses_a_short_update_too() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     assert!(runtime.primary_replication().is_none() && runtime.keeps_rows_in_memory());
     for sql in SETUP {
         run(&runtime, sql);
@@ -142,7 +142,7 @@ fn a_replica_does_not_refuse_what_its_primary_sends() {
 
 #[test]
 fn a_statement_must_fit_into_the_rest() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     use_memory(&runtime, LINE_PERCENT - 10);
     let check = |growth| runtime.check_memory_line("t", growth);
     let error = check(60 * MIB).expect_err("120 MiB don't fit into 100");

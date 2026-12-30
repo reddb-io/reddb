@@ -81,9 +81,7 @@ impl Transaction {
     }
 
     pub fn read_page(&mut self, page_id: u32) -> Result<Page, TxError> {
-        if self.state != TxState::Active {
-            return Err(TxError::NotActive);
-        }
+        crate::bail_if!(self.state != TxState::Active, TxError::NotActive);
         if let Some(buffered) = self.write_set.get(&page_id) {
             return Ok(Page::from_bytes(buffered.data));
         }
@@ -95,9 +93,7 @@ impl Transaction {
     }
 
     pub fn write_page(&mut self, page_id: u32, page: Page) -> Result<(), TxError> {
-        if self.state != TxState::Active {
-            return Err(TxError::NotActive);
-        }
+        crate::bail_if!(self.state != TxState::Active, TxError::NotActive);
         let mut data = [0u8; PAGE_SIZE];
         data.copy_from_slice(page.as_bytes());
 

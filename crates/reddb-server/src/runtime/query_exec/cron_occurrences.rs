@@ -31,38 +31,34 @@ pub(super) fn execute(
     projections: &[Projection],
 ) -> RedDBResult<UnifiedResult> {
     let Some([rule, start, end]) = arguments(&query.select_items[index]) else {
-        return Err(RedDBError::Query(
-            "cron_occurrences expects a CRON and two timestamps".into(),
+        return Err(RedDBError::query(
+            "cron_occurrences expects a CRON and two timestamps",
         ));
     };
-    if query.select_items[index + 1..]
-        .iter()
-        .any(|item| arguments(item).is_some())
-        || has_aggregate_projections(projections)
-        || !effective_table_group_by_exprs(query).is_empty()
-        || effective_table_having_filter(query).is_some()
-        || projections
+    crate::bail_if!(
+        query.select_items[index + 1..]
             .iter()
-            .any(|p| matches!(p, Projection::Window { .. } | Projection::All))
-    {
-        return Err(RedDBError::Query(
-            "use one cron_occurrences projection with explicit scalar columns".into(),
-        ));
-    }
+            .any(|item| arguments(item).is_some())
+            || has_aggregate_projections(projections)
+            || !effective_table_group_by_exprs(query).is_empty()
+            || effective_table_having_filter(query).is_some()
+            || projections
+                .iter()
+                .any(|p| matches!(p, Projection::Window { .. } | Projection::All)),
+        RedDBError::query("use one cron_occurrences projection with explicit scalar columns")
+    );
 
     let table = query.table.as_str();
     let alias = query.alias.as_deref();
     let columns = projected_columns(&[], projections);
-    if columns
-        .iter()
-        .filter(|name| *name == &columns[index])
-        .count()
-        > 1
-    {
-        return Err(RedDBError::Query(
-            "use a distinct output name for cron_occurrences".into(),
-        ));
-    }
+    crate::bail_if!(
+        columns
+            .iter()
+            .filter(|name| *name == &columns[index])
+            .count()
+            > 1,
+        RedDBError::query("use a distinct output name for cron_occurrences")
+    );
     let output_schema: Arc<Vec<Arc<str>>> =
         Arc::new(columns.iter().map(|c| Arc::from(c.as_str())).collect());
     let (input, sort_inputs) = source_query(db, query, &columns);
@@ -268,11 +264,10 @@ fn occurrence_window(
     let table = query.table.as_str();
     let alias = query.alias.as_deref();
     let evaluate = |expr: &Expr| -> RedDBResult<Value> {
-        if super::super::join_filter::expression_uses_secret(expr, source, Some(table), alias) {
-            return Err(RedDBError::Query(
-                "cron_occurrences requires public schedule and window arguments".into(),
-            ));
-        }
+        crate::bail_if!(
+            super::super::join_filter::expression_uses_secret(expr, source, Some(table), alias),
+            RedDBError::query("cron_occurrences requires public schedule and window arguments")
+        );
         Ok(super::super::expr_eval::try_evaluate_runtime_expr_with_db(
             Some(db),
             expr,
@@ -287,8 +282,8 @@ fn occurrence_window(
         return Ok(None);
     }
     let Value::Cron(schedule) = schedule else {
-        return Err(RedDBError::Query(
-            "cron_occurrences expects a CRON schedule".into(),
+        return Err(RedDBError::query(
+            "cron_occurrences expects a CRON schedule",
         ));
     };
     let start = cron_timestamp_ms(&start).map_err(RedDBError::Query)?;

@@ -119,9 +119,10 @@ impl ParamValue {
                             _ => Self::Json(crate::json::to_vec(value).unwrap_or_default()),
                         });
                     }
-                    if map.contains_key("$number") || map.contains_key("$decimalText") {
-                        return Err("superseded exact-number envelope".to_string());
-                    }
+                    crate::bail_if!(
+                        map.contains_key("$number") || map.contains_key("$decimalText"),
+                        "superseded exact-number envelope".to_string()
+                    );
                     if let Some(value) = map.get("$int") {
                         return json_i64(value)
                             .map(Self::Int64)
@@ -262,9 +263,7 @@ impl PreparedRegistry {
 
     pub fn with_capacity(capacity: usize) -> RedDBResult<Self> {
         let capacity = NonZeroUsize::new(capacity).ok_or_else(|| {
-            RedDBError::InvalidOperation(
-                "prepared registry capacity must be greater than zero".to_string(),
-            )
+            RedDBError::invalid_op("prepared registry capacity must be greater than zero")
         })?;
         Ok(Self::with_nonzero_capacity(capacity))
     }
@@ -335,8 +334,7 @@ impl PreparedRegistry {
         indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
-            user_params::validate(&indices, parameter_count)
-                .map_err(|error| RedDBError::Query(error.to_string()))?;
+            user_params::validate(&indices, parameter_count).map_err(RedDBError::query)?;
             return Ok(PreparedStatement {
                 sql: sql.to_string(),
                 shape: parsed,
@@ -494,15 +492,13 @@ impl PreparedRegistry {
         if self.enabled.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(RedDBError::Query(
-                "prepared statements disabled".to_string(),
-            ))
+            Err(RedDBError::query("prepared statements disabled"))
         }
     }
 }
 
 fn not_found() -> RedDBError {
-    RedDBError::Query("prepared statement not found or expired".into())
+    RedDBError::query("prepared statement not found or expired")
 }
 
 fn prepared_disabled_from_env() -> bool {
@@ -631,9 +627,10 @@ impl<'a> QueryRequestExecutor<'a> {
             QuerySource::Prepared(id) => {
                 let prepared = if request.pinned {
                     let prepared = self.prepared.get(id)?;
-                    if prepared.ddl_epoch != self.runtime.ddl_epoch() {
-                        return Err(RedDBError::Query(NEEDS_REPLAN.to_string()));
-                    }
+                    crate::bail_if!(
+                        prepared.ddl_epoch != self.runtime.ddl_epoch(),
+                        RedDBError::Query(NEEDS_REPLAN.to_string())
+                    );
                     prepared
                 } else {
                     self.prepared.current(self.runtime, id)?
@@ -646,26 +643,26 @@ impl<'a> QueryRequestExecutor<'a> {
                                 &prepared.vectors,
                                 &params,
                             )
-                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                            .map_err(RedDBError::query)?;
                             QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
                                 inner: Box::new(bound_inner),
                             })
                         }
                         other => user_params::bind_with_vectors(other, &prepared.vectors, &params)
-                            .map_err(|error| RedDBError::Query(error.to_string()))?,
+                            .map_err(RedDBError::query)?,
                     },
                     ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
-                        if !params.is_empty() {
-                            return Err(RedDBError::Query(format!(
-                                "this prepared statement takes no values, got {}; use $1 for a value",
-                                params.len()
-                            )));
-                        }
+                        crate::bail_if!(
+                            !params.is_empty(),
+                            Query,
+                            "this prepared statement takes no values, got {}; use $1 for a value",
+                            params.len()
+                        );
                         prepared.shape.clone()
                     }
                     ParamBinding::AutoParameterizedLiterals => {
                         bind_parameterized_query(&prepared.shape, &params, prepared.parameter_count)
-                            .ok_or_else(|| RedDBError::Query("prepared bind failed".into()))?
+                            .ok_or_else(|| RedDBError::query("prepared bind failed"))?
                     }
                 };
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr), params.len())?;
@@ -985,11 +982,10 @@ fn check_session_read_only_sql_with_params(
     {
         inner = statement;
     }
-    if sql_requests_read_write_escalation(inner) {
-        return Err(RedDBError::ReadOnly(
-            "cannot switch to read-write mode in a read-only session".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        sql_requests_read_write_escalation(inner),
+        RedDBError::read_only("cannot switch to read-write mode in a read-only session")
+    );
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok(());
     }
@@ -1004,8 +1000,8 @@ fn check_session_read_only_sql_with_params(
     if expr.is_some_and(is_read_only_query_expr) {
         Ok(())
     } else {
-        Err(RedDBError::ReadOnly(
-            "session is in read-only mode; write statement rejected".to_string(),
+        Err(RedDBError::read_only(
+            "session is in read-only mode; write statement rejected",
         ))
     }
 }
@@ -1524,7 +1520,7 @@ mod fast_classify_tests {
                 slow_commit_statement_kind(sql).expect("")
             );
         }
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE VECTOR v DIM 2 METRIC cosine");
         for sql in [
             "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
@@ -2042,7 +2038,7 @@ mod fast_classify_tests {
         let clerk = SnapshotBundle {
             auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
-            tenant: Some("acme".to_string()),
+            tenant: Some("acme".into()),
             ..Default::default()
         };
         let registry = PreparedRegistry::new();

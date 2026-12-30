@@ -138,12 +138,12 @@ fn sql_projection(result: &crate::storage::query::unified::UnifiedResult) -> Jso
     let rows = JsonValue::Array(
         rendered["records"]
             .as_array()
-            .expect("rendered records")
+            .expect("")
             .iter()
             .map(|record| record["values"].clone())
             .collect(),
     );
-    crate::json::from_str(&rows.to_string_compact()).expect("rendered SQL values")
+    crate::json::from_str(&rows.to_string_compact()).expect("")
 }
 
 fn runtime_index_descriptors(runtime: &crate::runtime::RedDBRuntime) -> JsonValue {
@@ -207,13 +207,10 @@ fn historical_sql_reference_matches_projected_http_values() {
     let runtime = crate::runtime::RedDBRuntime::with_options(
         crate::api::RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
     )
-    .expect("reference-format runtime");
-    let result = runtime
-        .execute_query("SELECT 178120 AS n, 'reference' AS id, NULL AS optional")
-        .expect("reference projection");
+    .expect("");
+    let result = runtime.exec("SELECT 178120 AS n, 'reference' AS id, NULL AS optional");
     let expected: JsonValue =
-        crate::json::from_str(r#"[{"n":178120,"id":"reference","optional":null}]"#)
-            .expect("independent flat SQL reference");
+        crate::json::from_str(r#"[{"n":178120,"id":"reference","optional":null}]"#).expect("");
     assert_eq!(sql_projection(&result.result), expected);
 }
 
@@ -310,9 +307,7 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
             runtime.invalidate_result_cache();
             let resources = PhaseResources::capture();
             let started = Instant::now();
-            let result = runtime
-                .execute_query(case["sql"].as_str().expect(""))
-                .expect("");
+            let result = runtime.exec(case["sql"].as_str().expect(""));
             let actual = sql_projection(&result.result);
             assert_eq!(actual, case["rows"]);
             eprintln!(
@@ -337,24 +332,19 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
 
 fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
     let capture = std::env::var_os("REDDB_QUALIFICATION_MISMATCH_CAPTURE");
-    let collections = expected["collections"]
-        .as_array()
-        .expect("reference collections");
+    let collections = expected["collections"].as_array().expect("");
     let mut actual_names = store.list_collections();
     actual_names.sort();
     let mut expected_names: Vec<_> = collections
         .iter()
-        .map(|item| item["name"].as_str().expect("collection name").to_string())
+        .map(|item| item["name"].as_str().expect("").to_string())
         .collect();
     expected_names.sort();
-    assert_eq!(
-        actual_names, expected_names,
-        "all physical collections survive"
-    );
+    assert_eq!(actual_names, expected_names);
     let mut total = 0;
     for (index, reference) in collections.iter().enumerate() {
-        let name = reference["name"].as_str().expect("collection");
-        let manager = store.get_collection(name).expect("physical manager");
+        let name = reference["name"].as_str().expect("");
+        let manager = store.get_collection(name).expect("");
         let mut count = 0u64;
         let mut sum = [0u8; 32];
         let mut xor = [0u8; 32];
@@ -382,9 +372,9 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
                 count += 1;
                 true
             })
-            .expect("every physical read succeeds; no truncated prefix");
-        assert_eq!(count, reference["count"].as_u64().expect("count"), "{name}");
-        if hex::encode(sum) != reference["sha256Sum"].as_str().expect("sum") {
+            .expect("");
+        assert_eq!(count, reference["count"].as_u64().expect(""));
+        if hex::encode(sum) != reference["sha256Sum"].as_str().expect("") {
             if let Some(path) = &capture {
                 use std::io::Write;
                 let mut options = std::fs::OpenOptions::new();
@@ -396,28 +386,20 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
                 }
                 options
                     .open(path)
-                    .expect("new private mismatch capture")
+                    .expect("")
                     .write_all(samples.as_bytes())
-                    .expect("bounded private mismatch capture");
+                    .expect("");
             }
         }
-        assert_eq!(
-            hex::encode(sum),
-            reference["sha256Sum"].as_str().expect("sum"),
-            "{name}"
-        );
-        assert_eq!(
-            hex::encode(xor),
-            reference["sha256Xor"].as_str().expect("xor"),
-            "{name}"
-        );
+        assert_eq!(hex::encode(sum), reference["sha256Sum"].as_str().expect(""));
+        assert_eq!(hex::encode(xor), reference["sha256Xor"].as_str().expect(""));
         total += count;
         println!(
             "qualification verified_collections={} verified_entities={total}",
             index + 1
         );
     }
-    assert_eq!(total, expected["rows"].as_u64().expect("reference total"));
+    assert_eq!(total, expected["rows"].as_u64().expect(""));
     total
 }
 

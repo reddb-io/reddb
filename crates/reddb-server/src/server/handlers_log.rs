@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn objects_and_lists_come_back_as_they_were_sent() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let sent = r#"{"message":"paid","user":{"id":7,"tags":["a","b"]},"steps":[1,{"name":"x"}],"ok":true}"#;
         let answer = handle_log_append(&runtime, "events", sent.as_bytes().to_vec());
         assert_eq!(answer.status, 200);

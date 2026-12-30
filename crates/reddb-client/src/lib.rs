@@ -3,6 +3,16 @@
 #![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
 pub mod bookmark_routing;
 pub mod cluster_client;
 pub mod cluster_redwire_client;

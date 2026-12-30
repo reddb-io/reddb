@@ -13,9 +13,7 @@ impl ClusterConfig {
         } else {
             let raw = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS")
                 .map_err(|_| "managed clusters require REDDB_CLUSTER_FAILURE_DOMAINS")?;
-            if raw.trim().is_empty() {
-                return Err("invalid failure domains".into());
-            }
+            crate::bail_if!(raw.trim().is_empty(), "invalid failure domains".into());
             FailureDomains::parse_strict(&raw)?
         };
         self.validate_inventory(sup, &voters, &domains)
@@ -33,27 +31,25 @@ impl ClusterConfig {
         };
 
         let mut ids = BTreeSet::new();
-        if !voters
-            .split(',')
-            .map(str::trim)
-            .all(|id| !id.is_empty() && ids.insert(id))
-            || ids.len() < 3
-            || ids.len().is_multiple_of(2)
-        {
-            return Err("use an odd number of at least three distinct control voters".into());
-        }
+        crate::bail_if!(
+            !voters
+                .split(',')
+                .map(str::trim)
+                .all(|id| !id.is_empty() && ids.insert(id))
+                || ids.len() < 3
+                || ids.len().is_multiple_of(2),
+            "use an odd number of at least three distinct control voters".into()
+        );
         let voters = ids;
-        if sup.shared_secret.as_deref().is_none_or(str::is_empty) {
-            return Err("managed clusters require REDDB_SUPERVISOR_SHARED_SECRET".into());
-        }
+        crate::bail_if!(
+            sup.shared_secret.as_deref().is_none_or(str::is_empty),
+            "managed clusters require REDDB_SUPERVISOR_SHARED_SECRET".into()
+        );
         ClusterId::new(&self.cluster_id).map_err(|err| err.to_string())?;
-        if sup.heartbeat_interval_ms >= sup.lease_safety_margin_ms
+        crate::bail_if!(sup.heartbeat_interval_ms >= sup.lease_safety_margin_ms
             || sup.lease_safety_margin_ms >= sup.lease_window_ms
             || sup.lease_window_ms >= self.failover_unreachable_ms
-            || sup.election_timeout_base_ms < sup.lease_window_ms
-        {
-            return Err("managed timing requires heartbeat < lease safety margin < lease window < failover and election timeout >= lease window".into());
-        }
+            || sup.election_timeout_base_ms < sup.lease_window_ms, "managed timing requires heartbeat < lease safety margin < lease window < failover and election timeout >= lease window".into());
         let effective_spread_key = self
             .spread_key
             .as_ref()
@@ -65,14 +61,14 @@ impl ClusterConfig {
             let fd = domains
                 .get(id)
                 .ok_or_else(|| format!("missing failure domain for {id}"))?;
-            if id.is_empty()
-                || id.starts_with("CN=")
-                || peer.is_witness
-                || peer.grpc_addr.is_empty()
-                || inventory.insert(id, (peer, fd.as_map())).is_some()
-            {
-                return Err(format!("invalid or duplicate data peer {id}"));
-            }
+            crate::bail_if!(
+                id.is_empty()
+                    || id.starts_with("CN=")
+                    || peer.is_witness
+                    || peer.grpc_addr.is_empty()
+                    || inventory.insert(id, (peer, fd.as_map())).is_some(),
+                format!("invalid or duplicate data peer {id}")
+            );
             layout_views.push(MemberLayoutView {
                 node_id: peer.node_id.clone(),
                 is_witness: peer.is_witness,
@@ -83,16 +79,15 @@ impl ClusterConfig {
                 failure_domains: fd.clone(),
             });
         }
-        if !voters.iter().all(|id| inventory.contains_key(id))
-            || !inventory.contains_key(self.node_id.as_str())
-        {
-            return Err("local member and all voters must be in the cluster inventory".into());
-        }
-        if self.replication_factor > voters.len() {
-            return Err(
-                "bootstrap voters must be able to satisfy the default replication factor".into(),
-            );
-        }
+        crate::bail_if!(
+            !voters.iter().all(|id| inventory.contains_key(id))
+                || !inventory.contains_key(self.node_id.as_str()),
+            "local member and all voters must be in the cluster inventory".into()
+        );
+        crate::bail_if!(
+            self.replication_factor > voters.len(),
+            "bootstrap voters must be able to satisfy the default replication factor".into()
+        );
         let constraint = LayoutConstraint {
             replication_factor: self.replication_factor,
             spread_key: Some(effective_spread_key.to_owned()),
@@ -164,9 +159,10 @@ impl LiveClusterCoordinator {
 
     pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {
         while !self.ready_to_route() {
-            if self.supervisor.is_stopped() || deadline.is_none_or(|t| Instant::now() >= t) {
-                return Err(RedDBError::ReadOnly(CLUSTER_NOT_READY.into()));
-            }
+            crate::bail_if!(
+                self.supervisor.is_stopped() || deadline.is_none_or(|t| Instant::now() >= t),
+                RedDBError::ReadOnly(CLUSTER_NOT_READY.into())
+            );
             std::thread::sleep(Duration::from_millis(25));
             self.sync_from_supervisor_log();
         }
@@ -174,9 +170,10 @@ impl LiveClusterCoordinator {
     }
 
     pub(super) fn check_inventory_peer(&self, peer: &ClusterPeerInfo) -> Result<(), String> {
-        if self.supervisor.is_voter(&peer.node_id) || !self.config.peers.contains(peer) {
-            return Err("peer is not an authorized data-only member".into());
-        }
+        crate::bail_if!(
+            self.supervisor.is_voter(&peer.node_id) || !self.config.peers.contains(peer),
+            "peer is not an authorized data-only member".into()
+        );
         Ok(())
     }
 
@@ -354,8 +351,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_auto_join_leaves_a_recheck_but_opt_out_does_not() {
-        let (peer, _, _) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, _, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let joining = ClusterPeerInfo::data("node-4", "127.0.0.1:5004", "", "");
         peer.prepare_joined_member(&joining, false).await.unwrap();
         assert!(peer.managed.displaced.lock().is_empty());

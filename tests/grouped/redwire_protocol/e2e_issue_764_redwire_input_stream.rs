@@ -131,7 +131,7 @@ async fn streams_check_their_own_connections_transaction() {
             .await
             .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::StreamEnd);
-        assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
+        assert_eq!(runtime.rows("SELECT * FROM sink").len(), 1);
         observer
             .write_all(&encode_frame(&open_output_frame(
                 7,
@@ -172,7 +172,7 @@ async fn streams_check_their_own_connections_transaction() {
         assert_eq!(error.kind, MessageKind::StreamError);
         let body: serde_json::Value = serde_json::from_slice(&error.payload).expect("");
         assert_eq!(body["code"], "stream_in_transaction_unsupported");
-        assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
+        assert_eq!(runtime.rows("SELECT * FROM sink").len(), 1);
         let rollback = reddb_wire::redwire::build_query_frame(8, "ROLLBACK").expect("");
         transaction
             .write_all(&encode_frame(&rollback))
@@ -276,14 +276,7 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
             revealed.result.records[0].get("value"),
             Some(&Value::text("original"))
         );
-        assert_eq!(
-            runtime
-                .exec("VAULT HISTORY red.vault.token")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.rows("VAULT HISTORY red.vault.token").len(), 1);
         let mut reused = reddb_client::redwire::RedWireClient::connect(
             reddb_client::redwire::ConnectOptions::new(addr.ip().to_string(), addr.port())
                 .with_auth(reddb_client::redwire::Auth::Anonymous),

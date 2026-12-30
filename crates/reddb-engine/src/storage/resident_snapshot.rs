@@ -159,11 +159,9 @@ impl ResidentStore {
             ) -> Result<(), String> {
                 let canonical = super::system_collection_names::canonical_or_self(name);
                 if let Some((previous, populated)) = self.source_names.get_mut(canonical) {
-                    if previous != name && *populated && entity_count > 0 {
-                        return Err(format!(
+                    crate::bail_if!(previous != name && *populated && entity_count > 0, format!(
                             "snapshot contains both populated system collection aliases '{previous}' and '{name}'"
                         ));
-                    }
                     if entity_count > 0 {
                         *previous = name.to_owned();
                         *populated = true;

@@ -535,6 +535,38 @@ pub struct RuntimeQueryResult {
 }
 
 impl RuntimeQueryResult {
+    pub(crate) fn new(
+        query: String,
+        mode: QueryMode,
+        statement: &'static str,
+        engine: &'static str,
+        result: UnifiedResult,
+        affected_rows: u64,
+        statement_type: &'static str,
+    ) -> Self {
+        Self {
+            query,
+            mode,
+            statement,
+            engine,
+            result,
+            affected_rows,
+            statement_type,
+            bookmark: None,
+            notice: None,
+        }
+    }
+
+    pub(crate) fn select(
+        query: String,
+        mode: QueryMode,
+        statement: &'static str,
+        engine: &'static str,
+        result: UnifiedResult,
+    ) -> Self {
+        Self::new(query, mode, statement, engine, result, 0, "select")
+    }
+
     pub(crate) fn is_materialized_read(&self) -> bool {
         self.statement_type == "select"
             && matches!(
@@ -1376,7 +1408,7 @@ impl Default for ScrubRuntimeState {
             last_run_unix_ms: 0,
             last_findings_count: 0,
             background_cursor: 0,
-            background_status: "idle".to_string(),
+            background_status: "idle".into(),
             background_verified_objects: 0,
             background_total_objects: 0,
             verified: reddb_file::StorageScrubVerifiedCounters::default(),
@@ -1847,8 +1879,8 @@ impl CausalSession {
     }
 
     pub fn inject_bookmark(&mut self, token: &str) -> RedDBResult<()> {
-        let bookmark = crate::replication::CausalBookmark::decode(token)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let bookmark =
+            crate::replication::CausalBookmark::decode(token).map_err(RedDBError::invalid_op)?;
         self.bookmark = Some(bookmark);
         Ok(())
     }
@@ -1872,19 +1904,16 @@ impl CausalSession {
 impl RedDBRuntime {
     pub(crate) fn require_fresh_causal_snapshot(&self, read: &str) -> RedDBResult<()> {
         let connection = execution_context::current_connection_id();
-        if self
-            .inner
-            .transaction_state
-            .context(connection)
-            .is_some_and(|context| {
-                context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
-            })
-            || has_causal_historical_source(read)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "causal reads require a fresh snapshot".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            self.inner
+                .transaction_state
+                .context(connection)
+                .is_some_and(|context| {
+                    context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
+                })
+                || has_causal_historical_source(read),
+            RedDBError::invalid_op("causal reads require a fresh snapshot")
+        );
         Ok(())
     }
 }
@@ -2376,8 +2405,8 @@ mod query_envelope_metadata_tests {
 
     fn sample_touch(range_id: u64, owner: &str) -> RangeTouch {
         RangeTouch {
-            collection: "orders".to_string(),
-            logical_partition_id: Some("eu:0".to_string()),
+            collection: "orders".into(),
+            logical_partition_id: Some("eu:0".into()),
             range_id,
             owner_id: owner.to_string(),
             ownership_epoch: 3,
@@ -2393,13 +2422,13 @@ mod query_envelope_metadata_tests {
         record_query_range_trace(stray);
 
         let outer_opts = QueryRequestOptions {
-            operation_id: Some("op-outer".to_string()),
+            operation_id: Some("op-outer".into()),
             operation_created_at_ms: Some(1_700_000_000_000),
             allow_partial_regions: true,
             range_trace: true,
-            min_bookmark: Some("rbm2:outer".to_string()),
+            min_bookmark: Some("rbm2:outer".into()),
             bookmark_wait_timeout_ms: Some(5_000),
-            causal_fallback: Some("wait_then_forward".to_string()),
+            causal_fallback: Some("wait_then_forward".into()),
         };
         let outer_scope = QueryExecutionMetadataScope::enter(outer_opts.clone());
         assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
@@ -2408,7 +2437,7 @@ mod query_envelope_metadata_tests {
         trace_a.record(sample_touch(10, "eu-1"));
         record_query_range_trace(trace_a);
         let inner_opts = QueryRequestOptions {
-            operation_id: Some("op-inner".to_string()),
+            operation_id: Some("op-inner".into()),
             ..QueryRequestOptions::default()
         };
         let inner_scope = QueryExecutionMetadataScope::enter(inner_opts.clone());
@@ -2427,7 +2456,7 @@ mod query_envelope_metadata_tests {
         assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
         let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _panic_scope = QueryExecutionMetadataScope::enter(QueryRequestOptions {
-                operation_id: Some("op-panic".to_string()),
+                operation_id: Some("op-panic".into()),
                 ..QueryRequestOptions::default()
             });
             assert_eq!(

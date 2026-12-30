@@ -19,12 +19,9 @@ impl ReplicaRequestAuth {
         match (principal, key) {
             (None, None) => Ok(Self::default()),
             (Some(principal), Some(key)) => {
-                if principal.is_empty() || principal.trim() != principal || principal.contains('/')
+                crate::bail_if!(principal.is_empty() || principal.trim() != principal || principal.contains('/')
                     || principal.chars().any(char::is_control)
-                    || key.is_empty() || key.chars().any(char::is_whitespace)
-                {
-                    return Err("invalid replication credential configuration");
-                }
+                    || key.is_empty() || key.chars().any(char::is_whitespace), "invalid replication credential configuration");
                 let mut authorization: MetadataValue<Ascii> = format!("Bearer {key}")
                     .parse().map_err(|_| "invalid replication credential configuration")?;
                 authorization.set_sensitive(true);
@@ -65,9 +62,7 @@ fn read_secret(name: &str) -> Result<Option<String>, &'static str> {
             let value =
                 std::fs::read_to_string(path).map_err(|_| "cannot read replication secret file")?;
             let value = value.trim_end_matches(['\n', '\r']).to_string();
-            if value.is_empty() {
-                return Err("empty replication secret file");
-            }
+            crate::bail_if!(value.is_empty(), "empty replication secret file");
             Ok(Some(value))
         }
         (None, None) => Ok(None),

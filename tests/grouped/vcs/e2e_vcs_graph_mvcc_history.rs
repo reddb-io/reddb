@@ -104,7 +104,7 @@ fn graph_branch_checkout_isolates_writes_from_main() {
     commit(&rt, conn, "base");
     vcs(&rt)
         .branch_create(CreateBranchInput {
-            name: "agent".to_string(),
+            name: "agent".into(),
             from: None,
             connection_id: conn,
         })
@@ -410,7 +410,7 @@ fn graph_clean_divergent_merge_applies_source_and_preserves_target() {
     commit(&rt, conn, "base");
     vcs(&rt)
         .branch_create(CreateBranchInput {
-            name: "agent".to_string(),
+            name: "agent".into(),
             from: None,
             connection_id: conn,
         })
@@ -485,7 +485,7 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
     let checkpoint = commit(&rt, checkpoint_conn, "checkpoint");
     vcs(&rt)
         .tag(CreateTagInput {
-            name: "checkpoint".to_string(),
+            name: "checkpoint".into(),
             target: checkpoint.clone(),
             annotation: None,
         })
@@ -522,7 +522,7 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
         .diff(DiffInput {
             from: checkpoint.clone(),
             to: after,
-            collection: Some("graph_checkpoint_snapshot".to_string()),
+            collection: Some("graph_checkpoint_snapshot".into()),
             summary_only: true,
         })
         .expect("");
@@ -601,11 +601,9 @@ fn graph_autocommit_node_and_edge_history_survives_reopen() {
         Some(2)
     );
     let edge_at = |commit: &str| {
-        rt.exec(&format!(
+        rt.rows(&format!(
             "SELECT weight FROM graph_insert_reopen AS OF COMMIT '{commit}' WHERE label = 'knows'"
         ))
-        .result
-        .records
         .len()
     };
     assert_eq!(edge_at(&before), 0);
@@ -849,13 +847,7 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
         .cross_refs()
         .iter()
         .any(|reference| reference.target == edge));
-    assert_eq!(
-        rt.exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .result
-            .records
-            .len(),
-        2
-    );
+    assert_eq!(rt.rows("GRAPH NEIGHBORHOOD 'first' DEPTH 1").len(), 2);
     rt.checkpoint().unwrap();
     std::fs::copy(&path, &copy).unwrap();
     let wal = reddb_file::unified_wal_path(&path);
@@ -876,11 +868,7 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
         .iter()
         .any(|(target, _, _)| *target == edge));
     assert_eq!(
-        recovered
-            .exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .result
-            .records
-            .len(),
+        recovered.rows("GRAPH NEIGHBORHOOD 'first' DEPTH 1").len(),
         1
     );
     rt.exec("ROLLBACK");
@@ -934,11 +922,7 @@ fn graph_native_autocommit_edge_recovers_from_wal_before_checkpoint() {
         .iter()
         .any(|(target, _, _)| *target == source));
     assert_eq!(
-        recovered
-            .exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .result
-            .records
-            .len(),
+        recovered.rows("GRAPH NEIGHBORHOOD 'first' DEPTH 1").len(),
         2
     );
     clear_current_connection_id();
@@ -1019,7 +1003,7 @@ fn graph_diff_reports_node_update_as_one_modified_item() {
         .diff(DiffInput {
             from: before,
             to: after,
-            collection: Some("graph_diff_update".to_string()),
+            collection: Some("graph_diff_update".into()),
             summary_only: false,
         })
         .expect("");
@@ -1055,7 +1039,7 @@ fn graph_diff_reports_edge_update_as_one_modified_item() {
         .diff(DiffInput {
             from: before,
             to: after,
-            collection: Some("graph_edge_diff".to_string()),
+            collection: Some("graph_edge_diff".into()),
             summary_only: false,
         })
         .expect("");
@@ -1089,7 +1073,7 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     commit(&rt, conn, "base");
     vcs(&rt)
         .branch_create(CreateBranchInput {
-            name: "agent".to_string(),
+            name: "agent".into(),
             from: None,
             connection_id: conn,
         })
@@ -1120,7 +1104,7 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     let outcome = vcs(&rt)
         .merge(MergeInput {
             connection_id: conn,
-            from: "agent".to_string(),
+            from: "agent".into(),
             opts: MergeOpts::default(),
             author: author(),
         })
@@ -1174,7 +1158,7 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     let error = vcs(&rt)
         .commit(CreateCommitInput {
             connection_id: conn,
-            message: "must not advance".to_string(),
+            message: "must not advance".into(),
             author: author(),
             allow_empty: true,
             ..Default::default()
@@ -1245,7 +1229,7 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
         commit(&rt, conn, "base");
         vcs(&rt)
             .branch_create(CreateBranchInput {
-                name: "agent".to_string(),
+                name: "agent".into(),
                 from: None,
                 connection_id: conn,
             })
@@ -1271,7 +1255,7 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
         let outcome = vcs(&rt)
             .merge(MergeInput {
                 connection_id: conn,
-                from: "agent".to_string(),
+                from: "agent".into(),
                 opts: MergeOpts::default(),
                 author: author(),
             })
@@ -1415,9 +1399,7 @@ fn non_versioned_graph_node_is_last_writer_wins() {
 
     assert_eq!(live_score(&rt, "plain_graph", "alice"), Some(3));
     let count = rt
-        .exec("SELECT score FROM plain_graph WHERE label = 'alice'")
-        .result
-        .records
+        .rows("SELECT score FROM plain_graph WHERE label = 'alice'")
         .len();
     assert_eq!(count, 1);
     clear_current_connection_id();

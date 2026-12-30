@@ -68,8 +68,8 @@ struct PgPortal {
 impl Default for PgWireConfig {
     fn default() -> Self {
         Self {
-            bind_addr: "127.0.0.1:5432".to_string(),
-            server_version: "15.0 (RedDB 3.1)".to_string(),
+            bind_addr: "127.0.0.1:5432".into(),
+            server_version: "15.0 (RedDB 3.1)".into(),
             scram_auth: false,
             tls: None,
         }
@@ -411,11 +411,10 @@ where
         let (acceptor, binding) =
             tls_acceptor.ok_or_else(|| PgWireError::Protocol("TLS is disabled".into()))?;
         let tls = with_handshake_deadline(acceptor.accept(stream)).await??;
-        if tls.get_ref().1.alpn_protocol() != Some(b"postgresql") {
-            return Err(PgWireError::Protocol(
-                "direct TLS requires postgresql ALPN".into(),
-            ));
-        }
+        crate::bail_if!(
+            tls.get_ref().1.alpn_protocol() != Some(b"postgresql"),
+            PgWireError::Protocol("direct TLS requires postgresql ALPN".into(),)
+        );
         return serve_session_after_tls(tls, runtime, config, sessions, binding.as_deref()).await;
     }
     loop {
@@ -579,11 +578,11 @@ where
             return Ok(());
         }
     };
-    let auth_context =
-        match authenticate_startup(&mut stream, &runtime, &config, tls, &params).await? {
-            Some(context) => context,
-            None => return Ok(()),
-        };
+    let Some(auth_context) =
+        authenticate_startup(&mut stream, &runtime, &config, tls, &params).await?
+    else {
+        return Ok(());
+    };
     drop(pre_auth_permit);
 
     let logical_db = match super::replication::database(&params, &runtime, auth_context.as_ref()) {
@@ -1631,22 +1630,19 @@ fn read_metadata(
     query: MetadataQuery,
     portal: &PgPortal,
 ) -> Result<crate::runtime::OwnedQueryResult, String> {
-    if transaction_status() == TransactionStatus::Failed {
-        return Err(FAILED_TRANSACTION.to_string());
-    }
+    crate::bail_if!(
+        transaction_status() == TransactionStatus::Failed,
+        FAILED_TRANSACTION.to_string()
+    );
     execute_with_pg_auth_context(auth, || {
         let result = query.read(runtime, &portal.params)?;
-        runtime.own_query_result(crate::runtime::RuntimeQueryResult {
-            query: portal.plan.sql.clone(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "pg-catalog",
+        runtime.own_query_result(crate::runtime::RuntimeQueryResult::select(
+            portal.plan.sql.clone(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "pg-catalog",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     })
     .map_err(|e| e.to_string())
 }
@@ -1810,11 +1806,11 @@ fn bind_pg_params(
     stmt: &PgPreparedStatement,
     msg: &super::protocol::BindMessage,
 ) -> Result<Vec<ParamValue>, String> {
-    if !matches!(msg.param_format_codes.len(), 0 | 1)
-        && msg.param_format_codes.len() != msg.params.len()
-    {
-        return Err("Bind format count must be 0, 1, or match parameter count".to_string());
-    }
+    crate::bail_if!(
+        !matches!(msg.param_format_codes.len(), 0 | 1)
+            && msg.param_format_codes.len() != msg.params.len(),
+        "Bind format count must be 0, 1, or match parameter count".to_string()
+    );
     msg.params
         .iter()
         .enumerate()
@@ -1947,12 +1943,11 @@ fn execute_pg_query_result(
         return result.map_err(|error| error.to_string());
     }
     if SESSION.try_with(Session::is_read_only).unwrap_or(false) {
-        if locking_select(sql).is_some() {
-            return Err(crate::RedDBError::ReadOnly(
-                "cannot execute SELECT FOR UPDATE in a read-only session".to_string(),
-            )
-            .to_string());
-        }
+        crate::bail_if!(
+            locking_select(sql).is_some(),
+            crate::RedDBError::read_only("cannot execute SELECT FOR UPDATE in a read-only session")
+                .to_string()
+        );
         crate::runtime::query_request::check_session_read_only_sql(sql, None)
             .map_err(|error| error.to_string())?;
     }
@@ -2036,17 +2031,13 @@ fn execute_pg_query_result(
             execute_with_pg_auth_context(auth_context, || translate_pg_catalog_query(runtime, sql));
         return match catalog {
             Ok(Some(result)) => runtime
-                .own_query_result(crate::runtime::RuntimeQueryResult {
-                    query: sql.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "select",
-                    engine: "pg-catalog",
+                .own_query_result(crate::runtime::RuntimeQueryResult::select(
+                    sql.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "select",
+                    "pg-catalog",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
                 .map_err(|error| error.to_string()),
             Ok(None) => run_runtime_blocking(|| {
                 execute_with_pg_auth_context(auth_context, || {
@@ -2098,17 +2089,13 @@ fn try_execute_pg_scalar_select(
     let mut record = UnifiedRecord::new();
     record.set("?column?", value);
     result.push(record);
-    Some(crate::runtime::RuntimeQueryResult {
-        query: sql.to_string(),
-        mode: reddb_rql::modes::QueryMode::Sql,
-        statement: "select",
-        engine: "pg-wire",
+    Some(crate::runtime::RuntimeQueryResult::select(
+        sql.to_string(),
+        reddb_rql::modes::QueryMode::Sql,
+        "select",
+        "pg-wire",
         result,
-        affected_rows: 0,
-        statement_type: "select",
-        bookmark: None,
-        notice: None,
-    })
+    ))
 }
 
 fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
@@ -3054,17 +3041,13 @@ where
         _ => translate_pg_catalog_query(runtime, sql),
     });
     let query_result = match catalog {
-        Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult {
-            query: sql.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "pg-catalog",
+        Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult::select(
+            sql.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "pg-catalog",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }),
+        )),
         Ok(None) => run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
                 crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
@@ -3162,9 +3145,7 @@ async fn sql_prepared_command<S: AsyncWrite + Unpin>(
                         let mut oids = Vec::new();
                         for (i, token) in types.iter().enumerate() {
                             if i % 2 == 1 {
-                                if token.token != Token::Comma {
-                                    return Err(invalid());
-                                }
+                                crate::bail_if!(token.token != Token::Comma, invalid());
                             } else {
                                 let name = token.token.to_string();
                                 let oid = super::parameters::declared_type_oid(&name).ok_or_else(
@@ -3268,17 +3249,17 @@ fn sql_execute_params(
     let QueryExpr::Table(mut query) = expression else {
         return Err(("42601", "EXECUTE requires scalar arguments".into()));
     };
-    if !crate::runtime::query_exec::table_query_is_storage_free(&query)
-        || query.select_items.len() != oids.len()
-        || query.where_expr.is_some()
-        || query.limit.is_some()
-        || query.offset.is_some()
-    {
-        return Err((
+    crate::bail_if!(
+        !crate::runtime::query_exec::table_query_is_storage_free(&query)
+            || query.select_items.len() != oids.len()
+            || query.where_expr.is_some()
+            || query.limit.is_some()
+            || query.offset.is_some(),
+        (
             "42601",
             "EXECUTE arguments must match the prepared parameters".into(),
-        ));
-    }
+        )
+    );
     let labels: Vec<_> = (0..oids.len())
         .map(|index| format!("arg_{index}"))
         .collect();
@@ -3956,7 +3937,7 @@ where
     write_frame(
         stream,
         &BackendMessage::ErrorResponse {
-            severity: "ERROR".to_string(),
+            severity: "ERROR".into(),
             code: code.to_string(),
             message: message.to_string(),
         },
@@ -4144,7 +4125,7 @@ mod tests {
 
     #[test]
     fn a_broken_rule_has_the_code_of_postgresql() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE pk (id INTEGER PRIMARY KEY, v INTEGER)",
             "CREATE TABLE con (id INTEGER UNIQUE, v INTEGER)",
@@ -4224,7 +4205,7 @@ mod tests {
 
     #[test]
     fn mistakes_in_definitions_name_their_reason_and_code() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE t (id INTEGER)",
             "CREATE VIEW v AS SELECT id FROM t",
@@ -4315,7 +4296,7 @@ mod tests {
 
     #[tokio::test]
     async fn dex_statement_description_precedes_empty_execute() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE connector (id TEXT PRIMARY KEY, config BYTEA)");
         let (server, mut pg) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(handle_connection(
@@ -4499,7 +4480,7 @@ mod tests {
             assert_eq!(rows[0].1, [0, 1, 0, 0, 0, 1, expected]);
         }
 
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE shared_name (n INT)");
         runtime.exec("CREATE TABLE persistent_only (n INT)");
         runtime.exec("INSERT INTO shared_name (n) VALUES (7)");
@@ -4593,7 +4574,7 @@ mod tests {
 
     #[tokio::test]
     async fn pg_transactions_are_session_scoped_and_report_failed_state() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE TABLE session_tx (id INT)");
         let sessions = Arc::new(Mutex::new(Sessions::default()));
         let connect = || {
@@ -4650,7 +4631,7 @@ mod tests {
         use super::super::protocol::{PG_CANCEL_REQUEST, PG_PROTOCOL_V3_2};
         use std::time::Duration;
 
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE cancel_test (id INT)");
         runtime.exec("INSERT INTO cancel_test (id) VALUES (1)");
         let config = Arc::new(PgWireConfig::default());
@@ -4741,7 +4722,7 @@ mod tests {
     }
 
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.set_auth_store(auth);
         assert_pg_password_rejected_on(runtime, username, password).await;
     }
@@ -4774,7 +4755,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_writer_releases_execution_slot_before_socket_write() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.configure_execution_admission(1, 0, 100);
         let admission = runtime.execution_admission();
         let permit = admission.acquire().await.expect("");
@@ -4792,7 +4773,7 @@ mod tests {
 
     #[tokio::test]
     async fn enabled_auth_store_rejects_bad_pgwire_password_with_28p01() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -4884,7 +4865,7 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             source: SourceBanConfig {
@@ -4940,7 +4921,7 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             account: AccountGuardConfig {
@@ -5022,7 +5003,7 @@ mod tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::runtime::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
@@ -5083,7 +5064,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.set_auth_store(Arc::clone(&auth));
         runtime.exec("CREATE TABLE kept (id INT)");
         let cases = crate::auth::store::LOGIN_ENDINGS
@@ -5124,7 +5105,7 @@ mod tests {
 
     #[tokio::test]
     async fn pgwire_password_auth_installs_statement_identity() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -5186,7 +5167,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         for sql in [
             "CREATE TABLE shown (id INTEGER PRIMARY KEY, shown_note TEXT, denied_note TEXT)",
             "CREATE INDEX shown_index ON shown (shown_note) USING HASH",
@@ -5295,7 +5276,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_stream_flushes_replies_before_waiting_for_input() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             tokio::io::BufStream::new(io),
@@ -5321,7 +5302,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_query_errors_discard_the_batch_until_sync() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5365,7 +5346,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_query_cycles_keep_the_session_usable() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5411,7 +5392,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_names_follow_postgres_lifetimes() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5508,7 +5489,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_portal_resumes_at_exact_limit_without_replaying_rows() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5578,7 +5559,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_parameter_projection_describes_only_on_request() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5641,7 +5622,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_parse_bind_execute_returns_rows() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -5703,7 +5684,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_bind_does_not_execute_the_previous_unnamed_portal() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE bind_rows (n INT)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server_runtime = Arc::clone(&runtime);
@@ -5812,7 +5793,7 @@ mod tests {
     }
 
     fn session_runtime(statements: &[&str]) -> Arc<RedDBRuntime> {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         change(&runtime, statements);
         runtime
     }
@@ -6104,7 +6085,7 @@ mod tests {
 
     #[test]
     fn prepared_pg_utility_statements_preserve_ddl_and_transactions() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let registry = PreparedRegistry::new();
         let execute = |sql: &str, params: Vec<ParamValue>| {
             let prepared = registry.prepare(&runtime, sql).expect("");
@@ -6137,7 +6118,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_table_projection_honors_binary_bind_even_for_empty_results() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE pg_binary (id INTEGER PRIMARY KEY)");
         runtime.exec("INSERT INTO pg_binary (id) VALUES (42)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
@@ -6188,7 +6169,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_repeated_execute_parses_prepared_shape_once() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE pg_parse_once (id INT)");
         runtime.exec("INSERT INTO pg_parse_once (id) VALUES (42)");
         let prepared_registry = PreparedRegistry::new();
@@ -6204,8 +6185,8 @@ mod tests {
             &mut prepared,
             &portals,
             super::super::protocol::ParseMessage {
-                statement: "parse_once_stmt".to_string(),
-                query: "SELECT id FROM pg_parse_once WHERE id = $1".to_string(),
+                statement: "parse_once_stmt".into(),
+                query: "SELECT id FROM pg_parse_once WHERE id = $1".into(),
                 param_type_oids: vec![PgOid::Int4.as_u32()],
             },
         )
@@ -6221,8 +6202,8 @@ mod tests {
             &mut prepared,
             &mut portals,
             super::super::protocol::BindMessage {
-                portal: "parse_once_portal".to_string(),
-                statement: "parse_once_stmt".to_string(),
+                portal: "parse_once_portal".into(),
+                statement: "parse_once_stmt".into(),
                 param_format_codes: vec![0],
                 params: vec![Some(b"42".to_vec())],
                 result_format_codes: Vec::new(),
@@ -6240,7 +6221,7 @@ mod tests {
                 &prepared,
                 &mut portals,
                 super::super::protocol::ExecuteMessage {
-                    portal: "parse_once_portal".to_string(),
+                    portal: "parse_once_portal".into(),
                     max_rows: 0,
                 },
             )
@@ -6252,7 +6233,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_plaintext_refuses_cleartext_password_without_tls() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6261,7 +6242,7 @@ mod tests {
         auth.create_user("alice", "secret", Role::Write).unwrap();
         runtime.set_auth_store(auth);
         let config = Arc::new(PgWireConfig {
-            bind_addr: "0.0.0.0:5432".to_string(),
+            bind_addr: "0.0.0.0:5432".into(),
             ..PgWireConfig::default()
         });
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
@@ -6323,7 +6304,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_config_changes_the_setting() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server, mut pg) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(handle_connection(
             server,
@@ -6361,7 +6342,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_tenant_lasts_until_the_transaction_ends() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         let (server, mut pg) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(handle_connection(
             server,
@@ -6426,7 +6407,7 @@ mod tests {
 
     #[tokio::test]
     async fn nullable_timestamp_row_description_preserves_type_in_both_row_orders() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let timestamp = Value::TimestampMs(1_796_650_225_123);
         for (cells, null_index) in [
             ([Value::Null, timestamp.clone()], 1),
@@ -6438,17 +6419,13 @@ mod tests {
                 record.set("last_login", cell);
                 result.push(record);
             }
-            let result = RuntimeQueryResult {
-                query: "SELECT last_login FROM logins".into(),
-                mode: QueryMode::Sql,
-                statement: "select",
-                engine: "runtime",
+            let result = RuntimeQueryResult::select(
+                "SELECT last_login FROM logins".into(),
+                QueryMode::Sql,
+                "select",
+                "runtime",
                 result,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            };
+            );
             let mut out = Vec::new();
             emit_success_result(&mut out, (&runtime, None), &result)
                 .await
@@ -6508,20 +6485,16 @@ mod tests {
         );
         result.push(record);
 
-        let qr = RuntimeQueryResult {
-            query: "ASK 'why did deploy fail?'".to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        let qr = RuntimeQueryResult::select(
+            "ASK 'why did deploy fail?'".to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        };
+        );
 
         let mut out = Vec::new();
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         emit_success_result(&mut out, (&runtime, None), &qr)
             .await
             .unwrap();
@@ -6769,7 +6742,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_pgwire_emits_500_rows_intact() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE pg_buf_rows (id BIGINT PRIMARY KEY, v INTEGER)");
         let vals = (1..=500)
             .map(|i| format!("({i}, {})", i * 10))
@@ -6803,7 +6776,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pgwire_wires_pre_auth_and_transaction_admission_gate_without_deadlock_or_idle_hold() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.set_execution_admission_gate_disabled(false);
         runtime.configure_transaction_admission(1, 0, 2);
 
@@ -6881,7 +6854,7 @@ mod tests {
 
     #[tokio::test]
     async fn b118a_pgwire_default_transaction_read_only_enforces_25006_and_isolates_rw_sibling() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let runtime = Arc::new(RedDBRuntime::mem());
         runtime.exec("CREATE TABLE pg_b118a (id INTEGER PRIMARY KEY, name TEXT)");
         runtime.exec("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')");
         let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);

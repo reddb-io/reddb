@@ -388,11 +388,10 @@ impl RedDBRuntime {
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphCentralityResult> {
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
-        if seeds.is_empty() {
-            return Err(RedDBError::Query(
-                "personalized pagerank requires at least one seed".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            seeds.is_empty(),
+            RedDBError::query("personalized pagerank requires at least one seed")
+        );
         for seed in &seeds {
             ensure_graph_node(&graph, seed)?;
         }

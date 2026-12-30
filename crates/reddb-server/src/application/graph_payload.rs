@@ -203,8 +203,8 @@ pub(crate) fn parse_graph_personalized_pagerank_input(
     projection: Option<RuntimeGraphProjection>,
 ) -> RedDBResult<GraphPersonalizedPageRankInput> {
     let Some(seeds) = json_string_list_field(payload, "seeds") else {
-        return Err(RedDBError::Query(
-            "field 'seeds' must be a non-empty array of strings".to_string(),
+        return Err(RedDBError::query(
+            "field 'seeds' must be a non-empty array of strings",
         ));
     };
 
@@ -396,9 +396,7 @@ pub(crate) fn analytics_metadata(entries: Vec<(&str, String)>) -> BTreeMap<Strin
 
 fn parse_required_string_field(payload: &JsonValue, field: &str) -> RedDBResult<String> {
     let Some(value) = payload.get(field).and_then(JsonValue::as_str) else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a string"
-        )));
+        crate::bail!(Query, "field '{field}' must be a string");
     };
     Ok(value.to_string())
 }

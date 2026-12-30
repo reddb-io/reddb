@@ -82,9 +82,8 @@ pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
     rotated.sort_by_key(|(ts, _)| *ts);
 
     for (_, path) in &rotated {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => continue,
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
         };
         let plain = if path
             .extension()
@@ -260,8 +259,8 @@ mod tests {
         assert!(logger.wait_idle(Duration::from_secs(2)));
 
         let q = AuditQuery {
-            principal: Some("alice".to_string()),
-            action_prefix: Some("auth/".to_string()),
+            principal: Some("alice".into()),
+            action_prefix: Some("auth/".into()),
             limit: 100,
             ..Default::default()
         };

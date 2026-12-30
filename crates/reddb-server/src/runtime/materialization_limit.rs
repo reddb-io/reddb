@@ -44,7 +44,7 @@ mod tests {
     const RED_CONFIG_COLLECTION: &str = "red.config";
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]
@@ -230,11 +230,11 @@ mod tests {
             }
         ));
         runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 4");
-        assert_eq!(runtime.exec(sql).result.records.len(), 3);
+        assert_eq!(runtime.rows(sql).len(), 3);
         runtime.flush().expect("");
         drop(runtime);
         let reopened = cold_open(&options);
-        assert_eq!(reopened.exec(sql).result.records.len(), 3);
+        assert_eq!(reopened.rows(sql).len(), 3);
     }
 
     #[test]

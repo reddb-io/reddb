@@ -212,9 +212,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         }
         if let Some(error) = failed {
-            if out.is_empty() {
-                return Err(error);
-            }
+            crate::bail_if!(out.is_empty(), error);
             tracing::warn!(queue, error = %error, "a queue read returns only a part of the messages");
         }
         if !out.is_empty() {
@@ -387,9 +385,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         }
         if let Some(error) = failed {
-            if claimed.is_empty() {
-                return Err(error);
-            }
+            crate::bail_if!(claimed.is_empty(), error);
             tracing::warn!(queue, error = %error, "a queue claim returns only a part of the messages");
         }
         Ok(claimed)
@@ -1180,15 +1176,15 @@ mod tests {
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 3
                 },
             ],
@@ -1214,11 +1210,11 @@ mod tests {
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
             ],
@@ -1238,11 +1234,11 @@ mod tests {
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
             ],
@@ -1364,7 +1360,7 @@ mod tests {
             store,
             LifecycleConfig {
                 lock_duration: Duration::from_millis(100),
-                dlq_target: Some("q.dlq".to_string()),
+                dlq_target: Some("q.dlq".into()),
                 ..LifecycleConfig::default()
             },
             clock.clone(),
@@ -1443,7 +1439,7 @@ mod tests {
                 delivery_id: got[0].delivery_id.clone(),
                 message_id: 1,
                 payload: Value::text("first"),
-                consumer: "consumer-1".to_string(),
+                consumer: "consumer-1".into(),
                 delivery_count: 1,
             },
         );
@@ -1453,7 +1449,7 @@ mod tests {
                 delivery_id: got[1].delivery_id.clone(),
                 message_id: 2,
                 payload: Value::text("second"),
-                consumer: "consumer-1".to_string(),
+                consumer: "consumer-1".into(),
                 delivery_count: 1,
             },
         );
@@ -1531,7 +1527,7 @@ mod tests {
             store,
             LifecycleConfig {
                 lock_duration: Duration::from_millis(100),
-                dlq_target: Some("q.dlq".to_string()),
+                dlq_target: Some("q.dlq".into()),
                 ..LifecycleConfig::default()
             },
             clock.clone() as Arc<dyn Clock>,
@@ -1582,7 +1578,7 @@ mod tests {
                 delivery_id: claimed[0].delivery_id.clone(),
                 message_id: 1,
                 payload: Value::text("payload"),
-                consumer: "consumer-z".to_string(),
+                consumer: "consumer-z".into(),
                 delivery_count: 2,
             },
         );

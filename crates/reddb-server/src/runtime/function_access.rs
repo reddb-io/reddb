@@ -135,7 +135,7 @@ fn text(args: &[Value], at: usize) -> Option<&str> {
 }
 
 fn denied(reason: String) -> RedDBError {
-    RedDBError::Query(format!("permission denied: {reason}"))
+    crate::err!(Query, "permission denied: {reason}")
 }
 
 struct Caller<'a> {
@@ -149,9 +149,10 @@ impl<'a> Caller<'a> {
             return Ok(None);
         }
         let runtime = begin_universal_source_read().ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "permission denied: {function} cannot tell who runs the statement"
-            ))
+            )
         })?;
         Ok(Some(Self { function, runtime }))
     }
@@ -174,17 +175,11 @@ impl<'a> Caller<'a> {
     fn may_read<'c>(&self, table: &str, columns: impl Iterator<Item = &'c str>) -> RedDBResult<()> {
         let (function, runtime) = (self.function, &self.runtime);
         self.may_select(table)?;
-        if runtime.is_rls_enabled(table) {
-            return Err(RedDBError::Query(format!(
-                "permission denied: {function} reads all rows of `{table}`, which has tenancy or row policies; use SELECT"
-            )));
-        }
+        crate::bail_if!(runtime.is_rls_enabled(table), Query, "permission denied: {function} reads all rows of `{table}`, which has tenancy or row policies; use SELECT");
         let columns: Vec<&str> = columns.filter(|column| !column.is_empty()).collect();
         if let Some(plan) = runtime.masking_plan_for_caller(table) {
             if let Some(column) = columns.iter().find(|column| plan.covers(column)) {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: {function} cannot mask column `{column}` of `{table}`; use SELECT"
-                )));
+                crate::bail!(Query, "permission denied: {function} cannot mask column `{column}` of `{table}`; use SELECT");
             }
         }
         let stored = match runtime.db().store().get_collection(table) {

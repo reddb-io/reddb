@@ -196,9 +196,7 @@ fn graph_contract_rejects_invalid_history_as_new_head() {
     );
     assert_eq!(
         runtime
-            .exec(&format!("SELECT * FROM people AS OF COMMIT '{invalid}'"))
-            .result
-            .records
+            .rows(&format!("SELECT * FROM people AS OF COMMIT '{invalid}'"))
             .len(),
         1
     );

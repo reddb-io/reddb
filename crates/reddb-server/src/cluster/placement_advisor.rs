@@ -668,12 +668,11 @@ impl PlacementAdvisor {
         constraints: &HardPlacementConstraints,
         ctx: &SimulationInputs<'_>,
     ) -> Result<AdvisorRecommendation, AdvisorSkipReason> {
-        if constraints.is_pinned() {
-            return Err(AdvisorSkipReason::FixedHomeLocked);
-        }
-        if self.is_cooldown_active(range, ctx.now_ms) {
-            return Err(AdvisorSkipReason::CooldownActive);
-        }
+        crate::bail_if!(constraints.is_pinned(), AdvisorSkipReason::FixedHomeLocked);
+        crate::bail_if!(
+            self.is_cooldown_active(range, ctx.now_ms),
+            AdvisorSkipReason::CooldownActive
+        );
 
         let windows = ctx
             .telemetry
@@ -689,9 +688,7 @@ impl PlacementAdvisor {
             &candidate_regions,
             ctx.rtt,
         );
-        if scored.sustained.is_empty() {
-            return Err(scored.fallback_rejection());
-        }
+        crate::bail_if!(scored.sustained.is_empty(), scored.fallback_rejection());
 
         let stats = summarize_window_tail(range, tail);
         let move_kind = self.classify_range_move_kind(range, &stats);
@@ -740,19 +737,20 @@ impl PlacementAdvisor {
         let Some(latest) = windows.last() else {
             return Err(AdvisorSkipReason::SingleOrLowVolumeDemand);
         };
-        if latest.total_ops() < self.config.ops_per_window_min {
-            return Err(AdvisorSkipReason::SingleOrLowVolumeDemand);
-        }
-        if windows.len() < self.config.persistence_windows_min {
-            return Err(AdvisorSkipReason::NotSustainedAcrossWindows);
-        }
+        crate::bail_if!(
+            latest.total_ops() < self.config.ops_per_window_min,
+            AdvisorSkipReason::SingleOrLowVolumeDemand
+        );
+        crate::bail_if!(
+            windows.len() < self.config.persistence_windows_min,
+            AdvisorSkipReason::NotSustainedAcrossWindows
+        );
         let tail = &windows[windows.len() - self.config.persistence_windows_min..];
-        if tail
-            .iter()
-            .any(|sample| sample.total_ops() < self.config.ops_per_window_min)
-        {
-            return Err(AdvisorSkipReason::NotSustainedAcrossWindows);
-        }
+        crate::bail_if!(
+            tail.iter()
+                .any(|sample| sample.total_ops() < self.config.ops_per_window_min),
+            AdvisorSkipReason::NotSustainedAcrossWindows
+        );
         Ok(tail)
     }
 
@@ -895,11 +893,11 @@ impl PlacementAdvisor {
         migration_copy_bytes: u64,
         candidate: &ScoredCandidateRegion,
     ) -> Result<AdvisorRecommendation, AdvisorSkipReason> {
-        if !constraints.is_target_region_allowed(&candidate.region)
-            || !required_regions_covered(&constraints.required_regions, ctx.members)
-        {
-            return Err(AdvisorSkipReason::DisallowedByPolicy);
-        }
+        crate::bail_if!(
+            !constraints.is_target_region_allowed(&candidate.region)
+                || !required_regions_covered(&constraints.required_regions, ctx.members),
+            AdvisorSkipReason::DisallowedByPolicy
+        );
 
         let target = self.select_target_member(
             range,
@@ -918,11 +916,11 @@ impl PlacementAdvisor {
         );
         let estimated_payback_windows =
             compute_payback_windows(migration_copy_bytes, wan_bytes_saved);
-        if !estimated_payback_windows.is_finite()
-            || estimated_payback_windows > f64::from(self.config.migration_payback_windows_max)
-        {
-            return Err(AdvisorSkipReason::MigrationCostExceedsBenefit);
-        }
+        crate::bail_if!(
+            !estimated_payback_windows.is_finite()
+                || estimated_payback_windows > f64::from(self.config.migration_payback_windows_max),
+            AdvisorSkipReason::MigrationCostExceedsBenefit
+        );
 
         let action = build_advisor_action(move_kind, range, target, &candidate.region);
         assert!(
@@ -974,9 +972,10 @@ impl PlacementAdvisor {
                     && member.is_eligible_target()
             })
             .collect();
-        if eligible_in_region.is_empty() {
-            return Err(AdvisorSkipReason::NoEligibleTargetInRegion);
-        }
+        crate::bail_if!(
+            eligible_in_region.is_empty(),
+            AdvisorSkipReason::NoEligibleTargetInRegion
+        );
 
         let mut best: Option<(u16, Reverse<u64>, &'a RegionCapacityView)> = None;
         for member in eligible_in_region {

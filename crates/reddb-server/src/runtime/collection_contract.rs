@@ -29,10 +29,8 @@ impl CollectionContractGate {
         runtime.refuse_write_to_a_view(table)?;
         runtime.check_legacy_uuid_writable(table)?;
         if let Some(sketch_kind) = runtime.sketch_kind_for(table) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "'{table}' is a '{sketch_kind}' sketch in red.sketches and does not allow '{}' writes",
-                kind.verb()
-            )));
+            crate::bail!(InvalidOperation, "'{table}' is a '{sketch_kind}' sketch in red.sketches and does not allow '{}' writes",
+                kind.verb());
         }
         let Some(contract) = runtime.db().collection_contract_arc(table) else {
             return Ok(());
@@ -41,21 +39,23 @@ impl CollectionContractGate {
         if contract.append_only {
             match kind {
                 MutationKind::Update => {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "table '{}' is APPEND ONLY — UPDATE is rejected. \
                          Drop the APPEND ONLY clause (ALTER TABLE ... SET APPEND_ONLY = false) \
                          or insert a new row instead.",
                         table
-                    )));
+                    );
                 }
                 MutationKind::Delete if super::retention_sweeper::is_retention_delete(table) => {}
                 MutationKind::Delete => {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "table '{}' is APPEND ONLY — DELETE is rejected. \
                          Drop the APPEND ONLY clause (ALTER TABLE ... SET APPEND_ONLY = false) \
                          or use a retention policy / drop_chunks for time-series.",
                         table
-                    )));
+                    );
                 }
                 MutationKind::Insert => {}
             }
@@ -78,12 +78,12 @@ impl RedDBRuntime {
         };
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(action, collection)?;
-        if crate::runtime::blockchain_kind::try_is_chain_for_db(&self.db(), collection)? {
-            return Err(RedDBError::InvalidOperation(format!(
-                "BlockchainCollectionImmutable: {} not allowed on '{collection}'",
-                kind.verb()
-            )));
-        }
+        crate::bail_if!(
+            crate::runtime::blockchain_kind::try_is_chain_for_db(&self.db(), collection)?,
+            InvalidOperation,
+            "BlockchainCollectionImmutable: {} not allowed on '{collection}'",
+            kind.verb()
+        );
         let model = self
             .db()
             .collection_contract_arc(collection)
@@ -93,10 +93,8 @@ impl RedDBRuntime {
             Some(crate::catalog::CollectionModel::VAULT) => "VAULT",
             _ => return CollectionContractGate::check(self, collection, kind),
         };
-        Err(RedDBError::InvalidOperation(format!(
-            "'{collection}' is a {name} collection and does not allow '{}' by row id; use the {name} commands",
-            kind.verb()
-        )))
+        Err(crate::err!(InvalidOperation, "'{collection}' is a {name} collection and does not allow '{}' by row id; use the {name} commands",
+            kind.verb()))
     }
 }
 
@@ -150,7 +148,7 @@ mod tests {
 
     #[test]
     fn calls_by_row_id_keep_append_only_rows_and_ledgers() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old'), (2, 'old'), (3, 'old')",
@@ -187,7 +185,7 @@ mod tests {
 
     #[test]
     fn calls_by_row_id_still_change_other_tables() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE plain (id BIGINT, v TEXT)",
             "INSERT INTO plain (id, v) VALUES (1, 'old')",
@@ -203,7 +201,7 @@ mod tests {
 
     #[test]
     fn derived_fields_still_reach_an_append_only_table() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old')",
@@ -212,7 +210,7 @@ mod tests {
         }
         let id = rows(&runtime, "entries", "v")[0].0;
         let changed = runtime.patch_derived_fields(PatchEntityInput {
-            collection: "entries".to_string(),
+            collection: "entries".into(),
             id: EntityId::new(id),
             payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect(""),
             operations: Vec::new(),

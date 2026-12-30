@@ -136,9 +136,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
         let rank = self.compute_exact_head_rank(&descriptor, req.entity_id)?;
         let columns = vec!["rank".to_string()];
         let rows = match rank {
@@ -159,9 +157,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
         let (head_columns, entries) = self.compute_ranked_head_entries(&descriptor)?;
 
         let mut columns = Vec::with_capacity(head_columns.len() + 1);
@@ -251,9 +247,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
 
         let approx = self.compute_approx_rank(&descriptor, req.entity_id)?;
         let columns = vec![

@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn individual_ttl_sweep_is_bounded_without_policy_call() {
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_rows (id INTEGER)");
         for id in 0..5 {
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn background_sweeper_expires_individual_ttl_without_policy_call() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE ttl_background (id INTEGER)");
         runtime.exec("INSERT INTO ttl_background (id) VALUES (1) WITH EXPIRES AT 1");
         let manager = runtime
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn expired_rows_are_invisible_on_the_primary_before_the_sweeper_deletes_them() {
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_primary_visibility (id INTEGER)");
         runtime.exec("INSERT INTO ttl_primary_visibility (id) VALUES (1) WITH EXPIRES AT 1");
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn grouped_aggregates_exclude_expired_rows_before_the_sweeper_deletes_them() {
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_grouped_visibility (bucket TEXT, id INTEGER)");
         runtime.exec("INSERT INTO ttl_grouped_visibility (bucket, id) VALUES ('live', 1)");
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn bounded_ttl_sweeps_allow_concurrent_reads_and_writes() {
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_concurrent (id INTEGER)");
         for id in 0..16 {

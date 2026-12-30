@@ -322,10 +322,10 @@ impl RedDBRuntime {
             let auth = self.inner.auth_store.read().clone();
             if let Some(auth) = auth.filter(|auth| auth.is_vault_backed()) {
                 auth.ensure_vault_secret_key_result()
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                let key = auth.vault_secret_key().ok_or_else(|| {
-                    RedDBError::Internal("the vault has no key for this setting".into())
-                })?;
+                    .map_err(RedDBError::internal)?;
+                let key = auth
+                    .vault_secret_key()
+                    .ok_or_else(|| RedDBError::internal("the vault has no key for this setting"))?;
                 let sealed = impl_dml_crypto::encrypt_secret_payload(&key, &bytes(secrets));
                 records.push((SEALED_SETTING, sealed));
             } else {
@@ -408,8 +408,7 @@ impl RedDBRuntime {
         name: &str,
         reset: &metrics_reset::Reset,
     ) -> RedDBResult<ChangeRecord> {
-        let metadata =
-            ::serde_json::to_value(reset).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let metadata = ::serde_json::to_value(reset).map_err(RedDBError::internal)?;
         Self::catalog_envelope(&self.access_record(METRICS_RESET, name, None, Some(metadata)))
     }
 
@@ -445,7 +444,7 @@ impl RedDBRuntime {
         ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
-        let delete = || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
+        let delete = || delete(&store).map_err(RedDBError::internal);
         if self.primary_replication().is_none() {
             return delete();
         }
@@ -561,8 +560,7 @@ impl RedDBRuntime {
             auth.invalidate_visible_collections_cache();
         }
         if hypertable {
-            db.persist_metadata()
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            db.persist_metadata().map_err(RedDBError::internal)?;
         }
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
@@ -604,8 +602,7 @@ impl RedDBRuntime {
         };
         let contract =
             contract.map(|contract| crate::physical::serialize_collection_contracts(&[contract]));
-        let definition = ::serde_json::to_value(definition)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let definition = ::serde_json::to_value(definition).map_err(RedDBError::internal)?;
         Ok(self.access_record(kind, name, contract, Some(definition)))
     }
 
@@ -710,9 +707,7 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
             return Ok(());
         }
     }
-    if db.options().read_only {
-        return Err(invalid_record());
-    }
+    crate::bail_if!(db.options().read_only, invalid_record());
     let _answers = runtime.as_ref().map(|r| r.forget_answers_after());
     match record.entity_kind.as_str() {
         kind if !KINDS.contains(&kind) => return Err(invalid_record()),
@@ -746,9 +741,10 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
             }
         },
         EMPTIED if metrics_reset::ambiguous_legacy_reset(db, name)? => {
-            return Err(RedDBError::InvalidOperation(format!(
+            crate::bail!(
+                InvalidOperation,
                 "legacy metrics reset for {name} lacks an authoritative generation"
-            )));
+            );
         }
         EMPTIED => match &runtime {
             Some(runtime) => {
@@ -877,7 +873,7 @@ pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()
 }
 
 fn invalid_record() -> RedDBError {
-    RedDBError::InvalidOperation("invalid replicated access rules".into())
+    RedDBError::invalid_op("invalid replicated access rules")
 }
 
 fn apply_vault(
@@ -898,10 +894,11 @@ fn apply_vault(
         None => sealed.write(pager).map_err(Into::into),
     }
     .map_err(|error| {
-        RedDBError::Internal(format!(
+        crate::err!(
+            Internal,
             "could not load the primary's users and rights: {error}. \
              Start this replica with the primary's vault certificate or passphrase"
-        ))
+        )
     })
 }
 
@@ -921,10 +918,9 @@ fn apply_setting(
             .secret_aes_key()
             .and_then(|key| impl_dml_crypto::decrypt_secret_payload(&key, bytes))
             .ok_or_else(|| {
-                RedDBError::Internal(
+                RedDBError::internal(
                     "could not read a setting of the primary. \
-                     Start this replica with the primary's vault certificate or passphrase"
-                        .into(),
+                     Start this replica with the primary's vault certificate or passphrase",
                 )
             })?,
     };
@@ -969,12 +965,12 @@ fn apply_definition(
         .clone()
         .and_then(|definition| ::serde_json::from_value(definition).ok())
         .ok_or_else(invalid_record)?;
-    if (record.entity_kind == METRICS_DEFINITION) != definition.metrics_generation.is_some()
-        || definition.metrics_generation == Some(0)
-        || (definition.metrics_generation.is_some() && definition.regular_view.is_some())
-    {
-        return Err(invalid_record());
-    }
+    crate::bail_if!(
+        (record.entity_kind == METRICS_DEFINITION) != definition.metrics_generation.is_some()
+            || definition.metrics_generation == Some(0)
+            || (definition.metrics_generation.is_some() && definition.regular_view.is_some()),
+        invalid_record()
+    );
     if let Some(change) = &definition.regular_view {
         return saved_views::follow(&db.store(), runtime, table, change);
     }
@@ -998,16 +994,14 @@ fn apply_definition(
         {
             let next = definition.metrics_generation.unwrap_or(0);
             let current = metrics_sums::generation(&store, table)?;
-            if current > next {
-                return Err(invalid_record());
-            }
+            crate::bail_if!(current > next, invalid_record());
             if let Some(existing) = db.collection_contract(table) {
-                if existing.declared_model != metrics.declared_model
-                    || current != next
-                    || existing.created_at_unix_ms != metrics.created_at_unix_ms
-                {
-                    return Err(invalid_record());
-                }
+                crate::bail_if!(
+                    existing.declared_model != metrics.declared_model
+                        || current != next
+                        || existing.created_at_unix_ms != metrics.created_at_unix_ms,
+                    invalid_record()
+                );
             } else {
                 metrics_sums::check_unused_targets(&store, metrics, next)?;
                 store.try_set_storage_metadata_value(
@@ -1025,7 +1019,7 @@ fn apply_definition(
             });
             if !same {
                 db.save_received_contract(contract.clone())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
         if let Some(ttl_ms) = definition.default_ttl_ms {
@@ -1058,8 +1052,7 @@ fn apply_definition(
                     .get_collection(table)
                     .is_none_or(|manager| manager.count() == 0);
                 db.hypertables().register(spec);
-                db.persist_metadata()
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                db.persist_metadata().map_err(RedDBError::internal)?;
             }
         }
         if let Some(view) = &definition.view {

@@ -226,14 +226,12 @@ impl ClusterRedWireClient {
             if let Some(replica) = self.target_redwire_read_replica_for(collection, shard_key) {
                 return Ok(replica);
             }
-            if !self.allow_primary_fallback {
-                return Err(ClientError::new(
+            crate::bail_if!(!self.allow_primary_fallback, ClientError::new(
                     ErrorCode::ReadOnly,
                     format!(
                         "no hot_mirror_replicas available for collection `{collection}` and allowPrimaryFallback=false"
                     ),
                 ));
-            }
         }
         self.target_redwire_owner_for(collection, shard_key)
             .ok_or_else(|| {
@@ -255,12 +253,13 @@ impl ClusterRedWireClient {
         commit_policy: Option<&str>,
     ) -> Result<SerdeValue> {
         let is_safe_read = sql_route(sql) == SqlRoute::Replica;
-        if self.read_only && !is_safe_read {
-            return Err(ClientError::new(
+        crate::bail_if!(
+            self.read_only && !is_safe_read,
+            ClientError::new(
                 ErrorCode::ReadOnly,
                 "read-only connection rejected mutating SQL statement",
-            ));
-        }
+            )
+        );
         let deadline = Instant::now() + self.failover_retry_budget;
         let mut target = self.target_for_query(collection, shard_key)?;
         let mut attempts = 0usize;
@@ -297,12 +296,13 @@ impl ClusterRedWireClient {
                         target = retry_addr;
                         continue;
                     }
-                    if Instant::now() >= deadline {
-                        return Err(ClientError::new(
+                    crate::bail_if!(
+                        Instant::now() >= deadline,
+                        ClientError::new(
                             ErrorCode::Protocol,
                             format!("RedWire MOVED retry exhausted (owner {})", moved.owner_addr),
-                        ));
-                    }
+                        )
+                    );
                     tokio::time::sleep(FAILOVER_RETRY_BACKOFF).await;
                     let _ = self.refresh_topology().await;
                     if let Ok(next) = self.target_for_query(collection, shard_key) {
@@ -334,9 +334,7 @@ impl ClusterRedWireClient {
                     }
                     if target == prev_target {
                         let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(err);
-                        }
+                        crate::bail_if!(remaining.is_zero(), err);
                         tokio::time::sleep(FAILOVER_RETRY_BACKOFF.min(remaining)).await;
                         let _ = self.refresh_topology().await;
                         if let Ok(next) = self.target_for_query(collection, shard_key) {
@@ -360,7 +358,7 @@ impl ClusterRedWireClient {
             host,
             port,
             auth: self.auth.clone(),
-            client_name: Some("reddb-cluster-redwire-client".to_string()),
+            client_name: Some("reddb-cluster-redwire-client".into()),
             read_only: self.read_only,
             #[cfg(feature = "redwire-tls")]
             tls: None,
@@ -535,7 +533,7 @@ mod tests {
                             recorded.fetch_add(1, Ordering::SeqCst);
                             if let Some(reason) = &moved_reason {
                                 let moved = reddb_wire::MovedRedirect {
-                                    collection: "orders".to_string(),
+                                    collection: "orders".into(),
                                     range_id: 1,
                                     slot: Some(5554),
                                     owner_addr: moved_owner.clone(),
@@ -575,20 +573,20 @@ mod tests {
             .write()
             .expect("")
             .apply_topology_ranges(vec![ClusterRangeRoute {
-                collection: "orders".to_string(),
+                collection: "orders".into(),
                 range_id: 1,
-                shard_key_mode: "hash".to_string(),
+                shard_key_mode: "hash".into(),
                 slot_start: 0,
                 slot_end: 16_384,
                 lower_bound: None,
                 upper_bound: None,
                 logical_partition_id: None,
-                owner_id: "n1".to_string(),
+                owner_id: "n1".into(),
                 owner_addr: owner1_addr,
                 hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
-                shard_column: "id".to_string(),
+                shard_column: "id".into(),
             }]);
 
         let err = client

@@ -100,10 +100,10 @@ fn document_any_projects_json_arrays_like_explicit_body_paths() {
             r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"tags":{tags}}})"#
         ));
     }
-    let rows = rt.exec(
+    let rows = rt.rows(
         "SELECT n, 'premium' = ANY(tags) AS direct_hit, 'premium' = ANY(body.tags) AS body_hit \
          FROM orders ORDER BY n",
-    ).result.records;
+    );
     assert_eq!(rows.len(), 4);
     for (row, expected) in rows.iter().zip([
         Value::Boolean(true),
@@ -127,12 +127,9 @@ fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
         rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
     }
     for (order, value) in [("1", 1), ("x", 2)] {
-        let rows = rt
-            .exec(&format!(
-                "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
-            ))
-            .result
-            .records;
+        let rows = rt.rows(&format!(
+            "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
+        ));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(value)));
     }
@@ -154,7 +151,7 @@ fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
         "SELECT x AS output_key, customer.name AS buyer, body.kind AS item_kind FROM orders ORDER BY buyer, x LIMIT 1",
         "SELECT x AS output_key, customer.name AS buyer, name AS plain FROM orders ORDER BY buyer, x LIMIT 1",
     ] {
-        let rows = rt.exec(sql).result.records;
+        let rows = rt.rows(sql);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)));
     }
@@ -167,14 +164,11 @@ fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
     rt.exec(
         r#"INSERT INTO doc_lots DOCUMENT VALUES ({"items":[{"sku":null},{"lots":[{"code":"A\"1"}]}]})"#,
     );
-    let rows = rt
-        .exec(
-            "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
+    let rows = rt.rows(
+        "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
              items[5].sku AS missing_sku FROM doc_lots \
              WHERE items[0].sku IS NULL AND body.items[5].sku IS NULL",
-        )
-        .result
-        .records;
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(text_field(&rows[0], "batch"), "A\"1");
     assert_eq!(rows[0].get("empty_sku"), Some(&Value::Null));
@@ -183,14 +177,11 @@ fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
 
 #[test]
 fn typed_sql_array_subscripts_remain_one_based() {
-    let rows = runtime()
-        .exec(
-            "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
+    let rows = runtime().rows(
+        "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
              (ARRAY[7,8]::integer[])[1] AS first_item, \
              (ARRAY[7,8]::integer[])[2] AS second_item",
-        )
-        .result
-        .records;
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("zero_idx"), Some(&Value::Null));
     assert_eq!(rows[0].get("first_item"), Some(&Value::Integer(7)));

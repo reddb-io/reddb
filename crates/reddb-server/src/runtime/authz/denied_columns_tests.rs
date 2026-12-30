@@ -31,7 +31,7 @@ fn attach(auth: &AuthStore, user: &str, statements: &[String]) {
 }
 
 fn runtime(binary: bool) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         &format!("SET CONFIG storage.binary_document_body = {binary}"),
         "CREATE DOCUMENT docs",

@@ -293,9 +293,8 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
             if guard.shutting_down && guard.pending.is_empty() {
                 return;
             }
-            let id = match guard.pending.pop_front() {
-                Some(id) => id,
-                None => continue,
+            let Some(id) = guard.pending.pop_front() else {
+                continue;
             };
             let mut snapshot = None;
             if let Some(job) = find_job_mut(&mut guard.jobs, id) {

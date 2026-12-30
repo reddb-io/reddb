@@ -87,9 +87,7 @@ async fn probe_port(target: &str, check: HealthCheck) -> Result<(), String> {
             .read_exact(&mut answer)
             .await
             .map_err(|e| format!("no startup answer: {e}"))?;
-        if answer != expected {
-            return Err("expected a gRPC health reply".into());
-        }
+        crate::bail_if!(answer != expected, "expected a gRPC health reply".into());
         return Ok(());
     }
     read_status(response).await
@@ -107,15 +105,14 @@ async fn read_status(mut response: impl AsyncRead + Unpin) -> Result<(), String>
         .read_exact(&mut start)
         .await
         .map_err(|e| format!("no HTTP status: {e}"))?;
-    if !matches!(&start[..9], b"HTTP/1.1 " | b"HTTP/1.0 ") || start[12] != b' ' {
-        return Err("invalid HTTP status".into());
-    }
-    if &start[9..12] != b"200" {
-        return Err(format!(
-            "HTTP status {}",
-            String::from_utf8_lossy(&start[9..12])
-        ));
-    }
+    crate::bail_if!(
+        !matches!(&start[..9], b"HTTP/1.1 " | b"HTTP/1.0 ") || start[12] != b' ',
+        "invalid HTTP status".into()
+    );
+    crate::bail_if!(
+        &start[9..12] != b"200",
+        format!("HTTP status {}", String::from_utf8_lossy(&start[9..12]))
+    );
     Ok(())
 }
 
@@ -268,7 +265,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
         let tasks = tokio::runtime::Runtime::new().unwrap();
@@ -317,7 +314,7 @@ mod tests {
             .expect("");
         assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let http = crate::server::RedDBServer::new(runtime.clone());
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);

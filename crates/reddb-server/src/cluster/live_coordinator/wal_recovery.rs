@@ -2629,7 +2629,7 @@ mod tests {
 
     #[test]
     fn promoted_owner_retains_new_writes_apart_from_the_predecessor_tail() {
-        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let records = [mirror_row(1, 1), mirror_row(2, 1)];
         let live = peer.encode_for_mirrors(&records, 1);
         assert_eq!(*live, encode_change_record_fragments(&records));
@@ -2644,7 +2644,7 @@ mod tests {
 
     #[test]
     fn delta_after_extracts_exact_contiguous_local_owner_batches_and_rejects_gaps() {
-        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let r1 = mirror_row(1, 1);
         let r2 = mirror_row(2, 1);
         let r3 = mirror_row(3, 1);
@@ -2668,7 +2668,7 @@ mod tests {
 
     #[test]
     fn promotion_reissues_only_proven_applied_prefix_from_the_previous_epoch() {
-        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let old = mirror_row(1, 1);
         let fresh = mirror_row(2, 2);
         peer.retain_applied_wal(std::slice::from_ref(&old));
@@ -3025,7 +3025,7 @@ mod tests {
 
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         runtime.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(runtime.clone());
@@ -3133,7 +3133,7 @@ mod tests {
         }
         req.wal.truncate(8);
         assert!(decode_suffix(&req).is_none());
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         let image = |rows: &[ChangeRecord]| digests(&rt, rows, &BTreeSet::new()).unwrap().0;
         assert_eq!(
             image(&[a.clone(), b.clone()]),
@@ -3168,7 +3168,7 @@ mod tests {
 
     #[test]
     fn wal_digest_matches_omitted_and_empty_metadata_but_preserves_fields() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         let digest = |metadata| {
             let mut row = mirror_row(1, 1);
             row.metadata = metadata;
@@ -4123,7 +4123,7 @@ mod tests {
     fn sibling_tail_fetch_already_equal_is_zero_op_fast_path() {
         use crate::replication::logical::range_position_hash;
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let rec42 = mirror_row(42, 2).with_term(5);
         let hash_42 = range_position_hash(&rec42);
@@ -4180,7 +4180,7 @@ mod tests {
 
     #[test]
     fn sibling_tail_fetch_donor_gap_or_truncated_wal_fails_closed_without_corrupting_candidate() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let epoch = 1u64;
         let term = 1u64;
@@ -4268,7 +4268,7 @@ mod tests {
     fn sibling_tail_fetch_term_regression_and_checksum_corruption_fail_closed() {
         use crate::replication::logical::range_position_hash;
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let epoch = 2u64;
         let rec41 = mirror_row(41, epoch).with_term(3);

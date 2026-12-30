@@ -421,14 +421,11 @@ impl RedDBServer {
                 )
             }
         };
-        let new_version = match parsed.get("new_version").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => {
-                return json_error(
-                    400,
-                    "field `new_version` is required and must be a non-negative integer",
-                )
-            }
+        let Some(new_version) = parsed.get("new_version").and_then(|v| v.as_u64()) else {
+            return json_error(
+                400,
+                "field `new_version` is required and must be a non-negative integer",
+            );
         };
         if let Some(ev) = parsed.get("expected_version") {
             if ev.as_u64().is_none() {
@@ -1073,15 +1070,15 @@ mod tests {
         let mut options = crate::server::ServerOptions::default();
         options.transport_readiness = crate::service_cli::TransportReadiness {
             active: vec![crate::service_cli::TransportListenerState {
-                transport: "http".to_string(),
-                bind_addr: "127.0.0.1:5055".to_string(),
+                transport: "http".into(),
+                bind_addr: "127.0.0.1:5055".into(),
                 explicit: false,
             }],
             failed: vec![crate::service_cli::TransportListenerFailure {
-                transport: "grpc".to_string(),
-                bind_addr: "127.0.0.1:50051".to_string(),
+                transport: "grpc".into(),
+                bind_addr: "127.0.0.1:50051".into(),
                 explicit: true,
-                reason: "address in use".to_string(),
+                reason: "address in use".into(),
             }],
         };
         let server = RedDBServer::with_options(runtime, options);
@@ -1429,8 +1426,8 @@ mod tests {
 
         let server = test_server();
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/cache/compare-and-set".to_string(),
+            method: "POST".into(),
+            path: "/admin/cache/compare-and-set".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: cas_body("ns", "k", b"v", 1),
@@ -1464,8 +1461,8 @@ mod tests {
             "Bearer wrong-token".to_string(),
         );
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/cache/compare-and-set".to_string(),
+            method: "POST".into(),
+            path: "/admin/cache/compare-and-set".into(),
             query: std::collections::BTreeMap::new(),
             headers,
             body: cas_body("ns", "k", b"v", 1),
@@ -1528,8 +1525,8 @@ mod tests {
 
         let server = test_server();
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/sweep".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/sweep".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: br#"{"limit_entries":1}"#.to_vec(),
@@ -1537,8 +1534,8 @@ mod tests {
         let resp = server.route(req);
         assert_eq!(resp.status, 401);
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/flush_namespace".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/flush_namespace".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: br#"{"namespace":"x"}"#.to_vec(),
@@ -1551,8 +1548,8 @@ mod tests {
             "Bearer test-token-148".to_string(),
         );
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/flush_namespace".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/flush_namespace".into(),
             query: std::collections::BTreeMap::new(),
             headers,
             body: br#"{"namespace":"ok"}"#.to_vec(),

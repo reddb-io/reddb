@@ -71,9 +71,10 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
     let mut bytes = vec![0u8; length];
     file.read_exact(&mut bytes)?;
     let header_len = reddb_file::WAL_FILE_HEADER_BYTES;
-    if bytes.len() < header_len {
-        return Err(io::Error::other("WAL prefix is shorter than its header"));
-    }
+    crate::bail_if!(
+        bytes.len() < header_len,
+        io::Error::other("WAL prefix is shorter than its header")
+    );
     let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
     header.copy_from_slice(&bytes[..header_len]);
     let version = reddb_file::decode_wal_file_header(&header)?.version;
@@ -94,11 +95,9 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
             break;
         };
         let frame_end = position + cursor.position() as usize;
-        if matches!(record, WalRecord::PageOwnership { .. }) {
-            return Err(io::Error::other(
+        crate::bail_if!(matches!(record, WalRecord::PageOwnership { .. }), io::Error::other(
                 "WAL holds an in-flight page ownership epoch; retry the generation after the next checkpoint",
             ));
-        }
         if super::wal_archive_tap::archived_record(&record) {
             output.write_all(&bytes[position..frame_end])?;
         }
@@ -1980,12 +1979,13 @@ impl StoreCommitCoordinator {
             }
             bytes.extend_from_slice(chunk);
         })?;
-        if !present {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            !present,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint WAL reference changed during projection",
-            ));
-        }
+            )
+        );
         Ok(bytes)
     }
 
@@ -2025,26 +2025,28 @@ impl StoreCommitCoordinator {
             visit(chunk);
             remaining -= length;
         }
-        if checksum.finalize() != reference.checksum {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            checksum.finalize() != reference.checksum,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+            )
+        );
         Ok(true)
     }
 
     pub(crate) fn append_single_record(&self, record: WalRecord) -> io::Result<()> {
         self.check_write_error()?;
-        if matches!(
-            record,
-            WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
-        ) {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            matches!(
+                record,
+                WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
+            ),
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "page ownership requires a durable append",
-            ));
-        }
+            )
+        );
         let lane = self.primary();
         let _epoch = lane.queue.epoch.read();
         if matches!(record, WalRecord::ProbabilisticDelta { .. }) {
@@ -2322,11 +2324,10 @@ impl StoreCommitCoordinator {
             .get(lane_id)
             .ok_or_else(|| io::Error::other(format!("invalid WAL lane {lane_id}")))?;
         let _epoch = lane.queue.epoch.write();
-        if lane.queue.has_pending() {
-            return Err(io::Error::other(
-                "WAL append raced incomplete-tail recovery",
-            ));
-        }
+        crate::bail_if!(
+            lane.queue.has_pending(),
+            io::Error::other("WAL append raced incomplete-tail recovery",)
+        );
         let mut wal = lane.wal.lock();
         if lane_id == 0 {
             self.wal_generation.fetch_add(1, Ordering::AcqRel);
@@ -2409,20 +2410,20 @@ impl StoreCommitCoordinator {
             _epochs.push(lane.queue.epoch.write());
         }
         self.check_write_error()?;
-        if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
-            return Err(io::Error::other(
-                "checkpoint belongs to a previous WAL generation",
-            ));
-        }
+        crate::bail_if!(
+            self.wal_generation.load(Ordering::Acquire) != boundary.generation,
+            io::Error::other("checkpoint belongs to a previous WAL generation",)
+        );
         let mut synced_ends = [0u64; reddb_file::MAX_WAL_LANES];
         for (idx, lane) in self.lanes.iter().enumerate() {
             let mut wal = lane.wal.lock();
             let wave = lane.queue.drain_ping_pong();
             let had_wave = !wave.is_empty();
             if had_wave {
-                if wave.start_lsn != wal.current_lsn() {
-                    return Err(io::Error::other("WAL queue offset differs from writer"));
-                }
+                crate::bail_if!(
+                    wave.start_lsn != wal.current_lsn(),
+                    io::Error::other("WAL queue offset differs from writer")
+                );
                 if let Err(error) = wal.append_bytes(&wave.bytes) {
                     wal.refuse_writes(&error);
                     return Err(error);
@@ -2462,11 +2463,10 @@ impl StoreCommitCoordinator {
             self.ownership_wal_state
                 .store(if protected { 2 } else { 1 }, Ordering::Release);
         }
-        if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
-            return Err(io::Error::other(
-                "cannot truncate WAL while page ownership records require recovery",
-            ));
-        }
+        crate::bail_if!(
+            self.ownership_wal_state.load(Ordering::Acquire) == 2,
+            io::Error::other("cannot truncate WAL while page ownership records require recovery",)
+        );
         if self.runtime_wal_state.load(Ordering::Acquire) == 0 {
             let mut protected = false;
             for item in WalReader::open(&self.wal_path)?.iter() {
@@ -2798,11 +2798,10 @@ impl StoreCommitCoordinator {
         let header = pager
             .header()
             .map_err(|error| io::Error::other(error.to_string()))?;
-        if header.version < reddb_file::file_format::PAGE_OWNERSHIP_FILE_VERSION {
-            return Err(io::Error::other(
-                "page ownership journal requires recovery with a fenced file version",
-            ));
-        }
+        crate::bail_if!(
+            header.version < reddb_file::file_format::PAGE_OWNERSHIP_FILE_VERSION,
+            io::Error::other("page ownership journal requires recovery with a fenced file version",)
+        );
         let pending = pending_epoch(journal).map_err(|error| {
             io::Error::other(format!("page ownership journal requires recovery: {error}"))
         })?;
@@ -2822,14 +2821,12 @@ impl StoreCommitCoordinator {
                 reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE,
                 header.page_count,
             )?;
-            if retained_pages
-                .iter()
-                .any(|page| plan.release.binary_search(page).is_ok())
-            {
-                return Err(io::Error::other(
-                    "ownership recovery would release a catalog-retained page",
-                ));
-            }
+            crate::bail_if!(
+                retained_pages
+                    .iter()
+                    .any(|page| plan.release.binary_search(page).is_ok()),
+                io::Error::other("ownership recovery would release a catalog-retained page",)
+            );
             plan.preserve.extend(retained_pages);
             plan.preserve.sort_unstable();
             plan.preserve.dedup();
@@ -2885,12 +2882,12 @@ impl StoreCommitCoordinator {
         store: &UnifiedStore,
         epoch: u64,
     ) -> io::Result<()> {
-        if store.ownership_active_epoch.load(Ordering::Acquire) != 0
-            || epoch <= store.ownership_catalog_epoch.load(Ordering::Acquire)
-            || epoch <= self.ownership_last_epoch.load(Ordering::Acquire)
-        {
-            return Err(io::Error::other("invalid page ownership epoch"));
-        }
+        crate::bail_if!(
+            store.ownership_active_epoch.load(Ordering::Acquire) != 0
+                || epoch <= store.ownership_catalog_epoch.load(Ordering::Acquire)
+                || epoch <= self.ownership_last_epoch.load(Ordering::Acquire),
+            io::Error::other("invalid page ownership epoch")
+        );
         let pager = store
             .pager
             .as_ref()
@@ -2945,12 +2942,14 @@ impl StoreCommitCoordinator {
         epoch: u64,
         validate_for_truncation: bool,
     ) -> io::Result<()> {
-        if epoch == 0 || store.ownership_active_epoch.load(Ordering::Acquire) != epoch {
-            return Err(io::Error::other("page ownership epoch is not active"));
-        }
-        if store.ownership_catalog_epoch.load(Ordering::Acquire) != epoch {
-            return Err(io::Error::other("page ownership epoch is not published"));
-        }
+        crate::bail_if!(
+            epoch == 0 || store.ownership_active_epoch.load(Ordering::Acquire) != epoch,
+            io::Error::other("page ownership epoch is not active")
+        );
+        crate::bail_if!(
+            store.ownership_catalog_epoch.load(Ordering::Acquire) != epoch,
+            io::Error::other("page ownership epoch is not published")
+        );
         let pager = store
             .pager
             .as_ref()
@@ -4101,11 +4100,10 @@ impl StoreCommitCoordinator {
                         }
                     }
 
-                    if state.shutdown {
-                        return Err(io::Error::other(
-                            "WAL coordinator shut down before commit became durable",
-                        ));
-                    }
+                    crate::bail_if!(
+                        state.shutdown,
+                        io::Error::other("WAL coordinator shut down before commit became durable",)
+                    );
                     let uncovered = target_lsn > state.flushing_target_lsn;
                     if direct_leader_eligible && uncovered && state.handoff_waiters == 0 {
                         state.handoff_waiters = state.handoff_waiters.saturating_add(1);

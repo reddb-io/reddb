@@ -86,13 +86,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_alter_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(ParseError::expected(
-                vec!["SET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")?,
+            ParseError::expected(vec!["SET"], self.peek(), self.position(),)
+        );
 
         let mut alter = AlterQueueQuery {
             name,
@@ -143,12 +140,13 @@ impl<'a> Parser<'a> {
         match self.peek().clone() {
             Token::Integer(n) => {
                 self.advance()?;
-                if n < 0 {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    n < 0,
+                    ParseError::new(
                         format!("QUEUE GROUP SEEK {label} must be non-negative"),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 Ok(n as u64)
             }
             Token::String(s) => {
@@ -390,13 +388,10 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                if !self.consume_ident_ci("CONSUMER")? {
-                    return Err(ParseError::expected(
-                        vec!["CONSUMER"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("CONSUMER")?,
+                    ParseError::expected(vec!["CONSUMER"], self.peek(), self.position(),)
+                );
                 let consumer = self.expect_ident()?;
                 let count = if self.consume(&Token::Count)? {
                     self.parse_integer()? as usize
@@ -427,21 +422,15 @@ impl<'a> Parser<'a> {
                 let queue = self.parse_collection_name()?;
                 self.expect(Token::Group)?;
                 let group = self.expect_ident()?;
-                if !self.consume_ident_ci("CONSUMER")? {
-                    return Err(ParseError::expected(
-                        vec!["CONSUMER"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("CONSUMER")?,
+                    ParseError::expected(vec!["CONSUMER"], self.peek(), self.position(),)
+                );
                 let consumer = self.expect_ident()?;
-                if !self.consume_ident_ci("MIN_IDLE")? {
-                    return Err(ParseError::expected(
-                        vec!["MIN_IDLE"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("MIN_IDLE")?,
+                    ParseError::expected(vec!["MIN_IDLE"], self.peek(), self.position(),)
+                );
                 let min_idle_ms = self.parse_integer()?.max(0) as u64;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Claim {
                     queue,
@@ -459,12 +448,13 @@ impl<'a> Parser<'a> {
                     self.expect(Token::LParen)?;
                     let mut message_ids = vec![self.parse_string()?];
                     while self.consume(&Token::Comma)? {
-                        if message_ids.len() >= 256 {
-                            return Err(ParseError::new(
+                        crate::bail_if!(
+                            message_ids.len() >= 256,
+                            ParseError::new(
                                 "QUEUE ACK BATCH supports at most 256 messages".to_string(),
                                 self.position(),
-                            ));
-                        }
+                            )
+                        );
                         message_ids.push(self.parse_string()?);
                     }
                     self.expect(Token::RParen)?;
@@ -487,21 +477,19 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
                 self.expect(Token::With)?;
-                if !self.consume_ident_ci("delivery_id")? {
-                    return Err(ParseError::expected(
-                        vec!["delivery_id"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("delivery_id")?,
+                    ParseError::expected(vec!["delivery_id"], self.peek(), self.position(),)
+                );
                 self.expect(Token::Eq)?;
                 let delivery_id = self.parse_string()?;
-                if delivery_id.is_empty() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    delivery_id.is_empty(),
+                    ParseError::new(
                         "QUEUE EXTEND delivery_id must be non-empty".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 Ok(QueryExpr::QueueCommand(QueueCommand::Extend {
                     queue,
                     delivery_id,
@@ -547,27 +535,23 @@ impl<'a> Parser<'a> {
         let mut delay_ms: Option<u64> = None;
         while self.consume(&Token::With)? {
             if self.consume_ident_ci("delivery_id")? {
-                if delivery_id.is_some() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    delivery_id.is_some(),
+                    ParseError::new(
                         "duplicate WITH delivery_id clause".to_string(),
                         self.position(),
-                    ));
-                }
-                if !self.consume(&Token::Eq)? {
-                    return Err(ParseError::expected(
-                        vec!["="],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                    )
+                );
+                crate::bail_if!(
+                    !self.consume(&Token::Eq)?,
+                    ParseError::expected(vec!["="], self.peek(), self.position(),)
+                );
                 delivery_id = Some(self.parse_string()?);
             } else if allow_delay && self.consume_ident_ci("DELAY")? {
-                if delay_ms.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate WITH DELAY clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    delay_ms.is_some(),
+                    ParseError::new("duplicate WITH DELAY clause".to_string(), self.position(),)
+                );
                 let value = self.parse_float()?;
                 let unit = self.parse_queue_duration_unit()?;
                 delay_ms = Some((value * unit).max(0.0) as u64);
@@ -606,73 +590,69 @@ impl<'a> Parser<'a> {
         let mut dedup_key: Option<String> = None;
         loop {
             if self.consume(&Token::Priority)? {
-                if priority.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate PRIORITY clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    priority.is_some(),
+                    ParseError::new("duplicate PRIORITY clause".to_string(), self.position(),)
+                );
                 priority = Some(self.parse_integer()? as i32);
             } else if self.consume(&Token::Key)? {
-                if key.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate KEY clause".to_string(),
-                        self.position(),
-                    ));
-                }
-                if available.is_some() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    key.is_some(),
+                    ParseError::new("duplicate KEY clause".to_string(), self.position(),)
+                );
+                crate::bail_if!(
+                    available.is_some(),
+                    ParseError::new(
                         "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 key = Some(self.parse_string()?);
             } else if self.consume_ident_ci("DEDUP")? {
-                if dedup_key.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate DEDUP clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    dedup_key.is_some(),
+                    ParseError::new("duplicate DEDUP clause".to_string(), self.position(),)
+                );
                 dedup_key = Some(self.parse_string()?);
             } else if self.peek_ident_ci("DELAY") {
                 self.advance()?;
-                if available.is_some() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    available.is_some(),
+                    ParseError::new(
                         "QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT".to_string(),
                         self.position(),
-                    ));
-                }
-                if key.is_some() {
-                    return Err(ParseError::new(
+                    )
+                );
+                crate::bail_if!(
+                    key.is_some(),
+                    ParseError::new(
                         "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let value = self.parse_float()?;
                 let unit = self.parse_queue_duration_unit()?;
                 available = Some(QueueAvailability::DelayMs((value * unit).max(0.0) as u64));
             } else if self.peek_ident_ci("AVAILABLE") {
                 self.advance()?;
-                if !self.consume_ident_ci("AT")? {
-                    return Err(ParseError::expected(
-                        vec!["AT"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if available.is_some() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    !self.consume_ident_ci("AT")?,
+                    ParseError::expected(vec!["AT"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    available.is_some(),
+                    ParseError::new(
                         "QUEUE PUSH accepts at most one of DELAY / AVAILABLE AT".to_string(),
                         self.position(),
-                    ));
-                }
-                if key.is_some() {
-                    return Err(ParseError::new(
+                    )
+                );
+                crate::bail_if!(
+                    key.is_some(),
+                    ParseError::new(
                         "QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let unix_ms = self.parse_integer()?.max(0) as u64;
                 available = Some(QueueAvailability::AtUnixMs(unix_ms));
             } else {
@@ -689,31 +669,34 @@ impl<'a> Parser<'a> {
         allow_priority: bool,
     ) -> Result<QueryExpr, ParseError> {
         self.expect(Token::LParen)?;
-        if matches!(self.peek(), Token::RParen) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            matches!(self.peek(), Token::RParen),
+            ParseError::new(
                 "QUEUE PUSH BATCH requires at least 1 message".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let mut values = vec![self.parse_value()?];
         while self.consume(&Token::Comma)? {
-            if values.len() >= 256 {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                values.len() >= 256,
+                ParseError::new(
                     "QUEUE PUSH BATCH supports at most 256 messages".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             values.push(self.parse_value()?);
         }
         self.expect(Token::RParen)?;
         let (priority, key, available, dedup_key) = self.parse_push_tail_clauses()?;
-        if dedup_key.is_some() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            dedup_key.is_some(),
+            ParseError::new(
                 "QUEUE PUSH BATCH does not support a single DEDUP key across multiple messages"
                     .to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(QueryExpr::QueueCommand(QueueCommand::PushBatch {
             queue,
             values,
@@ -735,12 +718,13 @@ impl<'a> Parser<'a> {
     }
 
     fn reject_wait_clause(&mut self, command: &'static str) -> Result<(), ParseError> {
-        if self.peek_ident_ci("WAIT") {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            self.peek_ident_ci("WAIT"),
+            ParseError::new(
                 format!("QUEUE {command} does not support WAIT; use QUEUE READ … WAIT <duration>"),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(())
     }
 

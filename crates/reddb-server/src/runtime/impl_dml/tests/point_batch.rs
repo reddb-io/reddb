@@ -26,13 +26,11 @@ fn primary(root: &Path) -> RedDBRuntime {
 
 fn seed(root: &Path) -> RedDBRuntime {
     let rt = primary(root);
-    rt.execute_query(CREATE).unwrap();
+    rt.exec(CREATE);
     rt.checkpoint().unwrap();
     let cursor = rt.primary_replication().unwrap().current_logical_lsn();
     std::fs::write(root.join("cursor"), cursor.to_string()).unwrap();
-    let result = rt.execute_query(
-        "INSERT INTO k_points (metric, value, timestamp) VALUES ('prior', 1.5, 1798259355313954000)"
-    ).unwrap();
+    let result = rt.exec("INSERT INTO k_points (metric, value, timestamp) VALUES ('prior', 1.5, 1798259355313954000)");
     assert_eq!(result.affected_rows, 1);
     rt
 }
@@ -57,7 +55,7 @@ fn shutdown(rt: &RedDBRuntime) {
 fn check_recovery(root: &Path, visible: String, expected: &str) {
     let reopened = primary(root);
     let recovered = metrics(&reopened);
-    let replica = RedDBRuntime::in_memory().unwrap();
+    let replica = RedDBRuntime::mem();
     replica.exec(CREATE);
     let sender = reopened.primary_replication().unwrap();
     sender.sync_durable_projections().unwrap();
@@ -83,7 +81,7 @@ fn check_recovery(root: &Path, visible: String, expected: &str) {
 fn b1245_acknowledged_batch_survives_shutdown_and_replay() {
     let dir = tempfile::tempdir().unwrap();
     let rt = seed(dir.path());
-    assert_eq!(rt.execute_query(BATCH).unwrap().affected_rows, 3);
+    assert_eq!(rt.exec(BATCH).affected_rows, 3);
     let visible = metrics(&rt);
     shutdown(&rt);
     drop(rt);
@@ -95,9 +93,7 @@ fn b1245_bad_third_point_leaves_no_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let rt = seed(dir.path());
     pause_insert_batch(2, || {});
-    let error = rt
-        .execute_query(&BATCH.replace("'c', 1.5", "'c', 'bad'"))
-        .unwrap_err();
+    let error = rt.exec_err(&BATCH.replace("'c', 1.5", "'c', 'bad'"));
     assert!(error.to_string().contains("metric 'c'"));
     INSERT_PAUSE.with(|slot| assert!(slot.take().is_none()));
     let visible = metrics(&rt);
@@ -123,7 +119,7 @@ fn b1245_shutdown_between_points_leaves_no_prefix() {
                 let _ = stopped.recv_timeout(Duration::from_secs(60));
                 std::process::exit(76);
             });
-            writer.execute_query(BATCH).unwrap();
+            writer.exec(BATCH);
         });
         ready.recv_timeout(Duration::from_secs(30)).unwrap();
         set_current_connection_id(124_502);
@@ -155,32 +151,26 @@ fn b1245_shutdown_between_points_leaves_no_prefix() {
 fn b1245_failed_batch_keeps_the_series_limit() {
     let dir = tempfile::tempdir().unwrap();
     let rt = primary(dir.path());
-    rt.execute_query(CREATE).unwrap();
-    rt.execute_query("SET CONFIG storage.time_series.max_series_per_collection = 2")
-        .unwrap();
+    rt.exec(CREATE);
+    rt.exec("SET CONFIG storage.time_series.max_series_per_collection = 2");
     let two = r#"INSERT INTO k_points (metric, value, tags, timestamp) VALUES
         ('load', 1, {"host":"a"}, 1000), ('load', 2, {"host":"b"}, 2000)"#;
     let bad = format!(r#"{two}, ('load', 'bad', {{"host":"c"}}, 3000)"#);
-    assert!(rt
-        .execute_query(&bad)
-        .unwrap_err()
-        .to_string()
-        .contains("must be a number"));
+    assert!(rt.exec_err(&bad).to_string().contains("must be a number"));
     assert_eq!(metrics(&rt), "");
     let third = r#"INSERT INTO k_points (metric, value, tags, timestamp)
         VALUES ('load', 3, {"host":"c"}, 3000)"#;
     let check_limit = |rt: &RedDBRuntime| {
-        let error = rt.execute_query(third).unwrap_err();
+        let error = rt.exec_err(third);
         assert!(error.to_string().contains("ceiling of 2"));
     };
     check_limit(&rt);
     shutdown(&rt);
     drop(rt);
     let rt = primary(dir.path());
-    rt.execute_query("SET CONFIG storage.time_series.collections.k_points.max_series = 2")
-        .unwrap();
+    rt.exec("SET CONFIG storage.time_series.collections.k_points.max_series = 2");
     assert_eq!(metrics(&rt), "");
     check_limit(&rt);
-    assert_eq!(rt.execute_query(two).unwrap().affected_rows, 2);
+    assert_eq!(rt.exec(two).affected_rows, 2);
     assert_eq!(metrics(&rt), "load,load");
 }

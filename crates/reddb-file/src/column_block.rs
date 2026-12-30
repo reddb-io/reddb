@@ -219,25 +219,29 @@ pub fn peek_column_block_version(bytes: &[u8]) -> Option<u16> {
 pub fn decode_column_block_frame(
     bytes: &[u8],
 ) -> Result<ColumnBlockFrame<'_>, ColumnBlockFrameError> {
-    if bytes.len() < COLUMN_BLOCK_HEADER_LEN + COLUMN_BLOCK_FOOTER_LEN {
-        return Err(ColumnBlockFrameError::Truncated);
-    }
+    crate::bail_if!(
+        bytes.len() < COLUMN_BLOCK_HEADER_LEN + COLUMN_BLOCK_FOOTER_LEN,
+        ColumnBlockFrameError::Truncated
+    );
     let magic: [u8; 4] = bytes[0..4].try_into().expect("header length checked");
-    if magic != COLUMN_BLOCK_MAGIC {
-        return Err(ColumnBlockFrameError::BadMagic(magic));
-    }
+    crate::bail_if!(
+        magic != COLUMN_BLOCK_MAGIC,
+        ColumnBlockFrameError::BadMagic(magic)
+    );
     let version = u16::from_le_bytes(bytes[4..6].try_into().expect("version length checked"));
-    if version != COLUMN_BLOCK_VERSION_V1 {
-        return Err(ColumnBlockFrameError::UnsupportedVersion(version));
-    }
+    crate::bail_if!(
+        version != COLUMN_BLOCK_VERSION_V1,
+        ColumnBlockFrameError::UnsupportedVersion(version)
+    );
 
     let footer_start = bytes.len() - COLUMN_BLOCK_FOOTER_LEN;
     let tail_magic: [u8; 4] = bytes[bytes.len() - 4..]
         .try_into()
         .expect("footer length checked");
-    if tail_magic != COLUMN_BLOCK_MAGIC {
-        return Err(ColumnBlockFrameError::BadTailMagic(tail_magic));
-    }
+    crate::bail_if!(
+        tail_magic != COLUMN_BLOCK_MAGIC,
+        ColumnBlockFrameError::BadTailMagic(tail_magic)
+    );
     let dir_off = u64::from_le_bytes(
         bytes[footer_start..footer_start + 8]
             .try_into()
@@ -254,12 +258,13 @@ pub fn decode_column_block_frame(
             .expect("footer length checked"),
     );
     let actual_crc = column_block_crc32(&bytes[..footer_start]);
-    if actual_crc != stored_crc {
-        return Err(ColumnBlockFrameError::ChecksumMismatch {
+    crate::bail_if!(
+        actual_crc != stored_crc,
+        ColumnBlockFrameError::ChecksumMismatch {
             expected: stored_crc,
             actual: actual_crc,
-        });
-    }
+        }
+    );
 
     let chunk_id = u64::from_le_bytes(bytes[8..16].try_into().expect("header length checked"));
     let schema_ref = u64::from_le_bytes(bytes[16..24].try_into().expect("header length checked"));
@@ -269,12 +274,12 @@ pub fn decode_column_block_frame(
     let min_ts_ns = u64::from_le_bytes(bytes[36..44].try_into().expect("header length checked"));
     let max_ts_ns = u64::from_le_bytes(bytes[44..52].try_into().expect("header length checked"));
 
-    if dir_off != COLUMN_BLOCK_HEADER_LEN
-        || dir_len != column_count * COLUMN_BLOCK_DIR_ENTRY_LEN
-        || dir_off + dir_len > footer_start
-    {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(
+        dir_off != COLUMN_BLOCK_HEADER_LEN
+            || dir_len != column_count * COLUMN_BLOCK_DIR_ENTRY_LEN
+            || dir_off + dir_len > footer_start,
+        ColumnBlockFrameError::BadDirectory
+    );
 
     let mut columns = Vec::with_capacity(column_count);
     for i in 0..column_count {
@@ -362,9 +367,10 @@ fn checked_region_end(
     let end = offset
         .checked_add(len)
         .ok_or(ColumnBlockFrameError::BadDirectory)?;
-    if offset < dir_off + dir_len || end > footer_start {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(
+        offset < dir_off + dir_len || end > footer_start,
+        ColumnBlockFrameError::BadDirectory
+    );
     Ok(end)
 }
 
@@ -384,9 +390,7 @@ pub fn encode_column_block_granule_index_blob(index: &ColumnBlockGranuleIndex) -
 pub fn decode_column_block_granule_index_view(
     bytes: &[u8],
 ) -> Result<ColumnBlockGranuleIndexView<'_>, ColumnBlockFrameError> {
-    if bytes.len() < 12 {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(bytes.len() < 12, ColumnBlockFrameError::BadDirectory);
     let granule_size =
         u32::from_le_bytes(bytes[0..4].try_into().expect("index header length checked"));
     let value_width =
@@ -397,9 +401,7 @@ pub fn decode_column_block_granule_index_view(
             .expect("index header length checked"),
     ) as usize;
     let w = value_width as usize;
-    if w == 0 {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(w == 0, ColumnBlockFrameError::BadDirectory);
     let entry_width = w
         .checked_mul(2)
         .ok_or(ColumnBlockFrameError::BadDirectory)?;
@@ -410,9 +412,7 @@ pub fn decode_column_block_granule_index_view(
                 .ok_or(ColumnBlockFrameError::BadDirectory)?,
         )
         .ok_or(ColumnBlockFrameError::BadDirectory)?;
-    if bytes.len() < need {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(bytes.len() < need, ColumnBlockFrameError::BadDirectory);
     Ok(ColumnBlockGranuleIndexView {
         granule_size,
         value_width,
@@ -451,22 +451,19 @@ pub fn encode_column_block_granule_bloom_blob(granule_size: u32, blooms: &[&[u8]
 pub fn decode_column_block_granule_bloom_blob(
     bytes: &[u8],
 ) -> Result<ColumnBlockGranuleBloom<'_>, ColumnBlockFrameError> {
-    if bytes.len() < 8 {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(bytes.len() < 8, ColumnBlockFrameError::BadDirectory);
     let granule_size =
         u32::from_le_bytes(bytes[0..4].try_into().expect("bloom header length checked"));
     let count =
         u32::from_le_bytes(bytes[4..8].try_into().expect("bloom header length checked")) as usize;
-    if count > (bytes.len() - 8) / 4 {
-        return Err(ColumnBlockFrameError::BadDirectory);
-    }
+    crate::bail_if!(
+        count > (bytes.len() - 8) / 4,
+        ColumnBlockFrameError::BadDirectory
+    );
     let mut blooms = Vec::with_capacity(count);
     let mut cur = 8;
     for _ in 0..count {
-        if cur + 4 > bytes.len() {
-            return Err(ColumnBlockFrameError::BadDirectory);
-        }
+        crate::bail_if!(cur + 4 > bytes.len(), ColumnBlockFrameError::BadDirectory);
         let num_blocks = u32::from_le_bytes(
             bytes[cur..cur + 4]
                 .try_into()
@@ -482,9 +479,7 @@ pub fn decode_column_block_granule_bloom_blob(
         let end = cur
             .checked_add(bloom_len)
             .ok_or(ColumnBlockFrameError::BadDirectory)?;
-        if end > bytes.len() {
-            return Err(ColumnBlockFrameError::BadDirectory);
-        }
+        crate::bail_if!(end > bytes.len(), ColumnBlockFrameError::BadDirectory);
         blooms.push(&bytes[cur..end]);
         cur = end;
     }

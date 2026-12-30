@@ -3334,7 +3334,7 @@ mod tenant_scope_tests {
     use std::sync::Arc;
 
     fn server_with_key(tenant: Option<&str>, username: &str, role: Role) -> (RedDBServer, String) {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3470,7 +3470,7 @@ mod tenant_scope_tests {
     fn server_with_metrics_and_auth(
         enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
     ) -> (RedDBServer, Arc<AuthStore>, String) {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE METRICS m RETENTION 7 d");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,

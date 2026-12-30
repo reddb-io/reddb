@@ -146,27 +146,23 @@ impl FailoverProfile {
     }
 
     pub fn validate(self) -> Result<Self, String> {
-        if self.lease_window_ms == 0 {
-            return Err("failover profile lease_window_ms must be positive".to_string());
-        }
-        if self.member_health_score_threshold > 100 {
-            return Err(
-                "failover profile member_health_score_threshold must be <= 100".to_string(),
-            );
-        }
-        if self.promotion_grace_ms >= self.lease_window_ms {
-            return Err(
-                "failover profile promotion_grace_ms must be smaller than lease_window_ms"
-                    .to_string(),
-            );
-        }
+        crate::bail_if!(
+            self.lease_window_ms == 0,
+            "failover profile lease_window_ms must be positive".to_string()
+        );
+        crate::bail_if!(
+            self.member_health_score_threshold > 100,
+            "failover profile member_health_score_threshold must be <= 100".to_string()
+        );
+        crate::bail_if!(
+            self.promotion_grace_ms >= self.lease_window_ms,
+            "failover profile promotion_grace_ms must be smaller than lease_window_ms".to_string()
+        );
         let safety_margin_ms = self.lease_window_ms - self.promotion_grace_ms;
-        if safety_margin_ms < self.max_clock_drift_ms {
-            return Err(format!(
+        crate::bail_if!(safety_margin_ms < self.max_clock_drift_ms, format!(
                 "failover profile lease safety margin {safety_margin_ms}ms is below configured max clock drift {}ms",
                 self.max_clock_drift_ms
             ));
-        }
         Ok(self)
     }
 
@@ -275,7 +271,7 @@ impl ReplicationConfig {
             term: DEFAULT_REPLICATION_TERM,
             poll_interval_ms: 100,
             max_batch_size: 1000,
-            region: "local".to_string(),
+            region: "local".into(),
             quorum: QuorumConfig::async_commit(),
             slot_retention_max_lag_lsn: DEFAULT_SLOT_RETENTION_MAX_LAG_LSN,
             slot_idle_timeout_ms: DEFAULT_SLOT_IDLE_TIMEOUT_MS,
@@ -291,7 +287,7 @@ impl ReplicationConfig {
             term: DEFAULT_REPLICATION_TERM,
             poll_interval_ms: 100,
             max_batch_size: 1000,
-            region: "local".to_string(),
+            region: "local".into(),
             quorum: QuorumConfig::async_commit(),
             slot_retention_max_lag_lsn: DEFAULT_SLOT_RETENTION_MAX_LAG_LSN,
             slot_idle_timeout_ms: DEFAULT_SLOT_IDLE_TIMEOUT_MS,
@@ -309,7 +305,7 @@ impl ReplicationConfig {
             term: DEFAULT_REPLICATION_TERM,
             poll_interval_ms: 100,
             max_batch_size: 1000,
-            region: "local".to_string(),
+            region: "local".into(),
             quorum: QuorumConfig::async_commit(),
             slot_retention_max_lag_lsn: DEFAULT_SLOT_RETENTION_MAX_LAG_LSN,
             slot_idle_timeout_ms: DEFAULT_SLOT_IDLE_TIMEOUT_MS,

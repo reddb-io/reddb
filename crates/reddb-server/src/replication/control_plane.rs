@@ -139,14 +139,13 @@ impl ControlPlaneConsensus for DurableControlPlane {
         &mut self,
         entry: ControlPlaneEntry,
     ) -> Result<ControlPlaneLogIndex, ProposeRefusal> {
-        if self.role != ControlPlaneRole::Leader {
-            return Err(ProposeRefusal::NotLeader {
+        crate::bail_if!(
+            self.role != ControlPlaneRole::Leader,
+            ProposeRefusal::NotLeader {
                 leader: self.leader.clone(),
-            });
-        }
-        if !self.has_quorum {
-            return Err(ProposeRefusal::NoQuorum);
-        }
+            }
+        );
+        crate::bail_if!(!self.has_quorum, ProposeRefusal::NoQuorum);
         let kind = match entry.kind() {
             ControlPlaneEntryKind::MembershipChange => {
                 reddb_file::DurableControlPlaneKind::MembershipChange
@@ -231,14 +230,13 @@ mod tests {
             &mut self,
             _entry: ControlPlaneEntry,
         ) -> Result<ControlPlaneLogIndex, ProposeRefusal> {
-            if self.role != ControlPlaneRole::Leader {
-                return Err(ProposeRefusal::NotLeader {
+            crate::bail_if!(
+                self.role != ControlPlaneRole::Leader,
+                ProposeRefusal::NotLeader {
                     leader: self.leader.clone(),
-                });
-            }
-            if !self.has_quorum {
-                return Err(ProposeRefusal::NoQuorum);
-            }
+                }
+            );
+            crate::bail_if!(!self.has_quorum, ProposeRefusal::NoQuorum);
             let idx = self.next_index;
             self.next_index += 1;
             Ok(idx)
@@ -250,7 +248,7 @@ mod tests {
         let mut node = FakeConsensus {
             role: ControlPlaneRole::Follower,
             term: 7,
-            leader: Some("n1".to_string()),
+            leader: Some("n1".into()),
             committed: 42,
             next_index: 43,
             has_quorum: true,
@@ -264,7 +262,7 @@ mod tests {
         assert_eq!(
             refusal,
             ProposeRefusal::NotLeader {
-                leader: Some("n1".to_string())
+                leader: Some("n1".into())
             }
         );
     }
@@ -274,7 +272,7 @@ mod tests {
         let mut node = FakeConsensus {
             role: ControlPlaneRole::Leader,
             term: 9,
-            leader: Some("self".to_string()),
+            leader: Some("self".into()),
             committed: 10,
             next_index: 11,
             has_quorum: true,
@@ -295,7 +293,7 @@ mod tests {
         let mut node = FakeConsensus {
             role: ControlPlaneRole::Leader,
             term: 9,
-            leader: Some("self".to_string()),
+            leader: Some("self".into()),
             committed: 10,
             next_index: 11,
             has_quorum: false,

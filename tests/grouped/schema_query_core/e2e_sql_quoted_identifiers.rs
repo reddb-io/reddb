@@ -93,7 +93,7 @@ fn unfiltered_projection_keeps_retention_filtering() {
         rt.execute_query(sql).expect(sql);
     }
     let query = r#"SELECT "id" AS "visible id" FROM retention_items"#;
-    assert!(rt.exec(query).result.records.is_empty());
+    assert!(rt.rows(query).is_empty());
     rt.exec("ALTER COLLECTION retention_items UNSET RETENTION");
     let result = rt.exec(query);
     assert_eq!(result.result.records.len(), 1);

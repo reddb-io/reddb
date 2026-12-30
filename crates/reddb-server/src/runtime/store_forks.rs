@@ -60,9 +60,10 @@ impl crate::serde_json::JsonDecode for ForkRecord {
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| format!("invalid fork field: {name}"))
         };
-        if field("version")? != "1" {
-            return Err("unsupported fork record version".into());
-        }
+        crate::bail_if!(
+            field("version")? != "1",
+            "unsupported fork record version".into()
+        );
         let state = match field("state")? {
             "Preparing" => ForkState::Preparing,
             "Ready" => ForkState::Ready,
@@ -93,15 +94,13 @@ fn failure(error: impl std::fmt::Display) -> RedDBError {
 }
 
 fn key(name: &str) -> RedDBResult<String> {
-    if name.is_empty()
-        || name.trim() != name
-        || name.len() > 128
-        || name.chars().any(char::is_control)
-    {
-        return Err(failure(
-            "fork name must contain 1..128 bytes without surrounding whitespace",
-        ));
-    }
+    crate::bail_if!(
+        name.is_empty()
+            || name.trim() != name
+            || name.len() > 128
+            || name.chars().any(char::is_control),
+        failure("fork name must contain 1..128 bytes without surrounding whitespace",)
+    );
     Ok(format!("{PREFIX}{}", hex::encode(name)))
 }
 
@@ -109,17 +108,18 @@ fn read_record(store: &UnifiedStore, key: &str) -> RedDBResult<Option<ForkRecord
     match store.try_get_fork_metadata(key).map_err(failure)? {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Text(text)) => {
-            if text.len() > 256 * 1024 {
-                return Err(failure("fork control record exceeds its size limit"));
-            }
+            crate::bail_if!(
+                text.len() > 256 * 1024,
+                failure("fork control record exceeds its size limit")
+            );
             let record: ForkRecord = crate::serde_json::from_str(&text).map_err(failure)?;
             let record_key = self::key(&record.name)?;
-            if record.identity.len() != 32
-                || !record.identity.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || (key != ORIGIN && record_key != key)
-            {
-                return Err(failure("invalid internal fork identity"));
-            }
+            crate::bail_if!(
+                record.identity.len() != 32
+                    || !record.identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || (key != ORIGIN && record_key != key),
+                failure("invalid internal fork identity")
+            );
             Ok(Some(record))
         }
         Some(_) => Err(failure("invalid internal fork record")),
@@ -127,11 +127,10 @@ fn read_record(store: &UnifiedStore, key: &str) -> RedDBResult<Option<ForkRecord
 }
 
 fn write_record(store: &UnifiedStore, key: &str, record: Option<&ForkRecord>) -> RedDBResult<()> {
-    if UnifiedStore::deferred_store_wal_capture_active() {
-        return Err(failure(
-            "store fork operations cannot join an uncommitted transaction",
-        ));
-    }
+    crate::bail_if!(
+        UnifiedStore::deferred_store_wal_capture_active(),
+        failure("store fork operations cannot join an uncommitted transaction",)
+    );
     let value = match record {
         Some(record) => {
             crate::serde_json::Value::String(crate::serde_json::to_string(record).map_err(failure)?)
@@ -205,16 +204,14 @@ impl RedDBRuntime {
     fn fork_parent_path(&self) -> RedDBResult<PathBuf> {
         let db = self.db();
         let options = db.options();
-        if options.mode != crate::api::StorageMode::Persistent
-            || options
-                .metadata
-                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
-                .is_some_and(|value| value == "true")
-        {
-            return Err(failure(
-                "store forks require an explicitly persistent database",
-            ));
-        }
+        crate::bail_if!(
+            options.mode != crate::api::StorageMode::Persistent
+                || options
+                    .metadata
+                    .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                    .is_some_and(|value| value == "true"),
+            failure("store forks require an explicitly persistent database",)
+        );
         db.path()
             .map(Path::to_path_buf)
             .ok_or_else(|| failure("store forks require a persistent database"))
@@ -281,29 +278,26 @@ impl RedDBRuntime {
         let parent = self.fork_parent_path()?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        if self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(failure(
-                "store forks require an independent committed checkpoint",
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
+            failure("store forks require an independent committed checkpoint",)
+        );
         let fork_lsn = self
             .primary_logical_head_lsn()
             .max(self.replication_commit_lsn());
-        if at_lsn.is_some_and(|lsn| lsn != fork_lsn) {
-            return Err(failure("FORK STORE AT LSN requires the current committed LSN; historical points require a retained backup and WAL restore"));
-        }
+        crate::bail_if!(at_lsn.is_some_and(|lsn| lsn != fork_lsn), failure("FORK STORE AT LSN requires the current committed LSN; historical points require a retained backup and WAL restore"));
         self.recover_store_forks()?;
-        if read_record(&store, &key)?.is_some_and(|record| {
-            !matches!(record.state, ForkState::Detached | ForkState::Promoted)
-        }) || store
-            .operational_manifest_for_path(&parent)
-            .list_forks()
-            .map_err(failure)?
-            .iter()
-            .any(|fork| fork.name == name)
-        {
-            return Err(failure(format!("store fork already exists: {name}")));
-        }
+        crate::bail_if!(
+            read_record(&store, &key)?.is_some_and(|record| {
+                !matches!(record.state, ForkState::Detached | ForkState::Promoted)
+            }) || store
+                .operational_manifest_for_path(&parent)
+                .list_forks()
+                .map_err(failure)?
+                .iter()
+                .any(|fork| fork.name == name),
+            failure(format!("store fork already exists: {name}"))
+        );
         let mut record = ForkRecord {
             name: name.to_string(),
             identity: hex::encode(crate::auth::store::random_bytes(16)),
@@ -313,9 +307,10 @@ impl RedDBRuntime {
             state: ForkState::Preparing,
         };
         let destination = fork_path(&parent, &record);
-        if destination.try_exists().map_err(failure)? {
-            return Err(failure("fork destination already exists"));
-        }
+        crate::bail_if!(
+            destination.try_exists().map_err(failure)?,
+            failure("fork destination already exists")
+        );
         write_record(&store, &key, Some(&record))?;
         crash_point("create_intent");
         self.checkpoint_local()?;
@@ -405,16 +400,15 @@ impl RedDBRuntime {
 
     pub fn promote_fork_store(&self, name: &str) -> RedDBResult<PathBuf> {
         self.release_fork(name, ForkState::Promoted)?
-            .ok_or_else(|| RedDBError::NotFound(format!("store fork '{name}'")))
+            .ok_or_else(|| crate::err!(NotFound, "store fork '{name}'"))
     }
 
     fn release_fork(&self, name: &str, state: ForkState) -> RedDBResult<Option<PathBuf>> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if self.current_xid().is_some() {
-            return Err(failure(
-                "store forks cannot join an uncommitted transaction",
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_some(),
+            failure("store forks cannot join an uncommitted transaction",)
+        );
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = key(name)?;
@@ -432,9 +426,10 @@ impl RedDBRuntime {
             crate::storage::RedDB::open_with_options(&self.fork_options(&path)).map_err(failure)?;
         let origin =
             read_record(&fork.store(), ORIGIN)?.ok_or_else(|| failure("fork origin is missing"))?;
-        if origin.identity != record.identity {
-            return Err(failure("fork identity differs from its catalog"));
-        }
+        crate::bail_if!(
+            origin.identity != record.identity,
+            failure("fork identity differs from its catalog")
+        );
         record.state = if state == ForkState::Promoted {
             ForkState::Promoting
         } else {
@@ -452,11 +447,10 @@ impl RedDBRuntime {
 
     pub fn drop_fork_store(&self, name: &str) -> RedDBResult<bool> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if self.current_xid().is_some() {
-            return Err(failure(
-                "store forks cannot join an uncommitted transaction",
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_some(),
+            failure("store forks cannot join an uncommitted transaction",)
+        );
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = key(name)?;
@@ -485,9 +479,10 @@ impl RedDBRuntime {
         let fork = crate::storage::RedDB::open_with_options(&options).map_err(failure)?;
         let origin =
             read_record(&fork.store(), ORIGIN)?.ok_or_else(|| failure("fork origin is missing"))?;
-        if origin.identity != record.identity {
-            return Err(failure("fork identity differs from its catalog"));
-        }
+        crate::bail_if!(
+            origin.identity != record.identity,
+            failure("fork identity differs from its catalog")
+        );
         Ok(())
     }
 
@@ -583,9 +578,10 @@ impl RedDBRuntime {
                     let fork = crate::storage::RedDB::open_with_options(&self.fork_options(&path))
                         .map_err(failure)?;
                     if let Some(origin) = read_record(&fork.store(), ORIGIN)? {
-                        if origin.identity != record.identity {
-                            return Err(failure("fork identity differs from its catalog"));
-                        }
+                        crate::bail_if!(
+                            origin.identity != record.identity,
+                            failure("fork identity differs from its catalog")
+                        );
                         write_record(&fork.store(), ORIGIN, None)?;
                         fork.flush_local_only().map_err(failure)?;
                     }

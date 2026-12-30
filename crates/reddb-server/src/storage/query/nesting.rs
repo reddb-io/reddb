@@ -33,19 +33,13 @@ impl Extent {
     }
 
     fn within_limits(self) -> Result<Self, String> {
-        if self.levels > MAX_NESTED_LEVELS {
-            return Err(too_deep());
-        }
-        if self.sources > MAX_EXPANDED_SOURCES {
-            return Err(format!(
+        crate::bail_if!(self.levels > MAX_NESTED_LEVELS, too_deep());
+        crate::bail_if!(self.sources > MAX_EXPANDED_SOURCES, format!(
                 "the query reads more than {MAX_EXPANDED_SOURCES} tables and subqueries once its views and WITH parts are filled in"
             ));
-        }
-        if self.chained > MAX_CHAINED_JOINS {
-            return Err(format!(
+        crate::bail_if!(self.chained > MAX_CHAINED_JOINS, format!(
                 "the query chains more than {MAX_CHAINED_JOINS} joins once its views and WITH parts are filled in; UNION, INTERSECT and EXCEPT count as two"
             ));
-        }
         Ok(self)
     }
 }
@@ -142,9 +136,7 @@ impl<'v> ViewSizes<'v> {
         if let Some(extent) = self.known.get(name.as_str()) {
             return Ok(Some(*extent));
         }
-        if self.open.len() >= MAX_NESTED_LEVELS {
-            return Err(too_deep());
-        }
+        crate::bail_if!(self.open.len() >= MAX_NESTED_LEVELS, too_deep());
         self.open.push(name);
         let read = self.read;
         let extent = measure(&view.query, &mut |name| self.of(name), read)?;
@@ -285,12 +277,8 @@ impl Walk<'_, '_> {
 
     fn table(&mut self, table: &TableQuery) -> Result<(), String> {
         self.extent.sources = self.extent.sources.saturating_add(1);
-        if table.as_of.is_some() && table.as_of.as_ref() != self.read {
-            return Err(
-                "NOT_YET_SUPPORTED: AS OF works only in a SELECT that reads one table directly, not in a subquery, a WITH part, a view, a UNION or an INSERT ... SELECT; run SELECT ... AS OF ... first, then use the values it returned"
-                    .to_string(),
-            );
-        }
+        crate::bail_if!(table.as_of.is_some() && table.as_of.as_ref() != self.read, "NOT_YET_SUPPORTED: AS OF works only in a SELECT that reads one table directly, not in a subquery, a WITH part, a view, a UNION or an INSERT ... SELECT; run SELECT ... AS OF ... first, then use the values it returned"
+                    .to_string());
         match &table.source {
             None | Some(TableSource::Name(_)) => self.name(&table.table)?,
             Some(TableSource::Subquery(statement)) => self.nested(statement)?,

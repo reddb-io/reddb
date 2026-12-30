@@ -83,8 +83,7 @@ impl StreamConfig {
     pub fn load(runtime: &RedDBRuntime) -> crate::RedDBResult<Self> {
         let store = runtime.db().store();
         let read_u64 = |key: &str| -> crate::RedDBResult<Option<u64>> {
-            let invalid =
-                || crate::RedDBError::Query(format!("invalid {key}: expected an unsigned integer"));
+            let invalid = || crate::err!(Query, "invalid {key}: expected an unsigned integer");
             match store.try_get_config(key)? {
                 None => Ok(None),
                 Some(Value::Integer(value)) => {
@@ -102,39 +101,34 @@ impl StreamConfig {
         }
         if let Some(v) = read_u64("stream.chunk.default_pages")? {
             cfg.chunk_default_pages = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query(
-                    "stream.chunk.default_pages exceeds platform size".to_string(),
-                )
+                crate::RedDBError::query("stream.chunk.default_pages exceeds platform size")
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.min_pages")? {
             cfg.chunk_min_pages = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.min_pages exceeds platform size".into())
+                crate::RedDBError::query("stream.chunk.min_pages exceeds platform size")
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_pages")? {
             cfg.chunk_max_pages = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.max_pages exceeds platform size".into())
+                crate::RedDBError::query("stream.chunk.max_pages exceeds platform size")
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_rows")? {
             cfg.chunk_max_rows = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.max_rows exceeds platform size".into())
+                crate::RedDBError::query("stream.chunk.max_rows exceeds platform size")
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_latency_ms")? {
             cfg.chunk_max_latency_ms = v;
         }
         if let Some(v) = read_u64("stream.max_global")? {
-            cfg.max_global_streams = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.max_global exceeds platform size".into())
-            })?;
+            cfg.max_global_streams = usize::try_from(v)
+                .map_err(|_| crate::RedDBError::query("stream.max_global exceeds platform size"))?;
         }
         if let Some(v) = read_u64("stream.max_per_principal")? {
             cfg.max_per_principal_streams = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query(
-                    "stream.max_per_principal exceeds platform size".to_string(),
-                )
+                crate::RedDBError::query("stream.max_per_principal exceeds platform size")
             })?;
         }
         match store.try_get_config("stream.integrity.default_verify")? {
@@ -145,8 +139,8 @@ impl StreamConfig {
                 cfg.default_verify = crate::runtime::integrity_tombstone::VerifyMode::parse(&text);
             }
             Some(_) => {
-                return Err(crate::RedDBError::Query(
-                    "invalid stream.integrity.default_verify: expected none or sha256".to_string(),
+                return Err(crate::RedDBError::query(
+                    "invalid stream.integrity.default_verify: expected none or sha256",
                 ))
             }
         }
@@ -292,9 +286,7 @@ pub fn open_stream(
     in_transaction: bool,
     clock: &dyn Clock,
 ) -> Result<StreamLease, OpenStreamError> {
-    if in_transaction {
-        return Err(OpenStreamError::TransactionActive);
-    }
+    crate::bail_if!(in_transaction, OpenStreamError::TransactionActive);
     Ok(StreamLease {
         id: NEXT_LEASE_ID.fetch_add(1, Ordering::SeqCst),
         lease_handle: generate_lease_handle(),
@@ -525,20 +517,22 @@ impl StreamCapacityRegistry {
         max_per_principal: usize,
     ) -> Result<StreamCapacityGuard, AcquireError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.global_count >= max_global {
-            return Err(AcquireError::GlobalExhausted {
+        crate::bail_if!(
+            inner.global_count >= max_global,
+            AcquireError::GlobalExhausted {
                 limit: max_global,
                 current: inner.global_count,
-            });
-        }
+            }
+        );
         let current = inner.per_principal.get(principal).copied().unwrap_or(0);
-        if current >= max_per_principal {
-            return Err(AcquireError::PrincipalExhausted {
+        crate::bail_if!(
+            current >= max_per_principal,
+            AcquireError::PrincipalExhausted {
                 principal: principal.to_string(),
                 limit: max_per_principal,
                 current,
-            });
-        }
+            }
+        );
         inner.global_count += 1;
         inner
             .per_principal
@@ -800,9 +794,10 @@ impl CursorRegistry {
     ) -> Result<CancelToken, CursorReject> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = inner.get_mut(token).ok_or(CursorReject::NotFound)?;
-        if entry.tenant != tenant || entry.principal != principal {
-            return Err(CursorReject::NotFound);
-        }
+        crate::bail_if!(
+            entry.tenant != tenant || entry.principal != principal,
+            CursorReject::NotFound
+        );
         entry.cancelled = true;
         entry.cancel_token.cancel();
         Ok(entry.cancel_token.clone())
@@ -817,15 +812,15 @@ impl CursorRegistry {
     ) -> Result<CursorResume, CursorReject> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = inner.get(token).ok_or(CursorReject::NotFound)?;
-        if entry.tenant != tenant || entry.principal != principal {
-            return Err(CursorReject::NotFound);
-        }
-        if entry.cancelled {
-            return Err(CursorReject::Cancelled);
-        }
-        if now_ms.saturating_sub(entry.opened_at_ms) >= entry.ttl_ms {
-            return Err(CursorReject::Expired);
-        }
+        crate::bail_if!(
+            entry.tenant != tenant || entry.principal != principal,
+            CursorReject::NotFound
+        );
+        crate::bail_if!(entry.cancelled, CursorReject::Cancelled);
+        crate::bail_if!(
+            now_ms.saturating_sub(entry.opened_at_ms) >= entry.ttl_ms,
+            CursorReject::Expired
+        );
         Ok(CursorResume {
             snapshot_lsn: entry.snapshot_lsn,
             query: entry.query.clone(),
@@ -1213,7 +1208,7 @@ mod tests {
         assert_eq!(
             err,
             AcquireError::PrincipalExhausted {
-                principal: "alice".to_string(),
+                principal: "alice".into(),
                 limit: 2,
                 current: 2,
             }

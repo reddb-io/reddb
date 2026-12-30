@@ -110,16 +110,14 @@ impl BootedNode {
         };
         let transport_set = transport_set(&config);
         let http_tls_profile = HttpTlsProfile::from_env()?;
-        if http_tls_profile != HttpTlsProfile::Default
-            && !transport_set
-                .descriptors()
-                .iter()
-                .any(|descriptor| descriptor.kind == TransportKind::Https)
-        {
-            return Err(
-                "REDDB_HTTP_TLS_PROFILE needs an active HTTPS listener (--http-tls-bind)".into(),
-            );
-        }
+        crate::bail_if!(
+            http_tls_profile != HttpTlsProfile::Default
+                && !transport_set
+                    .descriptors()
+                    .iter()
+                    .any(|descriptor| descriptor.kind == TransportKind::Https),
+            "REDDB_HTTP_TLS_PROFILE needs an active HTTPS listener (--http-tls-bind)".into()
+        );
         warn_plaintext_listeners(&config, &transport_set);
         let mut readiness = TransportReadiness::default();
         let mut front = Vec::new();
@@ -1009,14 +1007,14 @@ fn require_supervisor_secret(
     auth_enabled: bool,
     config: &crate::replication::supervisor::SupervisorConfig,
 ) -> Result<(), String> {
-    if auth_enabled
-        && config
-            .shared_secret
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err("authenticated supervisor requires REDDB_SUPERVISOR_SHARED_SECRET".into());
-    }
+    crate::bail_if!(
+        auth_enabled
+            && config
+                .shared_secret
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()),
+        "authenticated supervisor requires REDDB_SUPERVISOR_SHARED_SECRET".into()
+    );
     Ok(())
 }
 

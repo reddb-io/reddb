@@ -85,9 +85,7 @@ impl<D> SwapDb<D> {
     }
 
     pub fn read_causal(&self) -> Result<Arc<D>, RebootstrapInProgress> {
-        if self.is_rebootstrapping() {
-            return Err(RebootstrapInProgress);
-        }
+        crate::bail_if!(self.is_rebootstrapping(), RebootstrapInProgress);
         Ok(self.snapshot())
     }
 

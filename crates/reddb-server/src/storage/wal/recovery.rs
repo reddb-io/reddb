@@ -354,9 +354,7 @@ impl PointInTimeRecovery {
         dest_path: &Path,
     ) -> Result<RecoveryResult, BackendError> {
         if let Err(missing) = self.check_complete(plan, plan.log_end) {
-            if !self.has_change_after_target(plan)? {
-                return Err(missing);
-            }
+            crate::bail_if!(!self.has_change_after_target(plan)?, missing);
         }
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
@@ -367,12 +365,13 @@ impl PointInTimeRecovery {
         }
 
         let downloaded = self.backend.download(&plan.snapshot_key, dest_path)?;
-        if !downloaded {
-            return Err(BackendError::NotFound(format!(
+        crate::bail_if!(
+            !downloaded,
+            BackendError::NotFound(format!(
                 "snapshot '{}' disappeared during restore",
                 plan.snapshot_key
-            )));
-        }
+            ))
+        );
         match &plan.snapshot_sha256 {
             Some(expected) => {
                 let computed = reddb_file::SnapshotManifest::compute_snapshot_sha256(dest_path)
@@ -382,8 +381,7 @@ impl PointInTimeRecovery {
                             plan.snapshot_key
                         ))
                     })?;
-                if !computed.eq_ignore_ascii_case(expected) {
-                    return Err(BackendError::Internal(format!(
+                crate::bail_if!(!computed.eq_ignore_ascii_case(expected), BackendError::Internal(format!(
                         "snapshot integrity check failed for '{}': manifest sha256 {} != computed sha256 {}; \
                          downloaded file kept at {} for forensics",
                         plan.snapshot_key,
@@ -391,7 +389,6 @@ impl PointInTimeRecovery {
                         computed,
                         dest_path.display(),
                     )));
-                }
             }
             None => {
                 tracing::warn!(
@@ -466,13 +463,11 @@ impl PointInTimeRecovery {
                 }
                 match (&m.prev_hash, &prev_segment_sha) {
                     (Some(declared), Some(actual)) => {
-                        if !declared.eq_ignore_ascii_case(actual) {
-                            return Err(BackendError::Internal(format!(
+                        crate::bail_if!(!declared.eq_ignore_ascii_case(actual), BackendError::Internal(format!(
                                 "wal segment hash chain broken at '{segment_key}' (index {segment_idx}): \
                                  declared prev_hash {declared} != prior segment sha256 {actual}; \
                                  a segment was removed, reordered, or replaced",
                             )));
-                        }
                     }
                     (Some(declared), None) => {
                         return Err(BackendError::Internal(format!(
@@ -672,7 +667,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot1.to_string_lossy().to_string(),
                 snapshot_id: 1,
                 snapshot_time: 100,
@@ -686,7 +681,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot2.to_string_lossy().to_string(),
                 snapshot_id: 2,
                 snapshot_time: 200,
@@ -748,7 +743,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot_path.to_string_lossy().to_string(),
                 snapshot_id: 1,
                 snapshot_time: 100,

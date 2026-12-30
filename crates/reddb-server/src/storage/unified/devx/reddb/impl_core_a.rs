@@ -207,13 +207,14 @@ fn promote_ready_replica_rebootstrap(
     if !marker.exists() {
         return Ok(false);
     }
-    if read_only {
-        return Err(format!(
+    crate::bail_if!(
+        read_only,
+        format!(
             "replica rebootstrap is ready but database opened read-only: {}",
             marker.display()
         )
-        .into());
-    }
+        .into()
+    );
 
     let ready = reddb_file::read_rebootstrap_ready_marker(data_path).map_err(|err| {
         format!(
@@ -280,9 +281,10 @@ fn operational_store_from_embedded_artifact(
     use crate::replication::metadata::{read, SOURCE_CODEC};
     if let Some(bytes) = read(&source, SOURCE_CODEC)? {
         let codec = u32::from_le_bytes(bytes.try_into().map_err(|_| "invalid basebackup codec")?);
-        if !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_CURRENT).contains(&codec) {
-            return Err("unsupported basebackup codec".into());
-        }
+        crate::bail_if!(
+            !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_CURRENT).contains(&codec),
+            "unsupported basebackup codec".into()
+        );
         store.set_format_version(codec);
     } else if source.format_version() >= reddb_file::STORE_VERSION_V12 {
         store.set_format_version(source.format_version());
@@ -475,33 +477,30 @@ impl RedDB {
 
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
-            if options.data_path.is_some()
-                || options.read_only
-                || options.bounded_disk_residency
-                || options.replication.role != ReplicationRole::Standalone
-                || options.remote_backend.is_some()
-                || options.remote_backend_atomic.is_some()
-            {
-                return Err(
-                    "memory-only databases require writable, standalone, pathless options".into(),
-                );
-            }
+            crate::bail_if!(
+                options.data_path.is_some()
+                    || options.read_only
+                    || options.bounded_disk_residency
+                    || options.replication.role != ReplicationRole::Standalone
+                    || options.remote_backend.is_some()
+                    || options.remote_backend_atomic.is_some(),
+                "memory-only databases require writable, standalone, pathless options".into()
+            );
             let store = UnifiedStore::with_config(store_config_from_options(options)?);
             store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
             return Self::finish_open(options, store, None, false, None, None);
         }
-        if options.read_only
-            && !options
-                .resolved_path(reddb_file::default_database_path())
-                .exists()
-        {
-            return Err("read-only database path does not exist".into());
-        }
-        if options.bounded_disk_residency && !options.supports_disk_residency() {
-            return Err(
-                "bounded disk residency requires standalone single-file local storage".into(),
-            );
-        }
+        crate::bail_if!(
+            options.read_only
+                && !options
+                    .resolved_path(reddb_file::default_database_path())
+                    .exists(),
+            "read-only database path does not exist".into()
+        );
+        crate::bail_if!(
+            options.bounded_disk_residency && !options.supports_disk_residency(),
+            "bounded disk residency requires standalone single-file local storage".into()
+        );
         let _read_only_open_lock = if options.read_only {
             let file = File::open(options.resolved_path(reddb_file::default_database_path()))?;
             file.try_lock_shared().map_err(std::io::Error::from)?;
@@ -565,11 +564,10 @@ impl RedDB {
         if let Some(backend) = &options.remote_backend {
             let local_path = options.resolved_path(reddb_file::default_database_path());
             if let Some(snapshot_key) = &options.remote_bootstrap_key {
-                if options.read_only {
-                    return Err(
-                        "serverless snapshot hydration requires a writable local cache".into(),
-                    );
-                }
+                crate::bail_if!(
+                    options.read_only,
+                    "serverless snapshot hydration requires a writable local cache".into()
+                );
                 if embedded_single_file_selected(options) {
                     bootstrap_writer_lock =
                         Some(reddb_file::EmbeddedRdbWriterLock::acquire(&local_path)?);
@@ -742,19 +740,17 @@ impl RedDB {
             None
         };
         let embedded_open = if options.bounded_disk_residency || create_paged {
-            if !path_buf.exists() && !options.create_if_missing {
-                return Err(format!(
+            crate::bail_if!(
+                !path_buf.exists() && !options.create_if_missing,
+                format!(
                     "database path does not exist and create_if_missing is false: {}",
                     path_buf.display()
                 )
-                .into());
-            }
-            if path_buf.exists()
+                .into()
+            );
+            crate::bail_if!(path_buf.exists()
                 && (Self::is_binary_dump(&path_buf)?
-                    || crate::storage::EmbeddedRdbArtifact::try_open(&path_buf).is_ok())
-            {
-                return Err("bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
-            }
+                    || crate::storage::EmbeddedRdbArtifact::try_open(&path_buf).is_ok()), "bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
             let existed_before = path_buf.exists();
             let store = if options.read_only {
                 UnifiedStore::open_read_only_with_config(&path_buf, store_config.clone())?
@@ -872,13 +868,14 @@ impl RedDB {
                     Err(_) => None,
                 }
             } else {
-                if !options.create_if_missing {
-                    return Err(format!(
+                crate::bail_if!(
+                    !options.create_if_missing,
+                    format!(
                         "database path does not exist and create_if_missing is false: {}",
                         path_buf.display()
                     )
-                    .into());
-                }
+                    .into()
+                );
                 let store = UnifiedStore::with_config(embedded_store_config);
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 let empty_snapshot = store.to_binary_dump_bytes().map_err(|err| {
@@ -928,13 +925,14 @@ impl RedDB {
                 )
             }
         } else {
-            if !options.create_if_missing {
-                return Err(format!(
+            crate::bail_if!(
+                !options.create_if_missing,
+                format!(
                     "database path does not exist and create_if_missing is false: {}",
                     path_buf.display()
                 )
-                .into());
-            }
+                .into()
+            );
             let store = UnifiedStore::open_with_config(&path_buf, store_config)?;
             if !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
@@ -962,18 +960,16 @@ impl RedDB {
         replica_bootstrap: Option<(u64, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
-            if options
-                .metadata
-                .contains_key(crate::api::SERVER_METADATA_KEY)
-                && (store.old_config_to_move() || !store.access_rules_to_move()?.is_empty())
-            {
-                return Err(
-                    "this database still has its settings, tenancy included, where a version \
+            crate::bail_if!(
+                options
+                    .metadata
+                    .contains_key(crate::api::SERVER_METADATA_KEY)
+                    && (store.old_config_to_move() || !store.access_rules_to_move()?.is_empty()),
+                "this database still has its settings, tenancy included, where a version \
                      before v1.48.5 left them, and a read-only server can't move them: start it \
                      once without the read-only option"
-                        .into(),
-                );
-            }
+                    .into()
+            );
             store.require_normalized_red_config_keys()?;
         } else {
             let normalized_config_keys = store.normalize_red_config_keys()?;
@@ -1437,9 +1433,10 @@ impl RedDB {
             .store
             .physical_file_header()
             .ok_or_else(|| "native physical header is not available".to_string())?;
-        if header.vector_artifact_page == 0 {
-            return Err("native vector artifact store is not available".to_string());
-        }
+        crate::bail_if!(
+            header.vector_artifact_page == 0,
+            "native vector artifact store is not available".to_string()
+        );
         let artifact_kind = artifact_kind.unwrap_or("hnsw");
         let (summary, bytes) = self
             .store
@@ -1609,7 +1606,7 @@ impl RedDB {
     pub fn physical_authority_status(&self) -> PhysicalAuthorityStatus {
         if self.options.mode != StorageMode::Persistent {
             return PhysicalAuthorityStatus {
-                preference: "not_persistent".to_string(),
+                preference: "not_persistent".into(),
                 sidecar_available: false,
                 native_state_available: false,
                 native_bootstrap_ready: false,
@@ -1637,7 +1634,7 @@ impl RedDB {
 
         let Some(path) = self.path() else {
             return PhysicalAuthorityStatus {
-                preference: "path_unavailable".to_string(),
+                preference: "path_unavailable".into(),
                 sidecar_available: false,
                 native_state_available: native_state.is_some(),
                 native_bootstrap_ready: native_state
@@ -1789,7 +1786,7 @@ impl RedDB {
         }
 
         CatalogSnapshot {
-            name: "reddb".to_string(),
+            name: "reddb".into(),
             total_entities: stats_by_collection
                 .values()
                 .map(|stats| stats.entities)

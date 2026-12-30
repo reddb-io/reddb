@@ -37,22 +37,19 @@ impl RedDBServer {
             Ok(a) => a,
             Err(resp) => return resp,
         };
-        let auth_store = match self.runtime.auth_store() {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = self.runtime.auth_store() else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let tenant_id = json_string_field(&payload, "tenant_id");
 
@@ -144,9 +141,8 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let cookie_header = match headers.get("cookie") {
-            Some(c) => c,
-            None => return json_error(401, "no refresh cookie"),
+        let Some(cookie_header) = headers.get("cookie") else {
+            return json_error(401, "no refresh cookie");
         };
         let refresh = match cookie_value(cookie_header, authority.cookie_name()) {
             Some(v) if !v.is_empty() => v,

@@ -19,9 +19,7 @@ pub(crate) fn parse_retention(raw: &str) -> Result<Option<u64>, String> {
     };
     let nanos = reddb_types::duration::parse_duration_ns(value).ok_or_else(invalid)?;
     let millis = nanos / 1_000_000;
-    if millis == 0 {
-        return Err(invalid());
-    }
+    crate::bail_if!(millis == 0, invalid());
     Ok(Some(millis))
 }
 
@@ -85,7 +83,7 @@ impl RedDBRuntime {
                     db.persist_metadata()
                 }
             })
-            .map_err(|err| RedDBError::Internal(format!("{CONFIG_KEY}: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "{CONFIG_KEY}: {err}"))?;
         self.invalidate_result_cache();
         Ok(window)
     }
@@ -197,7 +195,7 @@ mod tests {
     }
 
     fn runtime() -> RedDBRuntime {
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         drop(runtime.background_tasks.take());
         runtime
     }

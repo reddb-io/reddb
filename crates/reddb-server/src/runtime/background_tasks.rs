@@ -104,9 +104,7 @@ impl RuntimeBackgroundTasks {
             return Err(handoff);
         };
         let mut pending = queue.pending.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(handoff);
-        }
+        crate::bail_if!(self.stopped.load(Ordering::Acquire), handoff);
         pending.push(PublicationJob::FirstPublication(handoff));
         queue.notify.notify_one();
         Ok(())
@@ -121,9 +119,7 @@ impl RuntimeBackgroundTasks {
             return Err(handoff);
         };
         let mut pending = queue.pending.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(handoff);
-        }
+        crate::bail_if!(self.stopped.load(Ordering::Acquire), handoff);
         pending.push(PublicationJob::VolumeDelta(handoff));
         queue.notify.notify_one();
         Ok(())
@@ -317,7 +313,7 @@ mod tests {
 
     #[test]
     fn blob_cache_worker_reclaims_unread_expired_entries() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime
             .result_blob_cache()
             .put(

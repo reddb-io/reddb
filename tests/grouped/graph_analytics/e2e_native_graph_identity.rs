@@ -169,14 +169,7 @@ fn native_graph_rls_matches_pattern_visibility() {
         ["alice"]
     );
     assert!(runtime.execute_query("GRAPH PROPERTIES 'bob'").is_err());
-    assert_eq!(
-        runtime
-            .exec("SELECT * FROM components(links)")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert_eq!(runtime.rows("SELECT * FROM components(links)").len(), 1);
     let source = node_id(&runtime, "alice");
     let query = format!("GRAPH SHORTEST_PATH '{source}' TO '{rid}' ALGORITHM bidirectional_bfs");
     assert!(runtime.execute_query(&query).is_err());

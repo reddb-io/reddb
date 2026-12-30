@@ -422,9 +422,8 @@ pub(super) fn subject_rows_store(
         .map(Some);
     }
     let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
+    let Some(manager) = store.get_collection(META_COLLECTION) else {
+        return Ok(Some(Vec::new()));
     };
     let (name, order) = if group.is_some() && message_id.is_none() {
         (META_GROUP, MetaOrder::Group)
@@ -447,9 +446,8 @@ pub(super) fn subject_rows_store(
             ids.push(id);
         }
     } else {
-        let upper = prefix_end(key.clone()).ok_or_else(|| {
-            RedDBError::Internal("queue meta prefix has no finite upper bound".into())
-        })?;
+        let upper = prefix_end(key.clone())
+            .ok_or_else(|| RedDBError::internal("queue meta prefix has no finite upper bound"))?;
         let mut cursor = index.ordered_range(
             Bound::Included(key.as_slice()),
             Bound::Excluded(upper.as_slice()),
@@ -510,9 +508,8 @@ pub(super) fn delivery_rows_store(
         .map(Some);
     }
     let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
+    let Some(manager) = store.get_collection(META_COLLECTION) else {
+        return Ok(Some(Vec::new()));
     };
     let identity = identity(META_DELIVERY_DEFINITION);
     let Some(index) = store.secondary_index(META_COLLECTION, META_DELIVERY, &identity) else {
@@ -575,9 +572,8 @@ pub(super) fn deadline_rows(
         .map(Some);
     }
     let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
+    let Some(manager) = store.get_collection(META_COLLECTION) else {
+        return Ok(Some(Vec::new()));
     };
     let identity = identity(META_DEADLINE_DEFINITION);
     let Some(index) = store.secondary_index(META_COLLECTION, META_DEADLINE, &identity) else {
@@ -727,11 +723,10 @@ pub(super) fn dedup_rows(
                     cursors.remove(&queue_hash);
                     break;
                 };
-                if length != 49 {
-                    return Err(RedDBError::Internal(
-                        "invalid dedup expiration projection".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    length != 49,
+                    RedDBError::internal("invalid dedup expiration projection")
+                );
                 let entity = if manager.backing_row_is_shadowed(id) {
                     None
                 } else {
@@ -785,11 +780,10 @@ pub(super) fn capacity_reached(
         let mut cursor = index.ordered_range(Bound::Unbounded, Bound::Unbounded)?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         while let Some((length, id)) = cursor.next_posting(&mut key)? {
-            if length != 17 || key[16] > 1 {
-                return Err(RedDBError::Internal(
-                    "invalid queue capacity projection".into(),
-                ));
-            }
+            crate::bail_if!(
+                length != 17 || key[16] > 1,
+                RedDBError::internal("invalid queue capacity projection")
+            );
             if manager.backing_row_is_shadowed(id) || key[16] != 0 {
                 continue;
             }

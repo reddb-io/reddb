@@ -252,9 +252,7 @@ pub fn encode_bulk_ok_count_payload(count: u64) -> Vec<u8> {
 }
 
 pub fn decode_bulk_ok_count_payload(bytes: &[u8]) -> Result<u64, OperationPayloadError> {
-    if bytes.len() < 8 {
-        return Err(OperationPayloadError::TruncatedBulkOkCount);
-    }
+    crate::bail_if!(bytes.len() < 8, OperationPayloadError::TruncatedBulkOkCount);
     let mut count = [0u8; 8];
     count.copy_from_slice(&bytes[..8]);
     Ok(u64::from_le_bytes(count))

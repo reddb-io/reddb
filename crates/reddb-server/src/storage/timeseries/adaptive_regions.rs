@@ -1318,7 +1318,7 @@ fn raw_window_scan(
         }
         AdaptiveWindowKind::DenseHll { precision } => {
             let mut hll = HyperLogLog::with_precision(precision)
-                .ok_or_else(|| RedDBError::Query(format!("invalid HLL precision {precision}")))?;
+                .ok_or_else(|| crate::err!(Query, "invalid HLL precision {precision}"))?;
             manager
                 .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
                     if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
@@ -2169,7 +2169,7 @@ fn combine_window(
         }
         AdaptiveWindowKind::DenseHll { precision } => {
             let mut merged = HyperLogLog::with_precision(precision)
-                .ok_or_else(|| RedDBError::Query(format!("invalid HLL precision {precision}")))?;
+                .ok_or_else(|| crate::err!(Query, "invalid HLL precision {precision}"))?;
             for m in decomp.first_full_min..decomp.last_full_min {
                 let slot = region.slot(m);
                 if !slot.valid || slot.minute_idx != m {
@@ -2556,7 +2556,7 @@ mod b78c_tests {
     }
 
     fn race_window(mode: &str, kind: &str, warm: usize, mutation: &str) {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
         exec(
             &rt,
@@ -2671,9 +2671,7 @@ mod b78c_tests {
 
     #[test]
     fn b78c_minute_rollover_zero_destructive_rebuilds_numeric_and_hll() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("b78c_rollover.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let (_dir, rt) = RedDBRuntime::temp_persistent("b78c_rollover.rdb");
         exec(
             &rt,
             "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",

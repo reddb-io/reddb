@@ -670,12 +670,13 @@ impl<'a> CheckpointWalReader<'a> {
                 self.lanes[lane_id] = None;
                 return Ok(false);
             }
-            if !checksum_ok {
-                return Err(std::io::Error::new(
+            crate::bail_if!(
+                !checksum_ok,
+                std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "checkpoint WAL proof checksum mismatch",
-                ));
-            }
+                )
+            );
             return Ok(bytes_match);
         }
         let (checksum_ok, bytes_match, truncated) = {
@@ -727,12 +728,13 @@ impl<'a> CheckpointWalReader<'a> {
             self.lanes[lane_id] = None;
             return Ok(false);
         }
-        if !checksum_ok {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            !checksum_ok,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+            )
+        );
         Ok(bytes_match)
     }
 
@@ -763,12 +765,13 @@ impl<'a> CheckpointWalReader<'a> {
             if !in_window {
                 let available = open.durable_lsn.saturating_sub(reference.offset);
                 let to_read = (available.min(CHECKPOINT_WAL_WINDOW_BYTES as u64)) as usize;
-                if to_read < len {
-                    return Err(std::io::Error::new(
+                crate::bail_if!(
+                    to_read < len,
+                    std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "checkpoint WAL reference changed during projection",
-                    ));
-                }
+                    )
+                );
                 open.file.seek(SeekFrom::Start(reference.offset))?;
                 open.file.read_exact(&mut open.buf[..to_read])?;
                 open.buf_start = reference.offset;
@@ -776,23 +779,25 @@ impl<'a> CheckpointWalReader<'a> {
             }
             let rel = (reference.offset - open.buf_start) as usize;
             let slice = &open.buf[rel..rel + len];
-            if crc32fast::hash(slice) != reference.checksum {
-                return Err(std::io::Error::new(
+            crate::bail_if!(
+                crc32fast::hash(slice) != reference.checksum,
+                std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "checkpoint WAL proof checksum mismatch",
-                ));
-            }
+                )
+            );
             return Ok(slice.to_vec());
         }
         open.file.seek(SeekFrom::Start(reference.offset))?;
         let mut bytes = vec![0u8; len];
         open.file.read_exact(&mut bytes)?;
-        if crc32fast::hash(&bytes) != reference.checksum {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            crc32fast::hash(&bytes) != reference.checksum,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+            )
+        );
         Ok(bytes)
     }
 }
@@ -1059,57 +1064,51 @@ mod tests {
                 let got = got.ok_or_else(|| {
                     format!("B-33a oracle [{context}]: missing WAL row reference")
                 })?;
-                if got.generation != expected_ref.generation {
-                    return Err(format!(
+                crate::bail_if!(
+                    got.generation != expected_ref.generation,
+                    format!(
                         "B-33a oracle [{context}]: stale generation: got gen={} expected gen={}",
                         got.generation, expected_ref.generation
-                    ));
-                }
-                if got.lane != expected_ref.lane || got.offset != expected_ref.offset {
-                    return Err(format!(
+                    )
+                );
+                crate::bail_if!(got.lane != expected_ref.lane || got.offset != expected_ref.offset, format!(
                         "B-33a oracle [{context}]: stale replacement: got (lane={}, offset={}) expected (lane={}, offset={})",
                         got.lane, got.offset, expected_ref.lane, expected_ref.offset
                     ));
-                }
                 let expected_crc = crc32fast::hash(expected_bytes);
-                if got.checksum != expected_crc || got.length as usize != expected_bytes.len() {
-                    return Err(format!(
+                crate::bail_if!(got.checksum != expected_crc || got.length as usize != expected_bytes.len(), format!(
                         "B-33a oracle [{context}]: checksum/length mismatch: got (len={}, crc={:#x}) expected (len={}, crc={:#x})",
                         got.length,
                         got.checksum,
                         expected_bytes.len(),
                         expected_crc
                     ));
-                }
                 let matches_expected = coordinator
                     .checkpoint_row_matches(got, expected_bytes)
                     .map_err(|err| {
                         format!("B-33a oracle [{context}]: WAL proof I/O error: {err}")
                     })?;
-                if !matches_expected {
-                    return Err(format!(
+                crate::bail_if!(!matches_expected, format!(
                         "B-33a oracle [{context}]: stored reference does not prove expected durable WAL bytes (gen={}, lane={}, offset={})",
                         got.generation, got.lane, got.offset
                     ));
-                }
                 let materialized = coordinator.checkpoint_row_bytes(got).map_err(|err| {
                     format!("B-33a oracle [{context}]: failed to materialize WAL bytes: {err}")
                 })?;
-                if materialized != expected_bytes {
-                    return Err(format!(
+                crate::bail_if!(
+                    materialized != expected_bytes,
+                    format!(
                         "B-33a oracle [{context}]: materialized bytes differ from expected payload"
-                    ));
-                }
+                    )
+                );
                 if let Some(stale) = stale_bytes {
-                    if stale != expected_bytes
-                        && coordinator
-                            .checkpoint_row_matches(got, stale)
-                            .unwrap_or(false)
-                    {
-                        return Err(format!(
-                            "B-33a oracle [{context}]: reference still matches stale bytes!"
-                        ));
-                    }
+                    crate::bail_if!(
+                        stale != expected_bytes
+                            && coordinator
+                                .checkpoint_row_matches(got, stale)
+                                .unwrap_or(false),
+                        format!("B-33a oracle [{context}]: reference still matches stale bytes!")
+                    );
                 }
                 Ok(())
             }
@@ -1126,11 +1125,9 @@ mod tests {
                         entry.starts_with(&prefix) || entry.contains("differs from its WAL record")
                     })
                     .collect();
-                if !hits.is_empty() {
-                    return Err(format!(
+                crate::bail_if!(!hits.is_empty(), format!(
                         "B-33a oracle [{context}]: unintended full republish / WAL mismatch for {collection}: {hits:?}"
                     ));
-                }
                 Ok(())
             }
         }
@@ -1649,9 +1646,7 @@ mod tests {
                             assert_eq!(got.6, want.6);
                         }
                         let row3_sql = reopened
-                            .exec("SELECT id, val, tag FROM b33a_items WHERE id = 3")
-                            .result
-                            .records;
+                            .rows("SELECT id, val, tag FROM b33a_items WHERE id = 3");
                         assert_eq!(row3_sql.len(), 1);
                         assert!(
                             matches!(

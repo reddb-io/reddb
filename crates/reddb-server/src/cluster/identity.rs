@@ -27,9 +27,7 @@ impl std::error::Error for NodeIdentityError {}
 impl NodeIdentity {
     pub fn from_certificate_subject(subject: impl AsRef<str>) -> Result<Self, NodeIdentityError> {
         let subject = subject.as_ref().trim();
-        if subject.is_empty() {
-            return Err(NodeIdentityError::EmptySubject);
-        }
+        crate::bail_if!(subject.is_empty(), NodeIdentityError::EmptySubject);
         Ok(Self(subject.to_string()))
     }
 

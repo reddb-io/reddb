@@ -56,16 +56,18 @@ fn decode_outbox_payload_value(
 ) -> Result<Vec<DurableLogicalRecord>, String> {
     match value {
         Some(reddb_types::Value::Blob(raw)) => {
-            if raw.len() < 8 || &raw[..4] != OUTBOX_BINARY_MAGIC {
-                return Err("invalid binary replication outbox header".into());
-            }
+            crate::bail_if!(
+                raw.len() < 8 || &raw[..4] != OUTBOX_BINARY_MAGIC,
+                "invalid binary replication outbox header".into()
+            );
             let count = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
             let mut cursor = 8usize;
             let mut records = Vec::with_capacity(count);
             for _ in 0..count {
-                if cursor + 4 > raw.len() {
-                    return Err("truncated binary replication outbox length".into());
-                }
+                crate::bail_if!(
+                    cursor + 4 > raw.len(),
+                    "truncated binary replication outbox length".into()
+                );
                 let len = u32::from_le_bytes([
                     raw[cursor],
                     raw[cursor + 1],
@@ -73,9 +75,10 @@ fn decode_outbox_payload_value(
                     raw[cursor + 3],
                 ]) as usize;
                 cursor += 4;
-                if cursor + len > raw.len() {
-                    return Err("truncated binary replication outbox record".into());
-                }
+                crate::bail_if!(
+                    cursor + len > raw.len(),
+                    "truncated binary replication outbox record".into()
+                );
                 let bytes = raw[cursor..cursor + len].to_vec();
                 cursor += len;
                 records.push(DurableLogicalRecord::decode_bytes(bytes)?);
@@ -254,8 +257,8 @@ impl PendingLogicalChanges {
     }
 
     fn limit_error() -> RedDBError {
-        RedDBError::InvalidOperation(
-            "transaction replication buffer limit exceeded; ROLLBACK is required".into(),
+        RedDBError::invalid_op(
+            "transaction replication buffer limit exceeded; ROLLBACK is required",
         )
     }
 }
@@ -411,7 +414,7 @@ impl RedDBRuntime {
                     .logical_allocated_lsn
                     .load(Ordering::Acquire)
                     .checked_add(1)
-                    .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))
+                    .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))
             })
             .transpose()
     }
@@ -515,19 +518,17 @@ impl RedDBRuntime {
             );
         }
         if replicated {
-            if records.len() > MAX_PENDING_RECORDS
-                || records.iter().map(|r| r.encode().len()).sum::<usize>() > MAX_PENDING_BYTES
-            {
-                return Err(PendingLogicalChanges::limit_error());
-            }
+            crate::bail_if!(
+                records.len() > MAX_PENDING_RECORDS
+                    || records.iter().map(|r| r.encode().len()).sum::<usize>() > MAX_PENDING_BYTES,
+                PendingLogicalChanges::limit_error()
+            );
             let envelope = ChangeRecord::for_transaction(0, timestamp, records).with_term(term);
-            if envelope.encode().len().saturating_mul(2).saturating_add(96)
-                > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "queue promotion exceeds replication transport limit".into(),
-                ));
-            }
+            crate::bail_if!(
+                envelope.encode().len().saturating_mul(2).saturating_add(96)
+                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024),
+                RedDBError::invalid_op("queue promotion exceeds replication transport limit")
+            );
             store.publish_rows_with_outbox(rows, |actions| {
                 self.persist_logical_outbox(vec![envelope], 0, actions)
                     .map_err(|e| crate::storage::StoreError::Internal(e.to_string()))
@@ -786,10 +787,7 @@ impl RedDBRuntime {
         {
             let mut deleted = Vec::with_capacity(ids.len());
             for &id in ids {
-                if store
-                    .delete(collection, id)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
-                {
+                if store.delete(collection, id).map_err(RedDBError::internal)? {
                     deleted.push(id);
                 }
             }
@@ -810,7 +808,7 @@ impl RedDBRuntime {
             for &id in ids {
                 if let Some((entity, metadata)) = store
                     .try_get_with_metadata(collection, id, usize::MAX)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                 {
                     targets.push((id, entity, metadata));
                 }
@@ -938,7 +936,7 @@ impl RedDBRuntime {
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             manager
                 .update(entity.clone())
-                .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+                .map_err(|err| crate::err!(Internal, "{err:?}"))?;
             if let Err(err) =
                 store.persist_entities_to_pager(collection, std::slice::from_ref(&entity))
             {
@@ -997,9 +995,7 @@ impl RedDBRuntime {
             .lock()
             .remove(&connection_id)
             .unwrap_or_default();
-        if pending.rejected {
-            return Err(PendingLogicalChanges::limit_error());
-        }
+        crate::bail_if!(pending.rejected, PendingLogicalChanges::limit_error());
         let retained: Vec<_> = pending
             .records
             .into_iter()
@@ -1058,7 +1054,7 @@ impl RedDBRuntime {
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()));
+                .map_err(RedDBError::internal);
         }
         self.persist_logical_outbox(records, outbox_xid, actions)
     }
@@ -1174,7 +1170,7 @@ impl RedDBRuntime {
         let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
         let last = first
             .checked_add(1)
-            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+            .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
         record.lsn = last;
         let durable_records = vec![DurableLogicalRecord::from_record(&record)];
         let payload_bytes = encode_outbox_payload_binary(&durable_records);
@@ -1210,7 +1206,7 @@ impl RedDBRuntime {
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
             .apply_replayed_action(&outbox_action, true)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
 
         let mut actions = DeferredStoreWalActions::default();
         for action in staged_actions {
@@ -1246,7 +1242,7 @@ impl RedDBRuntime {
                         },
                         true,
                     )
-                    .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 return Err(RedDBError::Internal(error.to_string()));
             }
         };
@@ -1323,16 +1319,11 @@ impl RedDBRuntime {
         row_action: Option<StoreWalAction>,
     ) -> RedDBResult<(Vec<u64>, StagedPrimaryOutbox)> {
         let count = entity_ids.len();
-        if count == 0 || count != entity_bytes_batch.len() {
-            return Err(RedDBError::Internal(
-                "primary batch outbox entity count mismatch".into(),
-            ));
-        }
-        if count > MAX_PENDING_RECORDS {
-            return Err(RedDBError::Internal(format!(
-                "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)"
-            )));
-        }
+        crate::bail_if!(
+            count == 0 || count != entity_bytes_batch.len(),
+            RedDBError::internal("primary batch outbox entity count mismatch")
+        );
+        crate::bail_if!(count > MAX_PENDING_RECORDS, Internal, "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)");
 
         let term = self.current_replication_term();
         let now_ms = crate::utils::now_unix_millis();
@@ -1365,10 +1356,10 @@ impl RedDBRuntime {
         let prev_lsn = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
         let first_lsn = prev_lsn
             .checked_add(1)
-            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+            .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
         let last_lsn = prev_lsn
             .checked_add(count as u64)
-            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+            .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
 
         let mut durable_records = Vec::with_capacity(count);
         let mut total_encoded_bytes = 0usize;
@@ -1387,11 +1378,7 @@ impl RedDBRuntime {
             };
             let durable = DurableLogicalRecord::from_record(&record);
             total_encoded_bytes = total_encoded_bytes.saturating_add(durable.bytes.len());
-            if total_encoded_bytes > MAX_PENDING_BYTES {
-                return Err(RedDBError::Internal(format!(
-                    "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)"
-                )));
-            }
+            crate::bail_if!(total_encoded_bytes > MAX_PENDING_BYTES, Internal, "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)");
             durable_records.push(durable);
         }
 
@@ -1431,7 +1418,7 @@ impl RedDBRuntime {
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
             .apply_replayed_action(&outbox_action, true)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
 
         let mut actions = DeferredStoreWalActions::default();
         if let Some(row_action) = row_action {
@@ -1467,7 +1454,7 @@ impl RedDBRuntime {
                         },
                         true,
                     )
-                    .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 return Err(RedDBError::Internal(error.to_string()));
             }
         };
@@ -1793,21 +1780,21 @@ impl RedDBRuntime {
         if records.is_empty() {
             store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             return Ok(LoggedRecords::default());
         }
         let _publication = self.inner.logical_publication.lock();
         let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
         if outbox_xid != 0 {
-            if records.len() > MAX_PENDING_RECORDS
-                || records
-                    .iter()
-                    .map(|record| record.encode_compact().len())
-                    .sum::<usize>()
-                    > MAX_PENDING_BYTES
-            {
-                return Err(PendingLogicalChanges::limit_error());
-            }
+            crate::bail_if!(
+                records.len() > MAX_PENDING_RECORDS
+                    || records
+                        .iter()
+                        .map(|record| record.encode_compact().len())
+                        .sum::<usize>()
+                        > MAX_PENDING_BYTES,
+                PendingLogicalChanges::limit_error()
+            );
             records =
                 vec![
                     ChangeRecord::for_transaction(0, crate::utils::now_unix_millis(), records)
@@ -1817,22 +1804,22 @@ impl RedDBRuntime {
         for (index, record) in records.iter_mut().enumerate() {
             record.lsn = first
                 .checked_add(index as u64 + 1)
-                .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+                .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
         }
         let durable_records: Vec<DurableLogicalRecord> = records
             .iter()
             .map(DurableLogicalRecord::from_record)
             .collect();
-        if outbox_xid != 0
-            && durable_records.iter().any(|record| {
-                record.bytes.len().saturating_mul(2).saturating_add(96)
-                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
-            })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "transaction exceeds replication transport limit; ROLLBACK is required".into(),
-            ));
-        }
+        crate::bail_if!(
+            outbox_xid != 0
+                && durable_records.iter().any(|record| {
+                    record.bytes.len().saturating_mul(2).saturating_add(96)
+                        > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
+                }),
+            RedDBError::invalid_op(
+                "transaction exceeds replication transport limit; ROLLBACK is required"
+            )
+        );
         let last = durable_records.last().expect("nonempty outbox").lsn;
         let cdc_lsn = self.cdc_lsn_to_keep();
         let outboxes: Vec<LoggedOutbox> = split_outbox(durable_records)
@@ -1855,7 +1842,7 @@ impl RedDBRuntime {
             );
             store
                 .apply_replayed_action(&action, true)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             actions.push(action);
         }
         for delete_action in &retired_deletes {
@@ -1881,7 +1868,7 @@ impl RedDBRuntime {
                 for outbox in &outboxes {
                     store
                         .apply_replayed_action(&outbox.removal(), true)
-                        .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 }
                 return Err(RedDBError::Internal(error.to_string()));
             }
@@ -2061,20 +2048,20 @@ impl RedDBRuntime {
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()));
+                .map_err(RedDBError::internal);
         }
         let _publication = self.inner.logical_publication.lock();
         let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
         if outbox_xid != 0 {
-            if records.len() > MAX_PENDING_RECORDS
-                || records
-                    .iter()
-                    .map(|record| record.encode().len())
-                    .sum::<usize>()
-                    > MAX_PENDING_BYTES
-            {
-                return Err(PendingLogicalChanges::limit_error());
-            }
+            crate::bail_if!(
+                records.len() > MAX_PENDING_RECORDS
+                    || records
+                        .iter()
+                        .map(|record| record.encode().len())
+                        .sum::<usize>()
+                        > MAX_PENDING_BYTES,
+                PendingLogicalChanges::limit_error()
+            );
             records =
                 vec![
                     ChangeRecord::for_transaction(0, crate::utils::now_unix_millis(), records)
@@ -2084,22 +2071,22 @@ impl RedDBRuntime {
         for (index, record) in records.iter_mut().enumerate() {
             record.lsn = first
                 .checked_add(index as u64 + 1)
-                .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+                .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
         }
         let durable_records: Vec<DurableLogicalRecord> = records
             .iter()
             .map(DurableLogicalRecord::from_record)
             .collect();
-        if outbox_xid != 0
-            && durable_records.iter().any(|record| {
-                record.bytes.len().saturating_mul(2).saturating_add(96)
-                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
-            })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "transaction exceeds replication transport limit; ROLLBACK is required".into(),
-            ));
-        }
+        crate::bail_if!(
+            outbox_xid != 0
+                && durable_records.iter().any(|record| {
+                    record.bytes.len().saturating_mul(2).saturating_add(96)
+                        > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
+                }),
+            RedDBError::invalid_op(
+                "transaction exceeds replication transport limit; ROLLBACK is required"
+            )
+        );
         let last = durable_records.last().expect("nonempty outbox").lsn;
         let payload_bytes = encode_outbox_payload_binary(&durable_records);
         let mut outbox = UnifiedEntity::new(
@@ -2156,7 +2143,7 @@ impl RedDBRuntime {
                     },
                     true,
                 )
-                .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                .map_err(RedDBError::internal)?;
             return Err(RedDBError::Internal(error.to_string()));
         }
         for delete_action in &retired_deletes {
@@ -2197,8 +2184,7 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         options: crate::replication::logical::CatalogCreateOptions,
     ) -> RedDBResult<()> {
-        let metadata = ::serde_json::to_value(options)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let metadata = ::serde_json::to_value(options).map_err(RedDBError::internal)?;
         self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
     }
 
@@ -2207,8 +2193,7 @@ impl RedDBRuntime {
         contract: crate::physical::CollectionContract,
         options: crate::replication::logical::CatalogCreateOptions,
     ) -> RedDBResult<()> {
-        let metadata = ::serde_json::to_value(options)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let metadata = ::serde_json::to_value(options).map_err(RedDBError::internal)?;
         self.create_replicated_catalog(ChangeOperation::CreateTable, contract, Some(metadata))
     }
 
@@ -2219,8 +2204,7 @@ impl RedDBRuntime {
         if self.primary_replication().is_none() {
             return Ok(());
         }
-        let metadata = ::serde_json::to_value(&spec)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let metadata = ::serde_json::to_value(&spec).map_err(RedDBError::internal)?;
         let record = ChangeRecord {
             term: self.current_replication_term(),
             timestamp: crate::utils::now_unix_millis(),
@@ -2230,11 +2214,10 @@ impl RedDBRuntime {
             metadata: Some(metadata),
             ..Default::default()
         };
-        if record.encode().len() > MAX_PENDING_BYTES {
-            return Err(RedDBError::InvalidOperation(
-                "create_index exceeds replication size limit".into(),
-            ));
-        }
+        crate::bail_if!(
+            record.encode().len() > MAX_PENDING_BYTES,
+            RedDBError::invalid_op("create_index exceeds replication size limit")
+        );
         crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
         let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
             .with_term(record.term);
@@ -2253,12 +2236,12 @@ impl RedDBRuntime {
 
     pub(super) fn catalog_envelope(record: &ChangeRecord) -> RedDBResult<ChangeRecord> {
         let member = record.encode_compact();
-        if member.len() > crate::transport::max_replicated_entity_bytes() {
-            return Err(RedDBError::InvalidOperation(format!(
-                "{} exceeds replication size limit",
-                record.operation.as_wire_str()
-            )));
-        }
+        crate::bail_if!(
+            member.len() > crate::transport::max_replicated_entity_bytes(),
+            InvalidOperation,
+            "{} exceeds replication size limit",
+            record.operation.as_wire_str()
+        );
         let mut envelope =
             ChangeRecord::for_transaction(0, record.timestamp, Vec::new()).with_term(record.term);
         envelope.refresh_records = Some(vec![member]);
@@ -2304,12 +2287,12 @@ impl RedDBRuntime {
             metadata,
             ..Default::default()
         };
-        if record.encode().len() > MAX_PENDING_BYTES {
-            return Err(RedDBError::InvalidOperation(format!(
-                "{} exceeds replication size limit",
-                operation.as_wire_str()
-            )));
-        }
+        crate::bail_if!(
+            record.encode().len() > MAX_PENDING_BYTES,
+            InvalidOperation,
+            "{} exceeds replication size limit",
+            operation.as_wire_str()
+        );
         crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
         let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
             .with_term(record.term);
@@ -2348,11 +2331,11 @@ impl RedDBRuntime {
             if force_sync || sync_immediately {
                 primary
                     .try_append_logical_records(pending)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             } else {
                 primary
                     .try_append_logical_records_outbox_backed(pending)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             pending.clear();
             Ok(())
@@ -2531,7 +2514,7 @@ impl RedDBRuntime {
                 }
                 true
             })
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if batches.is_empty() {
             if boot_reconcile {
                 primary.mark_boot_projection_reconciled();
@@ -2604,7 +2587,7 @@ impl RedDBRuntime {
         if boot_reconcile {
             primary
                 .sync_durable_projections()
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             primary.mark_boot_projection_reconciled();
         }
         let retired_now = to_retire.len() >= 64;
@@ -2620,7 +2603,7 @@ impl RedDBRuntime {
         if retired_now {
             primary
                 .sync_durable_projections()
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if primary.needs_boot_projection_reconcile() {
                 self.inner.outbox_tracker.lock().invalidate();
                 return Ok(());
@@ -2630,11 +2613,11 @@ impl RedDBRuntime {
             for prev in to_retire {
                 store
                     .delete(OUTBOX_COLLECTION, prev)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             store
                 .append_deferred_store_wal_actions(capture.finish())
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.inner.outbox_tracker.lock().invalidate();
         }
         Ok(())
@@ -3933,7 +3916,7 @@ mod receipt_tests {
             let pp = dir.path().join("primary.rdb");
             let rp = dir.path().join("replica.rdb");
             let verify = |rt: &RedDBRuntime| {
-                assert!(rt.exec("QUEUE PEEK jobs COUNT 2").result.records.is_empty());
+                assert!(rt.rows("QUEUE PEEK jobs COUNT 2").is_empty());
                 let dead = rt.exec("QUEUE PEEK dead COUNT 2");
                 assert_eq!(dead.result.records.len(), 1);
                 assert_eq!(
@@ -3971,9 +3954,7 @@ mod receipt_tests {
                 let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
                 if expire {
                     assert!(primary
-                        .exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
-                        .result
-                        .records
+                        .rows("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
                         .is_empty());
                 } else {
                     primary.exec(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));

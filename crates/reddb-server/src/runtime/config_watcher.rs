@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn every_listed_setting_has_a_reader() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         let folder = tempfile::tempdir().expect("");
         let file = folder.path().join("config.json");
         std::fs::write(

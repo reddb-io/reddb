@@ -91,11 +91,11 @@ impl RedDBRuntime {
             }
             !uncommitted
         })?;
-        if uncommitted {
-            return Err(RedDBError::Query(format!(
-                "serialization conflict: table '{table}' has uncommitted rows; retry the schema change"
-            )));
-        }
+        crate::bail_if!(
+            uncommitted,
+            Query,
+            "serialization conflict: table '{table}' has uncommitted rows; retry the schema change"
+        );
         let found = columns
             .iter()
             .zip(without_value)
@@ -108,9 +108,7 @@ impl RedDBRuntime {
             Some(_) => "Give them a value first",
             None => "Add the column with a DEFAULT, or without NOT NULL",
         };
-        Err(RedDBError::Query(format!(
-            "column '{column}' in '{table}' can't be NOT NULL: {count} {rows} no value in it. {help}"
-        )))
+        Err(crate::err!(Query, "column '{column}' in '{table}' can't be NOT NULL: {count} {rows} no value in it. {help}"))
     }
 }
 

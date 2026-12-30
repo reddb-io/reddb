@@ -569,11 +569,10 @@ impl StagedIndexCollector {
             let Some(length) = spec.projector.project(entity, &mut self.key_buf)? else {
                 continue;
             };
-            if length > self.key_buf.len() {
-                return Err(StoreError::Serialization(
-                    "secondary key exceeds its bounded buffer".into(),
-                ));
-            }
+            crate::bail_if!(
+                length > self.key_buf.len(),
+                StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
+            );
             let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX + 8];
             posting[..length].copy_from_slice(&self.key_buf[..length]);
             posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
@@ -2983,31 +2982,21 @@ mod tests {
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
-                    let cnt = rt
-                        .exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
-                        .result
-                        .records[0]
+                    let cnt = rt.rows(&format!("SELECT COUNT(*) AS c FROM {tbl}"))[0]
                         .get("c")
                         .unwrap()
                         .clone();
                     assert_eq!(cnt, reddb_types::Value::Integer(rows + 64 - 10));
 
-                    let post_rows = rt
-                        .exec(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
-                        .result
-                        .records;
+                    let post_rows = rt.rows(&format!("SELECT id FROM {tbl} WHERE grp = 99"));
                     assert_eq!(post_rows.len(), 64);
 
-                    let updated_rows = rt
-                        .exec(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
-                        .result
-                        .records;
+                    let updated_rows =
+                        rt.rows(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"));
                     assert_eq!(updated_rows.len(), 10);
 
-                    let deleted_rows = rt
-                        .exec(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
-                        .result
-                        .records;
+                    let deleted_rows =
+                        rt.rows(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"));
                     assert!(deleted_rows.is_empty());
                 }
                 rt.graceful_shutdown(false).expect("");
@@ -3113,7 +3102,7 @@ mod tests {
             }
             {
                 let rt = open_disk_runtime(&path);
-                let hot_cnt = rt.exec("SELECT COUNT(*) AS c FROM hot_tbl").result.records[0]
+                let hot_cnt = rt.rows("SELECT COUNT(*) AS c FROM hot_tbl")[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3122,21 +3111,13 @@ mod tests {
                     reddb_types::Value::Integer(base_rows + expected_hot_inserts.len() as i64)
                 );
 
-                let live_via_idx = rt
-                    .exec("SELECT id FROM hot_tbl WHERE grp = 88")
-                    .result
-                    .records
-                    .len();
+                let live_via_idx = rt.rows("SELECT id FROM hot_tbl WHERE grp = 88").len();
                 assert_eq!(live_via_idx, expected_hot_inserts.len());
 
-                let updated_via_idx = rt
-                    .exec("SELECT id FROM hot_tbl WHERE grp = 55")
-                    .result
-                    .records
-                    .len();
+                let updated_via_idx = rt.rows("SELECT id FROM hot_tbl WHERE grp = 55").len();
                 assert_eq!(updated_via_idx, expected_hot_inserts.len() / 10);
 
-                let side_cnt = rt.exec("SELECT COUNT(*) AS c FROM side_tbl").result.records[0]
+                let side_cnt = rt.rows("SELECT COUNT(*) AS c FROM side_tbl")[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3209,22 +3190,13 @@ mod tests {
                 set_current_connection_id(103);
                 rt.exec("COMMIT");
                 clear_current_connection_id();
-                let c1 = rt
-                    .exec("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
-                    .result
-                    .records;
+                let c1 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id");
                 assert_eq!(c1.len(), 2);
 
-                let c2 = rt
-                    .exec("SELECT id FROM mvcc_t WHERE grp = 42")
-                    .result
-                    .records;
+                let c2 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 42");
                 assert!(c2.is_empty());
 
-                let c3 = rt
-                    .exec("SELECT id FROM mvcc_t WHERE grp = 43")
-                    .result
-                    .records;
+                let c3 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 43");
                 assert_eq!(c3.len(), 1);
 
                 rt.checkpoint().expect("");
@@ -3235,9 +3207,7 @@ mod tests {
                 let mut by_grp: BTreeMap<i64, usize> = BTreeMap::new();
                 for grp in [41, 42, 43] {
                     let n = rt
-                        .exec(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
-                        .result
-                        .records
+                        .rows(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
                         .len();
                     by_grp.insert(grp, n);
                 }
@@ -3245,7 +3215,7 @@ mod tests {
                 assert_eq!(by_grp[&42], 0);
                 assert_eq!(by_grp[&43], 1);
 
-                let total = rt.exec("SELECT COUNT(*) AS c FROM mvcc_t").result.records[0]
+                let total = rt.rows("SELECT COUNT(*) AS c FROM mvcc_t")[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3510,14 +3480,9 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE bulk_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, payload TEXT)",
-                )
-                .expect("");
-                rt.execute_query("CREATE INDEX idx_bulk_grp ON bulk_stage (grp)")
-                    .expect("");
-                rt.execute_query("CREATE INDEX idx_bulk_bucket ON bulk_stage (bucket)")
-                    .expect("");
+                rt.exec("CREATE TABLE bulk_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, payload TEXT)",);
+                rt.exec("CREATE INDEX idx_bulk_grp ON bulk_stage (grp)");
+                rt.exec("CREATE INDEX idx_bulk_bucket ON bulk_stage (bucket)");
 
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
@@ -3526,10 +3491,9 @@ mod tests {
                         .map(|id| format!("({id}, {}, {}, '{pad}-{id}')", id % 32, id % 64))
                         .collect::<Vec<_>>()
                         .join(",");
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO bulk_stage (id, grp, bucket, payload) VALUES {values}"
-                    ))
-                    .expect("");
+                    ));
                 }
                 let store = rt.db().store();
                 assert!(!store.get_collection("bulk_stage").expect("").has_backing());
@@ -3555,20 +3519,14 @@ mod tests {
             }
             {
                 let reopened = open_disk_runtime(&path);
-                let cnt = reopened
-                    .execute_query("SELECT COUNT(*) AS c FROM bulk_stage")
-                    .expect("");
+                let cnt = reopened.exec("SELECT COUNT(*) AS c FROM bulk_stage");
                 assert_eq!(
                     cnt.result.records[0].get("c"),
                     Some(&Value::Integer(total_rows))
                 );
-                let grp_rows = reopened
-                    .execute_query("SELECT id FROM bulk_stage WHERE grp = 7")
-                    .expect("");
+                let grp_rows = reopened.exec("SELECT id FROM bulk_stage WHERE grp = 7");
                 assert_eq!(grp_rows.result.records.len(), (total_rows / 32) as usize);
-                let bucket_rows = reopened
-                    .execute_query("SELECT id FROM bulk_stage WHERE bucket = 13")
-                    .expect("");
+                let bucket_rows = reopened.exec("SELECT id FROM bulk_stage WHERE bucket = 13");
                 assert_eq!(bucket_rows.result.records.len(), (total_rows / 64) as usize);
                 let findings = reopened.verify_persisted_indexes("bulk_stage").expect("");
                 assert!(findings.is_empty());
@@ -3587,16 +3545,10 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE spill_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, tag TEXT)",
-                )
-                .expect("");
-                rt.execute_query("CREATE INDEX idx_spill_grp ON spill_stage (grp)")
-                    .expect("");
-                rt.execute_query("CREATE INDEX idx_spill_bucket ON spill_stage (bucket)")
-                    .expect("");
-                rt.execute_query("CREATE INDEX idx_spill_tag ON spill_stage (tag)")
-                    .expect("");
+                rt.exec("CREATE TABLE spill_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, tag TEXT)",);
+                rt.exec("CREATE INDEX idx_spill_grp ON spill_stage (grp)");
+                rt.exec("CREATE INDEX idx_spill_bucket ON spill_stage (bucket)");
+                rt.exec("CREATE INDEX idx_spill_tag ON spill_stage (tag)");
 
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
@@ -3612,10 +3564,9 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join(",");
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO spill_stage (id, grp, bucket, tag) VALUES {values}"
-                    ))
-                    .expect("");
+                    ));
                 }
                 let store = rt.db().store();
                 STAGED_PUBLICATIONS.with(|count| count.set(0));
@@ -3640,16 +3591,12 @@ mod tests {
             }
             {
                 let reopened = open_disk_runtime(&path);
-                let cnt = reopened
-                    .execute_query("SELECT COUNT(*) AS c FROM spill_stage")
-                    .expect("");
+                let cnt = reopened.exec("SELECT COUNT(*) AS c FROM spill_stage");
                 assert_eq!(
                     cnt.result.records[0].get("c"),
                     Some(&Value::Integer(total_rows))
                 );
-                let by_tag = reopened
-                    .execute_query("SELECT id FROM spill_stage WHERE tag = 'tag-012345'")
-                    .expect("");
+                let by_tag = reopened.exec("SELECT id FROM spill_stage WHERE tag = 'tag-012345'");
                 assert_eq!(by_tag.result.records.len(), 1);
                 assert_eq!(
                     by_tag.result.records[0].get("id"),

@@ -1130,7 +1130,7 @@ mod tests {
     }
 
     fn initialized_server() -> AcpServer {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let response = server.dispatch(&request(
             1,
             "initialize",
@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     fn initialized_v2_server() -> AcpServer {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let response = server.dispatch(&request(
             1,
             "initialize",
@@ -1217,7 +1217,7 @@ mod tests {
 
     #[test]
     fn initialize_advertises_only_implemented_capabilities() {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(response) = server.dispatch(&request(
             1,
             "initialize",
@@ -1251,7 +1251,7 @@ mod tests {
 
     #[test]
     fn initialize_negotiates_v2_and_rejects_unsupported_versions() {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(missing_info) = server.dispatch(&request(
             1,
             "initialize",
@@ -1291,7 +1291,7 @@ mod tests {
             .is_empty());
         assert!(result.get("agentCapabilities").is_none());
 
-        let unsupported = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let unsupported = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(response) = unsupported.dispatch(&request(
             1,
             "initialize",
@@ -1301,7 +1301,7 @@ mod tests {
         };
         assert!(response.contains("-32022"));
 
-        let null_id = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let null_id = AcpServer::new(RedDBRuntime::mem());
         let message = object(vec![
             ("id", JsonValue::Null),
             ("jsonrpc", JsonValue::String("2.0".into())),
@@ -1364,7 +1364,7 @@ mod tests {
 
     #[test]
     fn session_creation_requires_initialize_and_rejects_external_mcp() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let server = AcpServer::new(runtime);
         let params = object(vec![
             (

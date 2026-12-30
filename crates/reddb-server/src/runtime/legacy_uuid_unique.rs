@@ -15,11 +15,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn check_legacy_uuid_writable(&self, table: &str) -> RedDBResult<()> {
-        if self.legacy_uuid_unique_diagnostic(table).is_some() {
-            return Err(RedDBError::InvalidOperation(format!(
-                "writes to '{table}' are blocked by legacy UUID UNIQUE repair; see the operator diagnostic"
-            )));
-        }
+        crate::bail_if!(self.legacy_uuid_unique_diagnostic(table).is_some(), InvalidOperation, "writes to '{table}' are blocked by legacy UUID UNIQUE repair; see the operator diagnostic");
         Ok(())
     }
 
@@ -133,15 +129,10 @@ impl RedDBRuntime {
             }
             finding.is_none()
         })?;
-        if (finding.is_some() || !plan.replacements.is_empty())
+        crate::bail_if!((finding.is_some() || !plan.replacements.is_empty())
             && !self.db().options().read_only
             && self.db().options().replication.role
-                != crate::replication::ReplicationRole::Standalone
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "legacy UUID UNIQUE on '{table}' requires offline standalone repair before starting replication"
-            )));
-        }
+                != crate::replication::ReplicationRole::Standalone, InvalidOperation, "legacy UUID UNIQUE on '{table}' requires offline standalone repair before starting replication");
         if finding.is_none() && plan.replacements.is_empty() && !hidden_legacy {
             if let Some(signature) = signature {
                 manager.remember_verified_uuid(signature);
@@ -294,11 +285,10 @@ impl UuidRepairPlan {
             } else {
                 0
             };
-            if !workspace.try_grow(row_bytes.saturating_add(256)) {
-                return Err(format!(
-                    "UUID repair of '{table}' exceeds the available memory budget"
-                ));
-            }
+            crate::bail_if!(
+                !workspace.try_grow(row_bytes.saturating_add(256)),
+                format!("UUID repair of '{table}' exceeds the available memory budget")
+            );
             if let Some(previous) = self.legacy_keys.insert((offset, bytes), entity.id) {
                 return Err(collision(table, name, bytes, previous, entity.id));
             }
@@ -312,12 +302,13 @@ impl UuidRepairPlan {
                     .as_ref()
                     .and_then(|schema| schema.iter().position(|c| c == name))
                     .unwrap_or(offset);
-                if new_row.columns.get(position) != value {
-                    return Err(format!(
+                crate::bail_if!(
+                    new_row.columns.get(position) != value,
+                    format!(
                         "ambiguous positional value in {table}.{name}, entity {}",
                         entity.id.raw()
-                    ));
-                }
+                    )
+                );
                 new_row.columns[position] = Value::Uuid(bytes);
             }
             if let Some(named) = &mut new_row.named {

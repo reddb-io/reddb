@@ -878,8 +878,8 @@ mod tests {
 
         as_role("analyst", Role::Read, &|| {
             let sql = "SELECT id, email FROM sec_msgs WHERE thread_id = 't-1'";
-            let projected = runtime.execute_query(sql).expect("");
-            let full = without_projected_decode(|| runtime.execute_query(sql).expect(""));
+            let projected = runtime.exec(sql);
+            let full = without_projected_decode(|| runtime.exec(sql));
             assert_eq!(projected.result.records.len(), 1);
             assert_eq!(
                 extract_column(&projected, "id"),

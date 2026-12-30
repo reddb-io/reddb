@@ -240,9 +240,7 @@ pub fn build_legacy_result_frame_with(
 }
 
 pub fn build_legacy_result_frame_in_place(out: &mut [u8]) -> Result<(), &'static str> {
-    if out.len() < 5 {
-        return Err("truncated legacy result buffer");
-    }
+    crate::bail_if!(out.len() < 5, "truncated legacy result buffer");
     let total = u32::try_from(out.len() - 4).map_err(|_| "legacy result exceeds frame length")?;
     out[..4].copy_from_slice(&total.to_le_bytes());
     out[4] = MSG_RESULT;
@@ -359,9 +357,7 @@ pub fn decode_value(data: &[u8], pos: &mut usize) -> WireValue {
 
 #[inline]
 pub fn try_decode_value(data: &[u8], pos: &mut usize) -> Result<WireValue, &'static str> {
-    if *pos >= data.len() {
-        return Err("missing value tag");
-    }
+    crate::bail_if!(*pos >= data.len(), "missing value tag");
 
     let tag = data[*pos];
     *pos += 1;
@@ -406,9 +402,7 @@ fn read_bytes<'a>(
     err: &'static str,
 ) -> Result<&'a [u8], &'static str> {
     let end = pos.saturating_add(len);
-    if end > data.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > data.len(), err);
     let bytes = &data[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -454,9 +448,10 @@ pub fn set_result_payload_row_count(
     row_count: u32,
 ) -> Result<(), &'static str> {
     let end = row_count_offset.saturating_add(4);
-    if end > buf.len() {
-        return Err("result payload row-count offset out of bounds");
-    }
+    crate::bail_if!(
+        end > buf.len(),
+        "result payload row-count offset out of bounds"
+    );
     buf[row_count_offset..end].copy_from_slice(&row_count.to_le_bytes());
     Ok(())
 }

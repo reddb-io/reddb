@@ -274,22 +274,22 @@ fn build_planner_prompt_for_round(
 
 pub fn parse_plan(raw: &str) -> RedDBResult<AskPlan> {
     let json = extract_json_object(raw)
-        .ok_or_else(|| RedDBError::Query("ASK planner returned no JSON plan object".into()))?;
-    let parsed: crate::json::Value = crate::json::from_str(json).map_err(|err| {
-        RedDBError::Query(format!("ASK planner returned invalid JSON plan: {err}"))
-    })?;
+        .ok_or_else(|| RedDBError::query("ASK planner returned no JSON plan object"))?;
+    let parsed: crate::json::Value = crate::json::from_str(json)
+        .map_err(|err| crate::err!(Query, "ASK planner returned invalid JSON plan: {err}"))?;
     let obj = parsed
         .as_object()
-        .ok_or_else(|| RedDBError::Query("ASK planner plan must be a JSON object".into()))?;
+        .ok_or_else(|| RedDBError::query("ASK planner plan must be a JSON object"))?;
 
     let intent_raw = obj
         .get("intent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| RedDBError::Query("ASK planner plan is missing `intent`".into()))?;
+        .ok_or_else(|| RedDBError::query("ASK planner plan is missing `intent`"))?;
     let intent = AskIntent::parse(intent_raw).ok_or_else(|| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "ASK planner returned an unknown intent `{intent_raw}`"
-        ))
+        )
     })?;
 
     let query = obj
@@ -336,11 +336,11 @@ fn parse_tool_call(value: &crate::json::Value) -> RedDBResult<Option<PlannerTool
     }
     let object = value
         .as_object()
-        .ok_or_else(|| RedDBError::Query("ASK planner `tool` must be an object or null".into()))?;
+        .ok_or_else(|| RedDBError::query("ASK planner `tool` must be an object or null"))?;
     let name = object
         .get("name")
         .and_then(crate::json::Value::as_str)
-        .ok_or_else(|| RedDBError::Query("ASK planner tool is missing `name`".into()))?;
+        .ok_or_else(|| RedDBError::query("ASK planner tool is missing `name`"))?;
     let arguments = object
         .get("arguments")
         .cloned()
@@ -398,8 +398,8 @@ fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {
 pub fn route_plan(plan: &AskPlan) -> RedDBResult<PlanRouting> {
     match plan.intent {
         AskIntent::Factual => match (&plan.query, &plan.tool) {
-            (Some(_), Some(_)) => Err(RedDBError::Query(
-                "ASK planner factual plan must choose exactly one of `query` or `tool`".to_string(),
+            (Some(_), Some(_)) => Err(RedDBError::query(
+                "ASK planner factual plan must choose exactly one of `query` or `tool`",
             )),
             (Some(rql), None) => {
                 route_query_candidate(rql, &[], &plan.rationale, QueryPhase::Final)
@@ -414,10 +414,9 @@ pub fn route_plan(plan: &AskPlan) -> RedDBResult<PlanRouting> {
                 }),
             ) => route_query_candidate(rql, params, purpose, *phase),
             (None, Some(call)) => Ok(PlanRouting::UseTool { call: call.clone() }),
-            (None, None) => Err(RedDBError::Query(
+            (None, None) => Err(RedDBError::query(
                 "ASK planner classified the question as factual but produced no query or \
-                     tool call"
-                    .to_string(),
+                     tool call",
             )),
         },
         AskIntent::HowTo => {
@@ -624,9 +623,10 @@ fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<
             suggestion: Vec::new(),
         });
     }
-    let output = response.output_text.as_deref().ok_or_else(|| {
-        RedDBError::Query("ASK planner returned neither text nor a tool call".into())
-    })?;
+    let output = response
+        .output_text
+        .as_deref()
+        .ok_or_else(|| RedDBError::query("ASK planner returned neither text nor a tool call"))?;
     parse_plan(output)
 }
 
@@ -698,17 +698,15 @@ where
                 let final_tool = tools
                     .iter()
                     .find(|tool| tool.name == "reddb_final_query")
-                    .ok_or_else(|| {
-                        RedDBError::Internal("ASK final query tool is unavailable".into())
-                    })?;
+                    .ok_or_else(|| RedDBError::internal("ASK final query tool is unavailable"))?;
                 let corrected = model.chat(&messages, std::slice::from_ref(final_tool))?;
                 plan = plan_from_chat_response(&corrected)?;
                 match route_plan(&plan)? {
                     terminal @ (PlanRouting::Execute { .. }
                     | PlanRouting::RefuseMutating { .. }) => terminal,
                     _ => {
-                        return Err(RedDBError::Query(
-                            "ASK final query correction must produce one final query".to_string(),
+                        return Err(RedDBError::query(
+                            "ASK final query correction must produce one final query",
                         ))
                     }
                 }
@@ -867,13 +865,14 @@ impl PlanBudget {
     }
 
     pub fn charge(&mut self, step: PlanStep) -> Result<(), BudgetExhausted> {
-        if self.executed.len() >= self.max_steps {
-            return Err(BudgetExhausted {
+        crate::bail_if!(
+            self.executed.len() >= self.max_steps,
+            BudgetExhausted {
                 attempted: step,
                 executed_steps: self.executed.len(),
                 max_steps: self.max_steps,
-            });
-        }
+            }
+        );
         self.executed.push(step);
         Ok(())
     }
@@ -936,12 +935,12 @@ mod tests {
         NarrowedSlice {
             collections: vec![
                 ScoredCollection {
-                    collection: "travelers".to_string(),
+                    collection: "travelers".into(),
                     score: 0.91,
                     columns: vec!["passport".to_string(), "name".to_string()],
                 },
                 ScoredCollection {
-                    collection: "trips".to_string(),
+                    collection: "trips".into(),
                     score: 0.44,
                     columns: vec!["passport".to_string(), "city".to_string()],
                 },
@@ -980,7 +979,7 @@ mod tests {
             self.responses
                 .borrow_mut()
                 .pop_front()
-                .ok_or_else(|| RedDBError::Internal("test model script exhausted".into()))
+                .ok_or_else(|| RedDBError::internal("test model script exhausted"))
         }
     }
 
@@ -995,7 +994,7 @@ mod tests {
         }
         crate::ai::AiChatResponse {
             provider: "test",
-            model: "test-model".to_string(),
+            model: "test-model".into(),
             output_text: None,
             tool_calls: vec![crate::ai::AiToolCall {
                 id: id.to_string(),
@@ -1005,7 +1004,7 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             total_tokens: None,
-            stop_reason: Some("tool_use".to_string()),
+            stop_reason: Some("tool_use".into()),
         }
     }
 
@@ -1192,8 +1191,8 @@ mod tests {
     #[test]
     fn native_query_tool_cannot_smuggle_a_final_phase() {
         let call = crate::ai::AiToolCall {
-            id: "call_1".to_string(),
-            name: "reddb_query".to_string(),
+            id: "call_1".into(),
+            name: "reddb_query".into(),
             arguments: {
                 crate::json!({
                     "sql": "SELECT 1",
@@ -1242,7 +1241,7 @@ mod tests {
             route.routing,
             PlanRouting::UseTool {
                 call: PlannerToolCall::FindField {
-                    field: "passport_number".to_string()
+                    field: "passport_number".into()
                 }
             }
         );
@@ -1358,7 +1357,7 @@ mod tests {
             Some(PlannerToolCall::Query {
                 rql: query,
                 params: Vec::new(),
-                purpose: "Answer the user's question from authorized rows".to_string(),
+                purpose: "Answer the user's question from authorized rows".into(),
                 phase: QueryPhase::Final,
             })
         );
@@ -1368,9 +1367,9 @@ mod tests {
     fn later_round_prompt_marks_tool_output_as_untrusted_data() {
         let observations = vec![PlannerObservation {
             call: PlannerToolCall::FindField {
-                field: "passport_number".to_string(),
+                field: "passport_number".into(),
             },
-            output: "[{\"collection\":\"travelers\"}]".to_string(),
+            output: "[{\"collection\":\"travelers\"}]".into(),
         }];
 
         let prompt =
@@ -1773,7 +1772,7 @@ mod tests {
         assert_eq!(
             calls.borrow().as_slice(),
             &[PlannerToolCall::FindField {
-                field: "passport_number".to_string()
+                field: "passport_number".into()
             }]
         );
         let prompts = prompts.borrow();
@@ -1927,11 +1926,11 @@ mod tests {
     fn plan_summary_includes_intent_and_query() {
         let plan = AskPlan {
             intent: AskIntent::Factual,
-            query: Some("SELECT * FROM travelers WHERE passport = 'FDD-1'".to_string()),
+            query: Some("SELECT * FROM travelers WHERE passport = 'FDD-1'".into()),
             tool: None,
             answer: String::new(),
             suggestion: Vec::new(),
-            rationale: "lookup".to_string(),
+            rationale: "lookup".into(),
         };
         let summary = plan.summary();
         assert!(summary.contains("intent=factual"));

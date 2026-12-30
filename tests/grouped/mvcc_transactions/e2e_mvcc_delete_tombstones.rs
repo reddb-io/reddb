@@ -26,9 +26,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
 }
 
 fn scanned_ids(rt: &RedDBRuntime, table: &str) -> Vec<i64> {
-    rt.exec(&format!("SELECT id FROM {table} ORDER BY id"))
-        .result
-        .records
+    rt.rows(&format!("SELECT id FROM {table} ORDER BY id"))
         .iter()
         .map(|record| match record.get("id") {
             Some(Value::Integer(id)) => *id,

@@ -9,6 +9,16 @@
     clippy::new_without_default
 )]
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
 #[doc(hidden)]
 pub mod catalog;
 mod clock;

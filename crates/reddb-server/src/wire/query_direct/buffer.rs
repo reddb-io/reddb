@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn unrepresentable_column_headers_return_errors_without_partial_results() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let name = "x".repeat(u16::MAX as usize + 1);
         let mut body = DirectResultBuffer::new(&runtime);
         body.header([name.as_str()].into_iter());
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn sparse_wildcard_metadata_counts_names_instead_of_available_values() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let query = reddb_rql::modes::parse_multi("SELECT * FROM sparse LIMIT 1").unwrap();
         let QueryExpr::Table(query) = query else {
             panic!()

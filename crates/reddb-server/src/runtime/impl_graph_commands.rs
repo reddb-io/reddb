@@ -39,17 +39,13 @@ impl RedDBRuntime {
                     record.set("depth", Value::Integer(visit.depth as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_neighborhood",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_neighborhood",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::ShortestPath {
                 source,
@@ -102,17 +98,13 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     limit.map(|n| n as usize),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_shortest_path",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_shortest_path",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Properties { source } => {
                 if let Some(node_ref) = source {
@@ -145,17 +137,13 @@ impl RedDBRuntime {
                         }
                     }
                     result.push(record);
-                    return Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: QueryMode::Sql,
-                        statement: "graph_properties",
-                        engine: "runtime-graph",
+                    return Ok(RuntimeQueryResult::select(
+                        raw_query.to_string(),
+                        QueryMode::Sql,
+                        "graph_properties",
+                        "runtime-graph",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 let res = self.graph_properties(None)?;
                 let mut result = UnifiedResult::with_columns(vec![
@@ -174,17 +162,13 @@ impl RedDBRuntime {
                 record.set("is_cyclic", Value::Boolean(res.is_cyclic));
                 record.set("density", Value::Float(res.density));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_properties",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_properties",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Traverse {
                 source,
@@ -217,17 +201,13 @@ impl RedDBRuntime {
                     record.set("depth", Value::Integer(visit.depth as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_traverse",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_traverse",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Centrality {
                 algorithm,
@@ -271,17 +251,13 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     Some(limit_usize.unwrap_or(100)),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_centrality",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_centrality",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Community {
                 algorithm,
@@ -328,17 +304,13 @@ impl RedDBRuntime {
                     )?;
                     result
                 };
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_community",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_community",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Components {
                 mode,
@@ -361,17 +333,13 @@ impl RedDBRuntime {
                     order_by.as_ref(),
                     limit.map(|n| n as usize),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_components",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_components",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Cycles { max_length } => {
                 let res = self.graph_cycles(*max_length as usize, 100, None)?;
@@ -383,17 +351,13 @@ impl RedDBRuntime {
                     record.set("length", Value::Integer(cycle.nodes.len() as i64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_cycles",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_cycles",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::Clustering => {
                 let res = self.graph_clustering(100, true, None)?;
@@ -414,17 +378,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(score.score));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_clustering",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_clustering",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             GraphCommand::TopologicalSort => {
                 let res = self.graph_topological_sort(None)?;
@@ -440,17 +400,13 @@ impl RedDBRuntime {
                     record.set("label", Value::text(node.label.clone()));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "graph_topological_sort",
-                    engine: "runtime-graph",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "graph_topological_sort",
+                    "runtime-graph",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
         }
     }
@@ -473,30 +429,30 @@ impl RedDBRuntime {
                 min_score_param,
                 text_param,
             } => {
-                if vector_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    vector_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SIMILAR $N vector parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                    )
+                );
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SIMILAR LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if min_score_param.is_some() {
-                    return Err(RedDBError::Query(
+                    )
+                );
+                crate::bail_if!(
+                    min_score_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SIMILAR MIN_SCORE $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
-                if text_param.is_some() {
-                    return Err(RedDBError::Query(
+                    )
+                );
+                crate::bail_if!(
+                    text_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SIMILAR TEXT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let search_vector = if let Some(query_text) = text {
                     use crate::application::ports::RuntimeEntityPort;
                     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
@@ -529,9 +485,11 @@ impl RedDBRuntime {
                         crate::ai::openai_embeddings_async(&transport, request).await
                     })
                     .and_then(|result| result)?;
-                    response.embeddings.into_iter().next().ok_or_else(|| {
-                        RedDBError::Query("embedding API returned no vectors".into())
-                    })?
+                    response
+                        .embeddings
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| RedDBError::query("embedding API returned no vectors"))?
                 } else {
                     vector.clone()
                 };
@@ -557,17 +515,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(sr.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_similar",
-                    engine: "runtime-search",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_similar",
+                    "runtime-search",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::Text {
                 query,
@@ -577,16 +531,18 @@ impl RedDBRuntime {
                 query_param,
                 limit_param,
             } => {
-                if query_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH TEXT $N query parameter was not bound before execution".to_string(),
-                    ));
-                }
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH TEXT LIMIT $N parameter was not bound before execution".to_string(),
-                    ));
-                }
+                crate::bail_if!(
+                    query_param.is_some(),
+                    RedDBError::query(
+                        "SEARCH TEXT $N query parameter was not bound before execution"
+                    )
+                );
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
+                        "SEARCH TEXT LIMIT $N parameter was not bound before execution"
+                    )
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 let scope = self.ai_scope();
                 let res =
@@ -621,17 +577,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_text",
-                    engine: "runtime-search",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_text",
+                    "runtime-search",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::Hybrid {
                 vector,
@@ -640,12 +592,12 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH HYBRID LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let res = self.search_hybrid(
                     vector.clone(),
                     query.clone(),
@@ -667,17 +619,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_hybrid",
-                    engine: "runtime-search",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_hybrid",
+                    "runtime-search",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::Multimodal {
                 query,
@@ -685,12 +633,12 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH MULTIMODAL LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 let res =
                     self.search_multimodal(query.clone(), collections, None, None, Some(*limit))?;
@@ -702,17 +650,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_multimodal",
-                    engine: "runtime-search",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_multimodal",
+                    "runtime-search",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::Index {
                 index,
@@ -722,12 +666,12 @@ impl RedDBRuntime {
                 exact,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH INDEX LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
                 let res = self.search_index(
                     index.clone(),
@@ -746,17 +690,13 @@ impl RedDBRuntime {
                     record.set("score", Value::Float(item.score as f64));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_index",
-                    engine: "runtime-search",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_index",
+                    "runtime-search",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::Context {
                 query,
@@ -766,12 +706,12 @@ impl RedDBRuntime {
                 depth,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH CONTEXT LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 use crate::application::SearchContextInput;
                 let input = SearchContextInput {
                     query: query.clone(),
@@ -815,17 +755,13 @@ impl RedDBRuntime {
                     record.set("kind", Value::text(kind.to_string()));
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_context",
-                    engine: "runtime-context",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_context",
+                    "runtime-context",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::SpatialRadius {
                 center_lat,
@@ -836,12 +772,12 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SPATIAL RADIUS LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 use crate::geo::haversine_km;
                 let read = self.spatial_read(collection, column)?;
                 let h3_candidates = self.h3_radius_candidate_ids(
@@ -921,12 +857,12 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    limit_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SPATIAL BBOX LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let read = self.spatial_read(collection, column)?;
                 let h3_candidates = self.h3_bbox_candidate_ids(
                     collection, column, *min_lat, *min_lon, *max_lat, *max_lon,
@@ -993,12 +929,7 @@ impl RedDBRuntime {
                 limit,
                 limit_param,
             } => {
-                if limit_param.is_some() {
-                    return Err(RedDBError::Query(
-                        "SEARCH SPATIAL WITHIN POLYGON LIMIT $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                crate::bail_if!(limit_param.is_some(), RedDBError::query("SEARCH SPATIAL WITHIN POLYGON LIMIT $N parameter was not bound before execution"));
                 let read = self.spatial_read(collection, column)?;
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
                 let db = self.inner.db.snapshot();
@@ -1031,17 +962,13 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "search_spatial_within_polygon",
-                    engine: "runtime-spatial",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    QueryMode::Sql,
+                    "search_spatial_within_polygon",
+                    "runtime-spatial",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             SearchCommand::SpatialNearest {
                 lat,
@@ -1051,12 +978,12 @@ impl RedDBRuntime {
                 column,
                 k_param,
             } => {
-                if k_param.is_some() {
-                    return Err(RedDBError::Query(
+                crate::bail_if!(
+                    k_param.is_some(),
+                    RedDBError::query(
                         "SEARCH SPATIAL NEAREST K $N parameter was not bound before execution"
-                            .to_string(),
-                    ));
-                }
+                    )
+                );
                 let read = self.spatial_read(collection, column)?;
                 let mut entities = Vec::new();
                 let mut hits = self
@@ -1162,10 +1089,11 @@ fn graph_order_metric_column(statement: &str, metric: &str) -> RedDBResult<&'sta
                 _ => "hop_count",
             })
         }
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(crate::err!(
+            Query,
             "unsupported ORDER BY metric '{metric}' for GRAPH {}",
             statement.trim_start_matches("graph_")
-        ))),
+        )),
     }
 }
 
@@ -1224,9 +1152,10 @@ fn parse_direction(s: &str) -> RedDBResult<RuntimeGraphDirection> {
         "outgoing" | "out" => Ok(RuntimeGraphDirection::Outgoing),
         "incoming" | "in" => Ok(RuntimeGraphDirection::Incoming),
         "both" | "any" => Ok(RuntimeGraphDirection::Both),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(crate::err!(
+            Query,
             "unknown direction: '{s}', expected outgoing|incoming|both"
-        ))),
+        )),
     }
 }
 
@@ -1236,9 +1165,7 @@ fn parse_path_algorithm(s: &str) -> RedDBResult<RuntimeGraphPathAlgorithm> {
         "dijkstra" => Ok(RuntimeGraphPathAlgorithm::Dijkstra),
         "astar" | "a*" => Ok(RuntimeGraphPathAlgorithm::AStar),
         "bellman_ford" | "bellmanford" => Ok(RuntimeGraphPathAlgorithm::BellmanFord),
-        _ => Err(RedDBError::Query(format!(
-            "unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford"
-        ))),
+        _ => Err(crate::err!(Query, "unknown path algorithm: '{s}', expected bfs|bidirectional_bfs|dijkstra|astar|bellman_ford")),
     }
 }
 
@@ -1246,9 +1173,10 @@ fn parse_traversal_strategy(s: &str) -> RedDBResult<RuntimeGraphTraversalStrateg
     match s.to_lowercase().as_str() {
         "bfs" => Ok(RuntimeGraphTraversalStrategy::Bfs),
         "dfs" => Ok(RuntimeGraphTraversalStrategy::Dfs),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(crate::err!(
+            Query,
             "unknown traversal strategy: '{s}', expected bfs|dfs"
-        ))),
+        )),
     }
 }
 
@@ -1259,9 +1187,7 @@ fn parse_centrality_algorithm(s: &str) -> RedDBResult<RuntimeGraphCentralityAlgo
         "betweenness" => Ok(RuntimeGraphCentralityAlgorithm::Betweenness),
         "eigenvector" => Ok(RuntimeGraphCentralityAlgorithm::Eigenvector),
         "pagerank" | "page_rank" => Ok(RuntimeGraphCentralityAlgorithm::PageRank),
-        _ => Err(RedDBError::Query(format!(
-            "unknown centrality algorithm: '{s}', expected degree|closeness|betweenness|eigenvector|pagerank"
-        ))),
+        _ => Err(crate::err!(Query, "unknown centrality algorithm: '{s}', expected degree|closeness|betweenness|eigenvector|pagerank")),
     }
 }
 
@@ -1271,9 +1197,10 @@ fn parse_community_algorithm(s: &str) -> RedDBResult<RuntimeGraphCommunityAlgori
             Ok(RuntimeGraphCommunityAlgorithm::LabelPropagation)
         }
         "louvain" => Ok(RuntimeGraphCommunityAlgorithm::Louvain),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(crate::err!(
+            Query,
             "unknown community algorithm: '{s}', expected label_propagation|louvain"
-        ))),
+        )),
     }
 }
 
@@ -1282,9 +1209,10 @@ fn parse_components_mode(s: &str) -> RedDBResult<RuntimeGraphComponentsMode> {
         "connected" => Ok(RuntimeGraphComponentsMode::Connected),
         "weak" | "weakly_connected" => Ok(RuntimeGraphComponentsMode::Weak),
         "strong" | "strongly_connected" => Ok(RuntimeGraphComponentsMode::Strong),
-        _ => Err(RedDBError::Query(format!(
+        _ => Err(crate::err!(
+            Query,
             "unknown components mode: '{s}', expected connected|weak|strong"
-        ))),
+        )),
     }
 }
 
@@ -1806,9 +1734,7 @@ mod spatial_cold_reopen_tests {
     fn spatial_ids(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         let column = if sql == SQL { "doc_id" } else { "entity_id" };
         let mut ids = rt
-            .exec(sql)
-            .result
-            .records
+            .rows(sql)
             .iter()
             .map(|row| row.get(column).unwrap().to_string())
             .collect::<Vec<_>>();
@@ -1852,7 +1778,7 @@ mod spatial_cold_reopen_tests {
             }
             RedDBRuntime::with_options(opts).unwrap()
         } else {
-            let rt = RedDBRuntime::in_memory().unwrap();
+            let rt = RedDBRuntime::mem();
             seed_places(&rt);
             rt
         };

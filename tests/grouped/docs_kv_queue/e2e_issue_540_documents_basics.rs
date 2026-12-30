@@ -103,9 +103,7 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
             "LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq",
         );
         runtime
-            .exec(sql)
-            .result
-            .records
+            .rows(sql)
             .into_iter()
             .map(|row| {
                 (
@@ -163,9 +161,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
             "LEFT JOIN text_docs d ON t.id = d.owner ORDER BY label, seq",
         );
         runtime
-            .exec(sql)
-            .result
-            .records
+            .rows(sql)
             .into_iter()
             .map(|row| {
                 (

@@ -178,30 +178,29 @@ pub struct AnthropicChatRequest {
     note = "use AiBatchClient::embed_batch for embeddings or openai_embeddings_async with AiTransport when token usage metadata is required"
 )]
 pub fn openai_embeddings(request: OpenAiEmbeddingRequest) -> RedDBResult<OpenAiEmbeddingResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI embedding model cannot be empty".to_string(),
-        ));
-    }
-    if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for embeddings".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("OpenAI embedding model cannot be empty")
+    );
+    crate::bail_if!(
+        request.inputs.is_empty(),
+        RedDBError::query("at least one input is required for embeddings")
+    );
 
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
     let payload =
         build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
 
     let (status, body) = http_post_json(&url, &request.api_key, &[], payload, 90)
-        .map_err(|err| RedDBError::Query(format!("OpenAI transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "OpenAI transport error: {err}"))?;
 
     if !(200..300).contains(&status) {
         let message = openai_error_message(&body)
             .unwrap_or_else(|| "OpenAI embeddings request failed".to_string());
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "OpenAI embeddings request failed (status {status}): {message}"
-        )));
+        );
     }
 
     parse_openai_embedding_response(&body)
@@ -209,14 +208,14 @@ pub fn openai_embeddings(request: OpenAiEmbeddingRequest) -> RedDBResult<OpenAiE
 
 #[deprecated(since = "1.0.0", note = "use openai_prompt_async with AiTransport")]
 pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".into()));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("OpenAI prompt model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("prompt cannot be empty")
+    );
 
     let url = format!(
         "{}/chat/completions",
@@ -232,14 +231,15 @@ pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptRespon
     );
 
     let (status, body) = http_post_json(&url, &request.api_key, &[], payload, 120)
-        .map_err(|err| RedDBError::Query(format!("OpenAI transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "OpenAI transport error: {err}"))?;
 
     if !(200..300).contains(&status) {
         let message = openai_error_message(&body)
             .unwrap_or_else(|| "OpenAI prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "OpenAI prompt request failed (status {status}): {message}"
-        )));
+        );
     }
 
     parse_openai_prompt_response(&body, &request.model)
@@ -247,19 +247,18 @@ pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptRespon
 
 #[deprecated(since = "1.0.0", note = "use anthropic_prompt_async with AiTransport")]
 pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPromptResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
-    }
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".into()));
-    }
+    crate::bail_if!(
+        request.api_key.trim().is_empty(),
+        RedDBError::query("Anthropic API key cannot be empty")
+    );
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("Anthropic model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("prompt cannot be empty")
+    );
 
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_prompt_payload(
@@ -273,14 +272,15 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
         ("anthropic-version", request.anthropic_version.as_str()),
     ];
     let (status, body) = http_post_json(&url, "", &extra, payload, 120)
-        .map_err(|err| RedDBError::Query(format!("Anthropic transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "Anthropic transport error: {err}"))?;
 
     if !(200..300).contains(&status) {
         let message = anthropic_error_message(&body)
             .unwrap_or_else(|| "Anthropic prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "Anthropic prompt request failed (status {status}): {message}"
-        )));
+        );
     }
 
     parse_anthropic_prompt_response(&body, &request.model)
@@ -290,16 +290,14 @@ pub async fn openai_embeddings_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiEmbeddingRequest,
 ) -> RedDBResult<OpenAiEmbeddingResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI embedding model cannot be empty".to_string(),
-        ));
-    }
-    if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for embeddings".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("OpenAI embedding model cannot be empty")
+    );
+    crate::bail_if!(
+        request.inputs.is_empty(),
+        RedDBError::query("at least one input is required for embeddings")
+    );
 
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
     let payload =
@@ -314,7 +312,7 @@ pub async fn openai_embeddings_async(
     let response = transport
         .request(http_req)
         .await
-        .map_err(|e| RedDBError::Query(e.to_string()))?;
+        .map_err(RedDBError::query)?;
 
     parse_openai_embedding_response(&response.body)
 }
@@ -323,14 +321,14 @@ pub async fn openai_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".into()));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("OpenAI prompt model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("prompt cannot be empty")
+    );
 
     let url = format!(
         "{}/chat/completions",
@@ -351,7 +349,7 @@ pub async fn openai_prompt_async(
     let response = transport
         .request(http_req)
         .await
-        .map_err(|e| RedDBError::Query(e.to_string()))?;
+        .map_err(RedDBError::query)?;
 
     if request.stream {
         parse_openai_streaming_prompt_response(&response.body, &request.model)
@@ -377,7 +375,7 @@ pub async fn openai_chat_async(
     let response = transport
         .request(http_req)
         .await
-        .map_err(|err| RedDBError::Query(err.to_string()))?;
+        .map_err(RedDBError::query)?;
     parse_openai_chat_response(&response.body, &request.model)
 }
 
@@ -385,14 +383,14 @@ pub fn openai_prompt_streaming(
     request: OpenAiPromptRequest,
     mut on_chunk: impl FnMut(&str) -> RedDBResult<()>,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI prompt model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".into()));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("OpenAI prompt model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("prompt cannot be empty")
+    );
 
     let url = format!(
         "{}/chat/completions",
@@ -428,7 +426,7 @@ pub fn openai_prompt_streaming(
 
     let mut response = req
         .send(payload)
-        .map_err(|err| RedDBError::Query(format!("OpenAI transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "OpenAI transport error: {err}"))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let body = response
@@ -437,9 +435,10 @@ pub fn openai_prompt_streaming(
             .unwrap_or_else(|err| format!("failed to read response body: {err}"));
         let message = openai_error_message(&body)
             .unwrap_or_else(|| "OpenAI prompt request failed".to_string());
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "OpenAI prompt request failed (status {status}): {message}"
-        )));
+        );
     }
 
     let mut model = request.model;
@@ -453,9 +452,9 @@ pub fn openai_prompt_streaming(
     let mut line = String::new();
     loop {
         line.clear();
-        let read = reader.read_line(&mut line).map_err(|err| {
-            RedDBError::Query(format!("failed to read OpenAI streaming response: {err}"))
-        })?;
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|err| crate::err!(Query, "failed to read OpenAI streaming response: {err}"))?;
         if read == 0 {
             break;
         }
@@ -473,9 +472,10 @@ pub fn openai_prompt_streaming(
         }
 
         let parsed = parse_json(data).map_err(|err| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "invalid OpenAI streaming prompt JSON response: {err}"
-            ))
+            )
         })?;
         let json = JsonValue::from(parsed);
         if let Some(value) = json.get("model").and_then(JsonValue::as_str) {
@@ -523,11 +523,10 @@ pub fn openai_prompt_streaming(
         }
     }
 
-    if chunks.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI streaming prompt response missing text content".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        chunks.is_empty(),
+        RedDBError::query("OpenAI streaming prompt response missing text content")
+    );
 
     let output_text = chunks.concat();
     let total_tokens = total_tokens.or_else(|| match (prompt_tokens, completion_tokens) {
@@ -551,19 +550,18 @@ pub async fn anthropic_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
-    }
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".into()));
-    }
+    crate::bail_if!(
+        request.api_key.trim().is_empty(),
+        RedDBError::query("Anthropic API key cannot be empty")
+    );
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("Anthropic model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("prompt cannot be empty")
+    );
 
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_prompt_payload(
@@ -581,7 +579,7 @@ pub async fn anthropic_prompt_async(
     let response = transport
         .request(http_req)
         .await
-        .map_err(|e| RedDBError::Query(e.to_string()))?;
+        .map_err(RedDBError::query)?;
 
     parse_anthropic_prompt_response(&response.body, &request.model)
 }
@@ -590,11 +588,10 @@ pub async fn anthropic_chat_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicChatRequest,
 ) -> RedDBResult<AiChatResponse> {
-    if request.api_key.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic API key cannot be empty".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request.api_key.trim().is_empty(),
+        RedDBError::query("Anthropic API key cannot be empty")
+    );
     validate_chat_request(&request.model, &request.chat)?;
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_chat_payload(&request.model, &request.chat);
@@ -607,7 +604,7 @@ pub async fn anthropic_chat_async(
     let response = transport
         .request(http_req)
         .await
-        .map_err(|err| RedDBError::Query(err.to_string()))?;
+        .map_err(RedDBError::query)?;
     parse_anthropic_chat_response(&response.body, &request.model)
 }
 
@@ -668,26 +665,25 @@ fn provider_error_message(body: &str) -> Option<String> {
 }
 
 fn validate_chat_request(model: &str, request: &AiChatRequest) -> RedDBResult<()> {
-    if model.trim().is_empty() {
-        return Err(RedDBError::Query("chat model cannot be empty".into()));
-    }
-    if request.messages.is_empty() {
-        return Err(RedDBError::Query(
-            "chat requires at least one message".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        model.trim().is_empty(),
+        RedDBError::query("chat model cannot be empty")
+    );
+    crate::bail_if!(
+        request.messages.is_empty(),
+        RedDBError::query("chat requires at least one message")
+    );
     for tool in &request.tools {
-        if tool.name.trim().is_empty() {
-            return Err(RedDBError::Query(
-                "chat tool name cannot be empty".to_string(),
-            ));
-        }
-        if tool.input_schema.as_object().is_none() {
-            return Err(RedDBError::Query(format!(
-                "chat tool `{}` input schema must be an object",
-                tool.name
-            )));
-        }
+        crate::bail_if!(
+            tool.name.trim().is_empty(),
+            RedDBError::query("chat tool name cannot be empty")
+        );
+        crate::bail_if!(
+            tool.input_schema.as_object().is_none(),
+            Query,
+            "chat tool `{}` input schema must be an object",
+            tool.name
+        );
     }
     Ok(())
 }
@@ -1001,7 +997,7 @@ fn parse_openai_prompt_response(
     requested_model: &str,
 ) -> RedDBResult<AiPromptResponse> {
     let parsed = parse_json(body)
-        .map_err(|err| RedDBError::Query(format!("invalid OpenAI prompt JSON response: {err}")))?;
+        .map_err(|err| crate::err!(Query, "invalid OpenAI prompt JSON response: {err}"))?;
     let json = JsonValue::from(parsed);
 
     let model = json
@@ -1011,13 +1007,13 @@ fn parse_openai_prompt_response(
         .to_string();
 
     let Some(choices) = json.get("choices").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "OpenAI prompt response missing 'choices' array".to_string(),
+        return Err(RedDBError::query(
+            "OpenAI prompt response missing 'choices' array",
         ));
     };
     let Some(first_choice) = choices.first() else {
-        return Err(RedDBError::Query(
-            "OpenAI prompt response contains no choices".to_string(),
+        return Err(RedDBError::query(
+            "OpenAI prompt response contains no choices",
         ));
     };
 
@@ -1035,7 +1031,7 @@ fn parse_openai_prompt_response(
                 .and_then(JsonValue::as_array)
                 .and_then(extract_text_from_parts)
         })
-        .ok_or_else(|| RedDBError::Query("OpenAI prompt response missing text content".into()))?;
+        .ok_or_else(|| RedDBError::query("OpenAI prompt response missing text content"))?;
 
     let prompt_tokens = json
         .get("usage")
@@ -1099,9 +1095,10 @@ fn parse_openai_streaming_prompt_response(
         }
 
         let parsed = parse_json(data).map_err(|err| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "invalid OpenAI streaming prompt JSON response: {err}"
-            ))
+            )
         })?;
         let json = JsonValue::from(parsed);
         if let Some(value) = json.get("model").and_then(JsonValue::as_str) {
@@ -1148,11 +1145,10 @@ fn parse_openai_streaming_prompt_response(
         }
     }
 
-    if chunks.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI streaming prompt response missing text content".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        chunks.is_empty(),
+        RedDBError::query("OpenAI streaming prompt response missing text content")
+    );
 
     let output_text = chunks.concat();
     let total_tokens = total_tokens.or_else(|| match (prompt_tokens, completion_tokens) {
@@ -1176,9 +1172,8 @@ fn parse_anthropic_prompt_response(
     body: &str,
     requested_model: &str,
 ) -> RedDBResult<AiPromptResponse> {
-    let parsed = parse_json(body).map_err(|err| {
-        RedDBError::Query(format!("invalid Anthropic prompt JSON response: {err}"))
-    })?;
+    let parsed = parse_json(body)
+        .map_err(|err| crate::err!(Query, "invalid Anthropic prompt JSON response: {err}"))?;
     let json = JsonValue::from(parsed);
 
     let model = json
@@ -1188,14 +1183,13 @@ fn parse_anthropic_prompt_response(
         .to_string();
 
     let Some(content_parts) = json.get("content").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "Anthropic prompt response missing 'content' array".to_string(),
+        return Err(RedDBError::query(
+            "Anthropic prompt response missing 'content' array",
         ));
     };
 
-    let output_text = extract_text_from_parts(content_parts).ok_or_else(|| {
-        RedDBError::Query("Anthropic prompt response missing text content".into())
-    })?;
+    let output_text = extract_text_from_parts(content_parts)
+        .ok_or_else(|| RedDBError::query("Anthropic prompt response missing text content"))?;
 
     let prompt_tokens = json
         .get("usage")
@@ -1232,23 +1226,25 @@ fn parse_anthropic_prompt_response(
 fn parse_tool_arguments(value: &JsonValue, provider: &str) -> RedDBResult<JsonValue> {
     if let Some(raw) = value.as_str() {
         let parsed = parse_json(raw).map_err(|err| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "invalid {provider} tool arguments JSON response: {err}"
-            ))
+            )
         })?;
         return Ok(JsonValue::from(parsed));
     }
     if value.as_object().is_some() {
         return Ok(value.clone());
     }
-    Err(RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "{provider} tool arguments must be a JSON object"
-    )))
+    ))
 }
 
 fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<AiChatResponse> {
     let parsed = parse_json(body)
-        .map_err(|err| RedDBError::Query(format!("invalid OpenAI chat JSON response: {err}")))?;
+        .map_err(|err| crate::err!(Query, "invalid OpenAI chat JSON response: {err}"))?;
     let json = JsonValue::from(parsed);
     let model = json
         .get("model")
@@ -1259,10 +1255,10 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
         .get("choices")
         .and_then(JsonValue::as_array)
         .and_then(|choices| choices.first())
-        .ok_or_else(|| RedDBError::Query("OpenAI chat response contains no choices".into()))?;
-    let message = first_choice.get("message").ok_or_else(|| {
-        RedDBError::Query("OpenAI chat response missing assistant message".into())
-    })?;
+        .ok_or_else(|| RedDBError::query("OpenAI chat response contains no choices"))?;
+    let message = first_choice
+        .get("message")
+        .ok_or_else(|| RedDBError::query("OpenAI chat response missing assistant message"))?;
     let output_text = message.get("content").and_then(|content| {
         content
             .as_str()
@@ -1280,28 +1276,27 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
         let id = item
             .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `id`".into()))?;
+            .ok_or_else(|| RedDBError::query("OpenAI tool call is missing `id`"))?;
         let function = item
             .get("function")
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `function`".into()))?;
+            .ok_or_else(|| RedDBError::query("OpenAI tool call is missing `function`"))?;
         let name = function
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `name`".into()))?;
+            .ok_or_else(|| RedDBError::query("OpenAI tool call is missing `name`"))?;
         let arguments = function
             .get("arguments")
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `arguments`".into()))?;
+            .ok_or_else(|| RedDBError::query("OpenAI tool call is missing `arguments`"))?;
         tool_calls.push(AiToolCall {
             id: id.to_string(),
             name: name.to_string(),
             arguments: parse_tool_arguments(arguments, "OpenAI")?,
         });
     }
-    if output_text.is_none() && tool_calls.is_empty() {
-        return Err(RedDBError::Query(
-            "OpenAI chat response contains neither text nor tool calls".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        output_text.is_none() && tool_calls.is_empty(),
+        RedDBError::query("OpenAI chat response contains neither text nor tool calls")
+    );
 
     let prompt_tokens = json
         .get("usage")
@@ -1339,14 +1334,12 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
 
 fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResult<AiChatResponse> {
     let parsed = parse_json(body)
-        .map_err(|err| RedDBError::Query(format!("invalid Anthropic chat JSON response: {err}")))?;
+        .map_err(|err| crate::err!(Query, "invalid Anthropic chat JSON response: {err}"))?;
     let json = JsonValue::from(parsed);
     let content = json
         .get("content")
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| {
-            RedDBError::Query("Anthropic chat response missing 'content' array".into())
-        })?;
+        .ok_or_else(|| RedDBError::query("Anthropic chat response missing 'content' array"))?;
     let output_text = extract_text_from_parts(content);
     let mut tool_calls = Vec::new();
     for block in content {
@@ -1356,25 +1349,24 @@ fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResu
         let id = block
             .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `id`".into()))?;
+            .ok_or_else(|| RedDBError::query("Anthropic tool call is missing `id`"))?;
         let name = block
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `name`".into()))?;
+            .ok_or_else(|| RedDBError::query("Anthropic tool call is missing `name`"))?;
         let arguments = block
             .get("input")
-            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `input`".into()))?;
+            .ok_or_else(|| RedDBError::query("Anthropic tool call is missing `input`"))?;
         tool_calls.push(AiToolCall {
             id: id.to_string(),
             name: name.to_string(),
             arguments: parse_tool_arguments(arguments, "Anthropic")?,
         });
     }
-    if output_text.is_none() && tool_calls.is_empty() {
-        return Err(RedDBError::Query(
-            "Anthropic chat response contains neither text nor tool calls".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        output_text.is_none() && tool_calls.is_empty(),
+        RedDBError::query("Anthropic chat response contains neither text nor tool calls")
+    );
     let prompt_tokens = json
         .get("usage")
         .and_then(|usage| usage.get("input_tokens"))
@@ -1408,9 +1400,8 @@ fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResu
 }
 
 fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingResponse> {
-    let parsed = parse_json(body).map_err(|err| {
-        RedDBError::Query(format!("invalid OpenAI embeddings JSON response: {err}"))
-    })?;
+    let parsed = parse_json(body)
+        .map_err(|err| crate::err!(Query, "invalid OpenAI embeddings JSON response: {err}"))?;
     let json = JsonValue::from(parsed);
 
     let model = json
@@ -1420,9 +1411,7 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
         .to_string();
 
     let Some(data) = json.get("data").and_then(JsonValue::as_array) else {
-        return Err(RedDBError::Query(
-            "OpenAI response missing 'data' array".to_string(),
-        ));
+        return Err(RedDBError::query("OpenAI response missing 'data' array"));
     };
 
     let mut rows: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
@@ -1434,21 +1423,20 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
             .unwrap_or(position);
 
         let Some(embedding_values) = item.get("embedding").and_then(JsonValue::as_array) else {
-            return Err(RedDBError::Query(
-                "OpenAI response contains item without 'embedding' array".to_string(),
+            return Err(RedDBError::query(
+                "OpenAI response contains item without 'embedding' array",
             ));
         };
-        if embedding_values.is_empty() {
-            return Err(RedDBError::Query(
-                "OpenAI response contains empty embedding vector".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            embedding_values.is_empty(),
+            RedDBError::query("OpenAI response contains empty embedding vector")
+        );
 
         let mut embedding = Vec::with_capacity(embedding_values.len());
         for value in embedding_values {
             let Some(number) = value.as_f64() else {
-                return Err(RedDBError::Query(
-                    "OpenAI response contains non-numeric embedding value".to_string(),
+                return Err(RedDBError::query(
+                    "OpenAI response contains non-numeric embedding value",
                 ));
             };
             embedding.push(number as f32);
@@ -1498,8 +1486,8 @@ pub(crate) mod tests {
                 AiChatMessage::Assistant {
                     content: None,
                     tool_calls: vec![AiToolCall {
-                        id: "call_1".to_string(),
-                        name: "reddb_find_field".to_string(),
+                        id: "call_1".into(),
+                        name: "reddb_find_field".into(),
                         arguments: object(vec![(
                             "field",
                             JsonValue::String("passport_number".into()),
@@ -1507,14 +1495,14 @@ pub(crate) mod tests {
                     }],
                 },
                 AiChatMessage::ToolResult {
-                    call_id: "call_1".to_string(),
-                    name: "reddb_find_field".to_string(),
-                    content: "authorized result".to_string(),
+                    call_id: "call_1".into(),
+                    name: "reddb_find_field".into(),
+                    content: "authorized result".into(),
                 },
             ],
             tools: vec![AiToolDefinition {
-                name: "reddb_find_field".to_string(),
-                description: "Find a visible field".to_string(),
+                name: "reddb_find_field".into(),
+                description: "Find a visible field".into(),
                 input_schema: object(vec![("type", JsonValue::String("object".into()))]),
             }],
             temperature: Some(0.0),
@@ -1973,9 +1961,9 @@ pub(crate) mod tests {
             }
         });
         let prompt = |stream| OpenAiPromptRequest {
-            api_key: "key".to_string(),
-            model: "a-model".to_string(),
-            prompt: "hello".to_string(),
+            api_key: "key".into(),
+            model: "a-model".into(),
+            prompt: "hello".into(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
@@ -2006,9 +1994,9 @@ pub(crate) mod tests {
     async fn openai_prompt_async_rejects_empty_model() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
         let request = OpenAiPromptRequest {
-            api_key: "key".to_string(),
-            model: "  ".to_string(),
-            prompt: "hello".to_string(),
+            api_key: "key".into(),
+            model: "  ".into(),
+            prompt: "hello".into(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
@@ -2023,9 +2011,9 @@ pub(crate) mod tests {
     async fn openai_prompt_async_rejects_empty_prompt() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
         let request = OpenAiPromptRequest {
-            api_key: "key".to_string(),
-            model: "gpt-4.1-mini".to_string(),
-            prompt: "".to_string(),
+            api_key: "key".into(),
+            model: "gpt-4.1-mini".into(),
+            prompt: "".into(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
@@ -2315,9 +2303,9 @@ pub(crate) mod tests {
 
         let req = OpenAiCompatChatRequest {
             api_base: base.clone(),
-            api_key: "sk-test".to_string(),
-            model: "custom-model".to_string(),
-            prompt: "say hi".to_string(),
+            api_key: "sk-test".into(),
+            model: "custom-model".into(),
+            prompt: "say hi".into(),
             extra_headers: vec![("X-Custom-Tag".to_string(), "abc".to_string())],
             ..Default::default()
         };
@@ -2358,8 +2346,8 @@ pub(crate) mod tests {
 
         let req = OpenAiCompatEmbeddingsRequest {
             api_base: base,
-            api_key: "sk-emb".to_string(),
-            model: "embed-model".to_string(),
+            api_key: "sk-emb".into(),
+            model: "embed-model".into(),
             inputs: vec!["hello".to_string()],
             dimensions: Some(2),
             extra_headers: vec![],
@@ -2383,9 +2371,9 @@ pub(crate) mod tests {
 
         let req = OpenAiCompatChatRequest {
             api_base: base,
-            api_key: "bad".to_string(),
-            model: "m".to_string(),
-            prompt: "hi".to_string(),
+            api_key: "bad".into(),
+            model: "m".into(),
+            prompt: "hi".into(),
             ..Default::default()
         };
         let err = openai_compat_chat(req).unwrap_err().to_string();
@@ -2397,9 +2385,9 @@ pub(crate) mod tests {
     fn openai_compat_chat_rejects_empty_model_and_prompt() {
         let req = OpenAiCompatChatRequest {
             api_base: "http://localhost:1".to_string(),
-            api_key: "k".to_string(),
-            model: "  ".to_string(),
-            prompt: "hi".to_string(),
+            api_key: "k".into(),
+            model: "  ".into(),
+            prompt: "hi".into(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
@@ -2410,9 +2398,9 @@ pub(crate) mod tests {
 
         let req = OpenAiCompatChatRequest {
             api_base: "http://localhost:1".to_string(),
-            api_key: "k".to_string(),
-            model: "m".to_string(),
-            prompt: "  ".to_string(),
+            api_key: "k".into(),
+            model: "m".into(),
+            prompt: "  ".into(),
             temperature: None,
             seed: None,
             max_output_tokens: None,
@@ -2468,7 +2456,7 @@ pub(crate) mod tests {
 
     #[test]
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE gateway_docs (id INT, body TEXT)");
         let error = runtime.exec_err(
             "INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'",
@@ -2480,7 +2468,7 @@ pub(crate) mod tests {
 
     #[test]
     fn embed_reports_a_failure_and_stores_nothing() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         let run = |sql: &str| runtime.execute_query(sql);
         for sql in [
             "CREATE TABLE src (id INT, body TEXT)",
@@ -2538,7 +2526,7 @@ pub(crate) mod tests {
     ) -> (crate::RedDBRuntime, Arc<std::sync::atomic::AtomicUsize>) {
         let (base, count) = spawn_counting_embeddings();
         std::env::set_var("REDDB_VENICE_API_KEY", "synthetic");
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec(&format!(
             "SET CONFIG ai.providers.venice.base_url = '{base}'"
         ));
@@ -3045,9 +3033,9 @@ pub(crate) mod tests {
     async fn anthropic_prompt_async_rejects_empty_api_key() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
         let request = AnthropicPromptRequest {
-            api_key: "  ".to_string(),
-            model: "claude-3-5-haiku-latest".to_string(),
-            prompt: "hello".to_string(),
+            api_key: "  ".into(),
+            model: "claude-3-5-haiku-latest".into(),
+            prompt: "hello".into(),
             temperature: None,
             max_output_tokens: None,
             api_base: "https://api.anthropic.com/v1".to_string(),
@@ -3195,14 +3183,14 @@ impl AiProvider {
                 .unwrap_or_else(|| self.default_api_base().to_string()),
         };
         if !matches!(self, Self::Local) {
-            if endpoint.is_empty() {
-                return Err(crate::RedDBError::Query(format!(
-                    "missing {} endpoint; set {} or '{}' alongside the API key",
-                    self.token(),
-                    self.api_base_env_name(),
-                    provider_base_url_key(self),
-                )));
-            }
+            crate::bail_if!(
+                endpoint.is_empty(),
+                Query,
+                "missing {} endpoint; set {} or '{}' alongside the API key",
+                self.token(),
+                self.api_base_env_name(),
+                provider_base_url_key(self),
+            );
             validate_custom_provider_url(&endpoint)?;
         }
         Ok(endpoint)
@@ -3259,10 +3247,8 @@ pub fn parse_provider(name: &str) -> crate::RedDBResult<AiProvider> {
                 validate_custom_provider_url(name)?;
                 Ok(AiProvider::Custom(name.to_string()))
             } else {
-                Err(crate::RedDBError::Query(format!(
-                    "unsupported AI provider '{other}'; expected: openai, anthropic, groq, \
-                     openrouter, openai-compat, red-router, together, venice, ollama, deepseek, minimax, huggingface, local"
-                )))
+                Err(crate::err!(Query, "unsupported AI provider '{other}'; expected: openai, anthropic, groq, \
+                     openrouter, openai-compat, red-router, together, venice, ollama, deepseek, minimax, huggingface, local"))
             }
         }
     }
@@ -3281,12 +3267,12 @@ pub fn provider_models_key(provider: &AiProvider, modality: &str) -> String {
 
 pub fn validate_ai_config_key_on_write(key: &str) -> crate::RedDBResult<()> {
     let key = key.trim();
-    if key.starts_with("ai.") && key.ends_with(".base_url") && !key.starts_with("ai.providers.") {
-        return Err(crate::RedDBError::Query(format!(
-            "AI config key '{key}' uses the removed per-credential base-URL shape; set \
+    crate::bail_if!(
+        key.starts_with("ai.") && key.ends_with(".base_url") && !key.starts_with("ai.providers."),
+        Query,
+        "AI config key '{key}' uses the removed per-credential base-URL shape; set \
              'ai.providers.<provider>.base_url' instead (ADR-0068 clean break)"
-        )));
-    }
+    );
     Ok(())
 }
 
@@ -3372,13 +3358,14 @@ pub fn ensure_provider_supports_embeddings(provider: &AiProvider) -> crate::RedD
     if provider.supports_embeddings() {
         return Ok(());
     }
-    Err(crate::RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "the embeddings task pointer 'ai.embeddings.provider' names '{}', which \
          has no embeddings API. Point it at a capable provider ({}) — RedDB never silently \
          re-routes embeddings to a different provider than the one you named.",
         provider.token(),
         EMBEDDING_CAPABLE_PROVIDERS
-    )))
+    ))
 }
 
 pub fn resolve_embeddings_model<F>(provider: &AiProvider, kv_getter: &F) -> String
@@ -3577,12 +3564,13 @@ where
             return Ok(key);
         }
         reject_removed_credential_paths(provider, alias, &kv_getter)?;
-        return Err(crate::RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "credential '{alias}' not found for {}. Set env {} or store it in the vault at '{}'",
             provider.token(),
             provider.alias_key_env_name(alias),
             ai_api_secret_path(provider, alias),
-        )));
+        );
     }
     if let Some(key) = kv_getter(&ai_api_secret_path(provider, "default"))? {
         if !key.trim().is_empty() {
@@ -3609,23 +3597,23 @@ where
         return Ok(String::new());
     }
 
-    Err(crate::RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "missing {} API key. Set {} or store it in the vault at '{}'",
         provider.token(),
         provider.default_key_env_name(),
         ai_api_secret_path(provider, "default"),
-    )))
+    ))
 }
 
 fn validate_ai_secret_ref(secret_ref: &str) -> crate::RedDBResult<()> {
-    if !secret_ref
-        .to_ascii_lowercase()
-        .starts_with("red.secret.ai.")
-    {
-        return Err(crate::RedDBError::Query(format!(
-            "secret_ref '{secret_ref}' must reference a vault key under red.secret.ai.*"
-        )));
-    }
+    crate::bail_if!(
+        !secret_ref
+            .to_ascii_lowercase()
+            .starts_with("red.secret.ai."),
+        Query,
+        "secret_ref '{secret_ref}' must reference a vault key under red.secret.ai.*"
+    );
     Ok(())
 }
 
@@ -3675,13 +3663,13 @@ where
         removed_plaintext_config_key(provider, alias),
     ] {
         if let Some(value) = kv_getter(&removed)? {
-            if !value.trim().is_empty() {
-                return Err(crate::RedDBError::Query(format!(
-                    "AI credential found at removed path '{removed}'. The AI credential vault \
+            crate::bail_if!(
+                !value.trim().is_empty(),
+                Query,
+                "AI credential found at removed path '{removed}'. The AI credential vault \
                      path changed (issue #1745): store the token at '{new_path}' instead. The \
                      old vault path shape and the legacy plaintext config path are no longer read."
-                )));
-            }
+            );
         }
     }
     Ok(())
@@ -3837,23 +3825,22 @@ pub fn huggingface_embeddings(
     for input in inputs {
         let payload = crate::serde_json::json!({ "inputs": input }).to_string_compact();
         let (status, body_str) = http_post_json(&url, api_key, &[], payload, 90)
-            .map_err(|e| crate::RedDBError::Query(format!("HuggingFace API error: {e}")))?;
-        if !(200..300).contains(&status) {
-            return Err(crate::RedDBError::Query(format!(
-                "HuggingFace API error (status {status}): {body_str}"
-            )));
-        }
-        let body: JsonValue = crate::serde_json::from_str(&body_str).map_err(|e| {
-            crate::RedDBError::Query(format!("HuggingFace response parse error: {e}"))
-        })?;
+            .map_err(|e| crate::err!(Query, "HuggingFace API error: {e}"))?;
+        crate::bail_if!(
+            !(200..300).contains(&status),
+            Query,
+            "HuggingFace API error (status {status}): {body_str}"
+        );
+        let body: JsonValue = crate::serde_json::from_str(&body_str)
+            .map_err(|e| crate::err!(Query, "HuggingFace response parse error: {e}"))?;
         let vector: Vec<f32> = match &body {
             JsonValue::Array(outer) => outer
                 .iter()
                 .filter_map(|v| v.as_f64().map(|n| n as f32))
                 .collect(),
             _ => {
-                return Err(crate::RedDBError::Query(
-                    "unexpected HuggingFace embedding response format".to_string(),
+                return Err(crate::RedDBError::query(
+                    "unexpected HuggingFace embedding response format",
                 ))
             }
         };
@@ -3891,16 +3878,15 @@ pub fn huggingface_prompt(
         "parameters": JsonValue::Object(params)
     });
 
-    let (status, body_str) =
-        http_post_json(&url, api_key, &[], payload.to_string_compact(), 120)
-            .map_err(|e| crate::RedDBError::Query(format!("HuggingFace API error: {e}")))?;
-    if !(200..300).contains(&status) {
-        return Err(crate::RedDBError::Query(format!(
-            "HuggingFace API error (status {status}): {body_str}"
-        )));
-    }
+    let (status, body_str) = http_post_json(&url, api_key, &[], payload.to_string_compact(), 120)
+        .map_err(|e| crate::err!(Query, "HuggingFace API error: {e}"))?;
+    crate::bail_if!(
+        !(200..300).contains(&status),
+        Query,
+        "HuggingFace API error (status {status}): {body_str}"
+    );
     let body: JsonValue = crate::serde_json::from_str(&body_str)
-        .map_err(|e| crate::RedDBError::Query(format!("HuggingFace response parse error: {e}")))?;
+        .map_err(|e| crate::err!(Query, "HuggingFace response parse error: {e}"))?;
 
     let output_text = match &body {
         JsonValue::Array(arr) => arr
@@ -3978,21 +3964,20 @@ fn grpc_collect_embedding_inputs(
     if let Some(arr) = payload.get("inputs").and_then(|v| v.as_array()) {
         let mut out = Vec::with_capacity(arr.len());
         for (idx, v) in arr.iter().enumerate() {
-            let text = v.as_str().ok_or_else(|| {
-                crate::RedDBError::Query(format!("field 'inputs[{idx}]' must be a string"))
-            })?;
-            if text.trim().is_empty() {
-                return Err(crate::RedDBError::Query(format!(
-                    "field 'inputs[{idx}]' cannot be empty"
-                )));
-            }
+            let text = v
+                .as_str()
+                .ok_or_else(|| crate::err!(Query, "field 'inputs[{idx}]' must be a string"))?;
+            crate::bail_if!(
+                text.trim().is_empty(),
+                Query,
+                "field 'inputs[{idx}]' cannot be empty"
+            );
             out.push(text.to_string());
         }
-        if out.is_empty() {
-            return Err(crate::RedDBError::Query(
-                "field 'inputs' must be a non-empty array of strings".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            out.is_empty(),
+            crate::RedDBError::query("field 'inputs' must be a non-empty array of strings")
+        );
         return Ok(out);
     }
 
@@ -4005,8 +3990,8 @@ fn grpc_collect_embedding_inputs(
         return Ok(vec![single.to_string()]);
     }
 
-    Err(crate::RedDBError::Query(
-        "provide either 'input', 'inputs', or 'source_query'".to_string(),
+    Err(crate::RedDBError::query(
+        "provide either 'input', 'inputs', or 'source_query'",
     ))
 }
 
@@ -4017,7 +4002,7 @@ fn grpc_collect_inputs_from_source_query(
 ) -> crate::RedDBResult<Vec<String>> {
     let result = runtime
         .execute_query(source_query)
-        .map_err(|err| crate::RedDBError::Query(format!("source_query failed: {err}")))?;
+        .map_err(|err| crate::err!(Query, "source_query failed: {err}"))?;
 
     let source_mode = payload
         .get("source_mode")
@@ -4036,8 +4021,8 @@ fn grpc_collect_inputs_from_source_query(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    crate::RedDBError::Query(
-                        "field 'source_field' is required when source_mode='row'".to_string(),
+                    crate::RedDBError::query(
+                        "field 'source_field' is required when source_mode='row'",
                     )
                 })?;
             for rec in &result.result.records {
@@ -4066,17 +4051,17 @@ fn grpc_collect_inputs_from_source_query(
             }
         }
         other => {
-            return Err(crate::RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "field 'source_mode' must be 'row' or 'result' (got '{other}')"
-            )));
+            );
         }
     }
 
-    if out.is_empty() {
-        return Err(crate::RedDBError::Query(
-            "source_query produced zero non-empty text inputs".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        out.is_empty(),
+        crate::RedDBError::query("source_query produced zero non-empty text inputs")
+    );
     Ok(out)
 }
 
@@ -4098,14 +4083,13 @@ pub fn grpc_embeddings(
     }
     match &provider {
         AiProvider::Anthropic => {
-            return Err(crate::RedDBError::Query(
+            return Err(crate::RedDBError::query(
                 "Anthropic does not offer an embeddings API. \
                  Re-issue the request against an OpenAI-compatible \
                  provider (openai, ollama, openrouter, together, \
                  venice, red-router), HuggingFace, or a custom base URL — \
                  RedDB does not silently route embeddings to a \
-                 different provider than the one you named."
-                    .to_string(),
+                 different provider than the one you named.",
             ));
         }
         AiProvider::Local => {
@@ -4188,10 +4172,9 @@ fn grpc_embeddings_local(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            crate::RedDBError::Query(
+            crate::RedDBError::query(
                 "field 'model' is required for the local provider and must be the \
-                 registered local model name (see POST /ai/models)"
-                    .to_string(),
+                 registered local model name (see POST /ai/models)",
             )
         })?
         .to_string();
@@ -4294,16 +4277,14 @@ fn extra_header_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
 pub fn openai_compat_chat(
     request: OpenAiCompatChatRequest,
 ) -> RedDBResult<OpenAiCompatChatResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: model cannot be empty".to_string(),
-        ));
-    }
-    if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: prompt cannot be empty".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("openai-compat: model cannot be empty")
+    );
+    crate::bail_if!(
+        request.prompt.trim().is_empty(),
+        RedDBError::query("openai-compat: prompt cannot be empty")
+    );
 
     let url = format!(
         "{}/chat/completions",
@@ -4320,7 +4301,7 @@ pub fn openai_compat_chat(
 
     let extra = extra_header_refs(&request.extra_headers);
     let (status, body) = http_post_json(&url, &request.api_key, &extra, payload, 120)
-        .map_err(|err| RedDBError::Query(format!("openai-compat transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "openai-compat transport error: {err}"))?;
 
     if !(200..300).contains(&status) {
         let message = openai_error_message(&body).unwrap_or_else(|| {
@@ -4330,9 +4311,10 @@ pub fn openai_compat_chat(
                 body.clone()
             }
         });
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "openai-compat chat request failed (status {status}): {message}"
-        )));
+        );
     }
 
     let parsed = parse_openai_prompt_response(&body, &request.model)?;
@@ -4351,16 +4333,14 @@ pub fn openai_compat_chat(
 pub fn openai_compat_embeddings(
     request: OpenAiCompatEmbeddingsRequest,
 ) -> RedDBResult<OpenAiCompatEmbeddingsResponse> {
-    if request.model.trim().is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: embedding model cannot be empty".to_string(),
-        ));
-    }
-    if request.inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "openai-compat: at least one input is required".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request.model.trim().is_empty(),
+        RedDBError::query("openai-compat: embedding model cannot be empty")
+    );
+    crate::bail_if!(
+        request.inputs.is_empty(),
+        RedDBError::query("openai-compat: at least one input is required")
+    );
 
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
     let payload =
@@ -4368,7 +4348,7 @@ pub fn openai_compat_embeddings(
 
     let extra = extra_header_refs(&request.extra_headers);
     let (status, body) = http_post_json(&url, &request.api_key, &extra, payload, 90)
-        .map_err(|err| RedDBError::Query(format!("openai-compat transport error: {err}")))?;
+        .map_err(|err| crate::err!(Query, "openai-compat transport error: {err}"))?;
 
     if !(200..300).contains(&status) {
         let message = openai_error_message(&body).unwrap_or_else(|| {
@@ -4378,9 +4358,10 @@ pub fn openai_compat_embeddings(
                 body.clone()
             }
         });
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "openai-compat embeddings request failed (status {status}): {message}"
-        )));
+        );
     }
 
     let parsed = parse_openai_embedding_response(&body)?;
@@ -4449,22 +4430,21 @@ pub fn provider_mode_to_provider(mode: AiProviderMode) -> AiProvider {
 }
 
 pub(crate) fn validate_custom_provider_url(url: &str) -> crate::RedDBResult<()> {
-    let uri = url.parse::<http::Uri>().map_err(|_| {
-        crate::RedDBError::Query("AI endpoint must be an absolute http(s) URL".into())
-    })?;
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || uri.host().is_none_or(str::is_empty)
-        || uri
-            .authority()
-            .is_some_and(|authority| authority.as_str().contains('@'))
-        || uri.query().is_some()
-        || url.contains('#')
-    {
-        return Err(crate::RedDBError::Query(
+    let uri = url
+        .parse::<http::Uri>()
+        .map_err(|_| crate::RedDBError::query("AI endpoint must be an absolute http(s) URL"))?;
+    crate::bail_if!(
+        !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.host().is_none_or(str::is_empty)
+            || uri
+                .authority()
+                .is_some_and(|authority| authority.as_str().contains('@'))
+            || uri.query().is_some()
+            || url.contains('#'),
+        crate::RedDBError::query(
             "AI endpoint must be an absolute http(s) URL without userinfo, query or fragment"
-                .to_string(),
-        ));
-    }
+        )
+    );
     if std::env::var("REDDB_AI_ALLOW_PRIVATE_PROVIDERS")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
         .unwrap_or(false)
@@ -4512,11 +4492,7 @@ pub(crate) fn validate_custom_provider_url(url: &str) -> crate::RedDBResult<()> 
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
             }
         };
-        if private && !loopback {
-            return Err(crate::RedDBError::Query(format!(
-                "custom AI provider '{url}' targets a private or link-local address; set REDDB_AI_ALLOW_PRIVATE_PROVIDERS=1 to allow"
-            )));
-        }
+        crate::bail_if!(private && !loopback, Query, "custom AI provider '{url}' targets a private or link-local address; set REDDB_AI_ALLOW_PRIVATE_PROVIDERS=1 to allow");
     }
     Ok(())
 }

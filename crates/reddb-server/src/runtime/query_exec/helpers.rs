@@ -1101,7 +1101,7 @@ pub(crate) fn lookup_hash_conjunct(
     match conjunct {
         HashConjunct::Eq { key, .. } => idx_store
             .hash_lookup(table, lookup_name.as_ref(), key)
-            .map_err(|err| crate::RedDBError::Internal(format!("hash index lookup failed: {err}"))),
+            .map_err(|err| crate::err!(Internal, "hash index lookup failed: {err}")),
         HashConjunct::In { values, .. } => {
             if values.is_empty() {
                 return Ok(Vec::new().into());
@@ -1116,9 +1116,7 @@ pub(crate) fn lookup_hash_conjunct(
                             hash_lookup_key(value).expect("invariant: validated IN hash keys")
                         }),
                     )
-                    .map_err(|err| {
-                        crate::RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
-                    })?
+                    .map_err(|err| crate::err!(Internal, "hash IN index lookup failed: {err}"))?
                 {
                     return Ok(ids);
                 }
@@ -1658,7 +1656,7 @@ fn hash_eq_lookup(
         return idx_store
             .hash
             .lookup_union_owned(table, &name, keys)
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()));
+            .map_err(crate::RedDBError::internal);
     }
     if let Some((key, index)) = find_equality_index(filter, table, idx_store) {
         if resident_only {
@@ -1669,7 +1667,7 @@ fn hash_eq_lookup(
                     &index.hash_lookup_name(),
                     std::iter::once(key.as_slice()),
                 )
-                .map_err(|error| crate::RedDBError::Internal(error.to_string()));
+                .map_err(crate::RedDBError::internal);
         }
         return idx_store
             .hash_lookup(table, &index.hash_lookup_name(), &key)
@@ -1693,7 +1691,7 @@ fn hash_eq_lookup(
             if let Some(ids) = idx_store
                 .hash
                 .lookup_union_owned(table, &name, keys)
-                .map_err(|error| crate::RedDBError::Internal(error.to_string()))?
+                .map_err(crate::RedDBError::internal)?
             {
                 return Ok(Some(ids));
             }
@@ -1722,9 +1720,7 @@ pub(crate) fn hash_in_lookup_by_key(
         }
         let part = idx_store
             .hash_lookup(table, index_name, key.as_ref())
-            .map_err(|err| {
-                crate::RedDBError::Internal(format!("paged hash IN index lookup failed: {err}"))
-            })?;
+            .map_err(|err| crate::err!(Internal, "paged hash IN index lookup failed: {err}"))?;
         if !part.is_empty() {
             total_ids = total_ids.saturating_add(part.len());
             parts.push(part);

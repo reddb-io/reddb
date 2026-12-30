@@ -70,9 +70,7 @@ pub fn encode_bulk_json_payload(
 }
 
 pub fn decode_bulk_json_payload(payload: &[u8]) -> Result<BulkJsonPayload, BulkJsonError> {
-    if payload.len() < 2 {
-        return Err(BulkJsonError::PayloadTooShort);
-    }
+    crate::bail_if!(payload.len() < 2, BulkJsonError::PayloadTooShort);
 
     let mut pos = 0;
     let coll_len = read_u16(payload, &mut pos, BulkJsonError::MissingCollectionLength)? as usize;
@@ -86,9 +84,7 @@ pub fn decode_bulk_json_payload(payload: &[u8]) -> Result<BulkJsonPayload, BulkJ
 
     let nrows = read_u32(payload, &mut pos, BulkJsonError::MissingRowCount)? as usize;
     let remaining = payload.len().saturating_sub(pos);
-    if nrows > remaining / 4 {
-        return Err(BulkJsonError::RowCountOverflow);
-    }
+    crate::bail_if!(nrows > remaining / 4, BulkJsonError::RowCountOverflow);
     let mut json_payloads = Vec::with_capacity(nrows);
     for _ in 0..nrows {
         let json_len = read_u32(payload, &mut pos, BulkJsonError::MissingJsonLength)? as usize;
@@ -139,9 +135,7 @@ fn read_bytes<'a>(
     let Some(end) = pos.checked_add(len) else {
         return Err(err);
     };
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)

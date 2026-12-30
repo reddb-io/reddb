@@ -267,9 +267,8 @@ impl RedDBServer {
             Ok(v) => v,
             Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
         };
-        let obj = match parsed.as_object() {
-            Some(o) => o,
-            None => return json_error(400, "body must be a JSON object"),
+        let Some(obj) = parsed.as_object() else {
+            return json_error(400, "body must be a JSON object");
         };
         let target = match obj.get("target").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -288,14 +287,11 @@ impl RedDBServer {
             return response;
         }
 
-        let parsed_mode = match PolicyEnforcementMode::parse(&target) {
-            Some(m) => m,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid target `{target}` (expected `policy_only`)"),
-                );
-            }
+        let Some(parsed_mode) = PolicyEnforcementMode::parse(&target) else {
+            return json_error(
+                400,
+                format!("invalid target `{target}` (expected `policy_only`)"),
+            );
         };
         if parsed_mode != PolicyEnforcementMode::PolicyOnly {
             return json_error(
@@ -654,9 +650,8 @@ impl RedDBServer {
             Ok(v) => v,
             Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
         };
-        let obj = match parsed.as_object() {
-            Some(o) => o,
-            None => return json_error(400, "body must be a JSON object"),
+        let Some(obj) = parsed.as_object() else {
+            return json_error(400, "body must be a JSON object");
         };
         let principal = match obj.get("principal").and_then(|v| v.as_str()) {
             Some(s) => decode_user_arg(s),

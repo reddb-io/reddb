@@ -43,11 +43,10 @@ impl UnifiedStore {
                 "{label} requires paged mode"
             )));
         };
-        if page_id == 0 {
-            return Err(StoreError::Serialization(format!(
-                "{label} page is not set"
-            )));
-        }
+        crate::bail_if!(
+            page_id == 0,
+            StoreError::Serialization(format!("{label} page is not set"))
+        );
 
         let page = pager
             .read_page(page_id)

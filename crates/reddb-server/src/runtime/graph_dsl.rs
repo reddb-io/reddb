@@ -64,9 +64,7 @@ pub(super) fn resolve_graph_node_properties(
         (None, 0) => return Err(RedDBError::NotFound(source.to_string())),
         (None, 1) => named.expect("one matching label retained its visible node"),
         (None, count) => {
-            return Err(RedDBError::Query(format!(
-                "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id"
-            )))
+            crate::bail!(Query, "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id")
         }
     };
     if let Some(denied) = runtime.check_whole_rows(&collection)? {
@@ -128,9 +126,7 @@ pub(super) fn resolve_graph_node_id(graph: &GraphStore, input: &str) -> RedDBRes
 }
 
 pub(super) fn ambiguous_graph_node(input: &str, count: usize) -> RedDBError {
-    RedDBError::Query(format!(
-        "ambiguous graph node reference '{input}': matches {count} nodes by label; use the numeric id"
-    ))
+    crate::err!(Query, "ambiguous graph node reference '{input}': matches {count} nodes by label; use the numeric id")
 }
 
 pub(super) fn stored_node_to_runtime(node: StoredNode) -> RuntimeGraphNode {
@@ -640,9 +636,7 @@ pub(super) fn parse_runtime_filter_op(op: &str) -> RedDBResult<DslFilterOp> {
         "between" => Ok(DslFilterOp::Between),
         "is_null" | "is-null" => Ok(DslFilterOp::IsNull),
         "is_not_null" | "is-not-null" => Ok(DslFilterOp::IsNotNull),
-        other => Err(RedDBError::Query(format!(
-            "unsupported hybrid filter op: {other}"
-        ))),
+        other => Err(crate::err!(Query, "unsupported hybrid filter op: {other}")),
     }
 }
 

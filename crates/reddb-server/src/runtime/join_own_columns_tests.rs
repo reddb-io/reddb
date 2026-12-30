@@ -1,7 +1,7 @@
 use super::*;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for sql in statements {
         runtime.execute_query(sql).expect(sql);
     }

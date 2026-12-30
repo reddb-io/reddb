@@ -50,7 +50,7 @@ fn wait_for_result_blob_insertions(
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
@@ -94,9 +94,7 @@ fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| match record.get(column) {
             Some(Value::Text(text)) => text.to_string(),

@@ -393,11 +393,8 @@ fn dispatch_rpc_on_engine(
     engine: &Arc<OpenEngine>,
     request: &str,
 ) -> Result<(String, bool), (ReddbStatus, String)> {
-    let parsed = match json::from_str::<JsonValue>(request) {
-        Ok(value) => value,
-        Err(_) => {
-            return run_on_primary_session(engine, request, true);
-        }
+    let Ok(parsed) = json::from_str::<JsonValue>(request) else {
+        return run_on_primary_session(engine, request, true);
     };
     let id = parsed.get("id").cloned().unwrap_or(JsonValue::Null);
     let Some(method) = parsed.get("method").and_then(JsonValue::as_str) else {

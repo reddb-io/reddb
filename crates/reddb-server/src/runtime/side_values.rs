@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn delete_reads_the_tags_like_select() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let conditions = [
             ("tags.org = 'a'", Some("m0")),
             ("tags.org <> 'b'", None),
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn delete_by_tag_ignores_a_field_of_the_same_name() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         run(&rt, "CREATE TIMESERIES both RETENTION 700 d");
         run(&rt, "ALTER TABLE both SET APPEND_ONLY = false");
         for (metric, field, tag) in [("m0", "x", "y"), ("m1", "y", "x")] {
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn delete_with_a_subquery_reads_the_tags() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         series(&rt, "outer_tags");
         run(&rt, "CREATE TABLE keep (org TEXT)");
         run(&rt, "INSERT INTO keep (org) VALUES ('b')");
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn delete_stops_when_the_tags_are_missing() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         series(&rt, "lost");
         let store = rt.db().store();
         let catalog = store.get_collection("red.timeseries.series").expect("");
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn delete_by_vector_metadata_is_refused() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         run(&rt, "CREATE VECTOR vecs DIM 2 METRIC cosine");
         for (content, metadata) in [
             ("m0", "{org:'a'}"),

@@ -187,9 +187,7 @@ fn encode_leg_cut_v1(
 }
 
 fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
-    if raw.is_empty() {
-        return Err("empty leg range cut vector".to_string());
-    }
+    crate::bail_if!(raw.is_empty(), "empty leg range cut vector".to_string());
     let mut cuts = Vec::new();
     for item in raw.split(',') {
         let mut parts = item.split(':');
@@ -209,9 +207,10 @@ fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| format!("invalid epoch in leg cut '{item}'"))?;
-        if parts.next().is_some() || epoch == 0 || slot_start >= slot_end {
-            return Err(format!("invalid range bounds/epoch in leg cut '{item}'"));
-        }
+        crate::bail_if!(
+            parts.next().is_some() || epoch == 0 || slot_start >= slot_end,
+            format!("invalid range bounds/epoch in leg cut '{item}'")
+        );
         cuts.push(LegRangeCut {
             range_id,
             slot_start,
@@ -222,9 +221,10 @@ fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
     let mut sorted = cuts.clone();
     sorted.sort_unstable();
     sorted.dedup_by_key(|c| c.range_id);
-    if sorted.len() != cuts.len() {
-        return Err("duplicate range_id in leg cut vector".to_string());
-    }
+    crate::bail_if!(
+        sorted.len() != cuts.len(),
+        "duplicate range_id in leg cut vector".to_string()
+    );
     Ok(sorted)
 }
 
@@ -243,7 +243,7 @@ fn members_learn_the_tenant_of_a_create() {
     use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
     let create = "CREATE TABLE orders (id INT)";
     assert_eq!(with_its_tenant(create), create);
-    let member = crate::RedDBRuntime::in_memory().expect("");
+    let member = crate::RedDBRuntime::mem();
     set_current_tenant("o'neil".into());
     let sql = with_its_tenant(create).into_owned();
     assert_eq!(with_its_tenant(&sql), sql);
@@ -1326,9 +1326,10 @@ pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
             format!("invalid cluster peer `{entry}` (expected `node_id=<addr-or-kv-spec>`)")
         })?;
         let node_id = node_id_raw.trim();
-        if node_id.is_empty() {
-            return Err(format!("cluster peer `{entry}` has an empty node_id"));
-        }
+        crate::bail_if!(
+            node_id.is_empty(),
+            format!("cluster peer `{entry}` has an empty node_id")
+        );
         if spec.contains(';') || spec.starts_with("grpc=") || spec.starts_with("http=") {
             let mut grpc_addr = String::new();
             let mut http_addr = String::new();
@@ -1357,9 +1358,10 @@ pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
                     }
                 }
             }
-            if grpc_addr.is_empty() {
-                return Err(format!("cluster peer `{entry}` is missing `grpc=<addr>`"));
-            }
+            crate::bail_if!(
+                grpc_addr.is_empty(),
+                format!("cluster peer `{entry}` is missing `grpc=<addr>`")
+            );
             peers.push(ClusterPeerInfo {
                 node_id: node_id.to_string(),
                 grpc_addr,
@@ -1615,23 +1617,24 @@ pub struct WireTieringPolicy {
 
 impl WireTieringPolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if self.collection.trim().is_empty() {
-            return Err("tiering policy requires a non-empty `collection`".to_string());
-        }
-        if self.replication_factor == Some(0) {
-            return Err("replication_factor must include at least the owner".to_string());
-        }
-        if self.compress_third_replica && self.replication_factor != Some(3) {
-            return Err("compress_third_replica requires replication_factor 3".to_string());
-        }
+        crate::bail_if!(
+            self.collection.trim().is_empty(),
+            "tiering policy requires a non-empty `collection`".to_string()
+        );
+        crate::bail_if!(
+            self.replication_factor == Some(0),
+            "replication_factor must include at least the owner".to_string()
+        );
+        crate::bail_if!(
+            self.compress_third_replica && self.replication_factor != Some(3),
+            "compress_third_replica requires replication_factor 3".to_string()
+        );
         if self.seal_interval_ms > 0 || self.data_shards > 0 || self.parity_shards > 0 {
             let total = usize::from(self.data_shards) + usize::from(self.parity_shards);
-            if self.data_shards == 0 || self.parity_shards == 0 || total > 255 {
-                return Err(format!(
+            crate::bail_if!(self.data_shards == 0 || self.parity_shards == 0 || total > 255, format!(
                     "invalid Reed-Solomon scheme {}+{} in tiering policy (require k >= 1, m >= 1, k+m <= 255)",
                     self.data_shards, self.parity_shards
                 ));
-            }
         }
         Ok(())
     }
@@ -3555,7 +3558,7 @@ impl LiveClusterCoordinator {
     fn runtime_ref(&self) -> RedDBResult<&RedDBRuntime> {
         self.runtime
             .get()
-            .ok_or_else(|| RedDBError::Internal("cluster coordinator runtime not attached".into()))
+            .ok_or_else(|| RedDBError::internal("cluster coordinator runtime not attached"))
     }
 
     fn block_on_cluster<F: Future>(&self, fut: F) -> RedDBResult<F::Output> {
@@ -3568,9 +3571,10 @@ impl LiveClusterCoordinator {
                 return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
             }
         }
-        let handle = self.tokio_handle.get().ok_or_else(|| {
-            RedDBError::Internal("cluster coordinator tokio handle not attached".into())
-        })?;
+        let handle = self
+            .tokio_handle
+            .get()
+            .ok_or_else(|| RedDBError::internal("cluster coordinator tokio handle not attached"))?;
         Ok(handle.block_on(fut))
     }
 
@@ -4511,32 +4515,36 @@ impl LiveClusterCoordinator {
                 let current = catalog
                     .range(&id, RangeId::new(range.range_id))
                     .ok_or("missing predecessor for range update")?;
-                if current.version().value().checked_add(1) != Some(range.catalog_version) {
-                    return Err("stale placement proposal".into());
-                }
-                if active.contains(&(
-                    range.owner_id.clone(),
-                    range.collection.clone(),
-                    range.range_id,
-                )) {
-                    return Err("cannot transfer ownership to an active backfill target".into());
-                }
+                crate::bail_if!(
+                    current.version().value().checked_add(1) != Some(range.catalog_version),
+                    "stale placement proposal".into()
+                );
+                crate::bail_if!(
+                    active.contains(&(
+                        range.owner_id.clone(),
+                        range.collection.clone(),
+                        range.range_id,
+                    )),
+                    "cannot transfer ownership to an active backfill target".into()
+                );
                 let prev_owner = node_id_from_identity(current.owner());
-                if range.owner_id != prev_owner && draining.contains(&range.owner_id) {
-                    return Err(format!(
+                crate::bail_if!(
+                    range.owner_id != prev_owner && draining.contains(&range.owner_id),
+                    format!(
                         "cannot transfer ownership of `{}` range {} to draining member `{}`",
                         range.collection, range.range_id, range.owner_id
-                    ));
-                }
+                    )
+                );
                 for mirror_id in &range.hot_mirror_replicas {
-                    if draining.contains(mirror_id)
-                        && current.role_of(&node_identity_for_id(mirror_id)) == RangeRole::NoCopy
-                    {
-                        return Err(format!(
+                    crate::bail_if!(
+                        draining.contains(mirror_id)
+                            && current.role_of(&node_identity_for_id(mirror_id))
+                                == RangeRole::NoCopy,
+                        format!(
                             "cannot add draining member `{mirror_id}` as mirror for `{}` range {}",
                             range.collection, range.range_id
-                        ));
-                    }
+                        )
+                    );
                 }
                 if let Some(key) = spread_key {
                     if range.hot_mirror_replicas.len() >= current.hot_mirror_replicas().len() {
@@ -4550,12 +4558,10 @@ impl LiveClusterCoordinator {
                                     range.collection, range.range_id
                                 ));
                             };
-                            if !seen_domains.insert(val) {
-                                return Err(format!(
+                            crate::bail_if!(!seen_domains.insert(val), format!(
                                     "range update for `{}` range {} co-locates replicas in `{key}={val}`",
                                     range.collection, range.range_id
                                 ));
-                            }
                         }
                     }
                 }
@@ -4571,9 +4577,10 @@ impl LiveClusterCoordinator {
             .count();
         match proposal {
             BeginDrainMember { node_id } => {
-                if node_id.trim().is_empty() || !self.peers.read().contains_key(&node_id) {
-                    return Err(format!("member `{node_id}` is not a cluster member"));
-                }
+                crate::bail_if!(
+                    node_id.trim().is_empty() || !self.peers.read().contains_key(&node_id),
+                    format!("member `{node_id}` is not a cluster member")
+                );
                 let views = self.member_layout_views();
                 let max_placed_rf = self.max_placed_replication_factor();
                 crate::cluster::failure_domain::validate_drain_feasibility(
@@ -4607,28 +4614,28 @@ impl LiveClusterCoordinator {
                     reason,
                 )
                 .map_err(|err| err.to_string())?;
-                if !self.peers.read().contains_key(&node_id) {
-                    return Err(format!("member `{node_id}` is not a cluster member"));
-                }
+                crate::bail_if!(
+                    !self.peers.read().contains_key(&node_id),
+                    format!("member `{node_id}` is not a cluster member")
+                );
                 let catalog = self.catalog.read();
                 for range in promoted_ranges.iter().chain(replica_drops.iter()) {
                     let id = CollectionId::new(&range.collection).map_err(|e| e.to_string())?;
                     let current = catalog
                         .range(&id, RangeId::new(range.range_id))
                         .ok_or("missing predecessor for force-remove range update")?;
-                    if current.version().value().checked_add(1) != Some(range.catalog_version) {
-                        return Err("stale placement proposal".into());
-                    }
+                    crate::bail_if!(
+                        current.version().value().checked_add(1) != Some(range.catalog_version),
+                        "stale placement proposal".into()
+                    );
                 }
             }
             SetTieringPolicy { policy } => {
                 policy.validate()?;
                 if let Some(rf) = policy.replication_factor.map(usize::from) {
-                    if rf > members {
-                        return Err(format!(
+                    crate::bail_if!(rf > members, format!(
                             "replication_factor {rf} requires {rf} data members, only {members} configured"
                         ));
-                    }
                     if let Some(key) = spread_key {
                         crate::cluster::failure_domain::validate_collection_placement(
                             &self.member_layout_views(),
@@ -4639,16 +4646,15 @@ impl LiveClusterCoordinator {
                         .map_err(|err| err.to_string())?;
                     }
                     let id = CollectionId::new(&policy.collection).map_err(|e| e.to_string())?;
-                    if self
-                        .catalog
-                        .read()
-                        .ranges_for(&id)
-                        .any(|range| range.placement().replication_factor() != rf)
-                    {
-                        return Err(format!(
+                    crate::bail_if!(
+                        self.catalog
+                            .read()
+                            .ranges_for(&id)
+                            .any(|range| range.placement().replication_factor() != rf),
+                        format!(
                             "cannot change replication_factor for already placed collection `{id}`"
-                        ));
-                    }
+                        )
+                    );
                 }
             }
             EstablishCollection {
@@ -4664,26 +4670,21 @@ impl LiveClusterCoordinator {
                 } else {
                     self.initial_replication_factor(&collection, members)
                 };
-                if rf > members
+                crate::bail_if!(rf > members
                     || ranges.iter().any(|r| {
                         usize::from(r.replication_factor) != rf
                             || r.hot_mirror_replicas.len() + 1 != rf
-                    })
-                {
-                    return Err(format!(
+                    }), format!(
                         "placement for `{collection}` must match replication_factor {rf} on the leader"
                     ));
-                }
                 for r in &ranges {
                     for holder in std::iter::once(r.owner_id.as_str())
                         .chain(r.hot_mirror_replicas.iter().map(String::as_str))
                     {
-                        if draining.contains(holder) {
-                            return Err(format!(
+                        crate::bail_if!(draining.contains(holder), format!(
                                 "placement for `{collection}` range {} targets draining member `{holder}`",
                                 r.range_id
                             ));
-                        }
                     }
                 }
                 if let Some(key) = spread_key {
@@ -4706,12 +4707,10 @@ impl LiveClusterCoordinator {
                                     r.range_id
                                 ));
                             };
-                            if !seen_domains.insert(val) {
-                                return Err(format!(
+                            crate::bail_if!(!seen_domains.insert(val), format!(
                                     "placement for `{collection}` range {} co-locates replicas in `{key}={val}`",
                                     r.range_id
                                 ));
-                            }
                         }
                     }
                 }
@@ -4730,30 +4729,30 @@ impl LiveClusterCoordinator {
         let event = ClusterCatalogEvent::SetTieringPolicy {
             policy: policy.clone(),
         };
-        let payload =
-            serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let payload = serde_json::to_vec(&event).map_err(RedDBError::internal)?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "cluster failed to commit SetTieringPolicy: {}",
-                reply.error
-            )));
-        }
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "cluster failed to commit SetTieringPolicy: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         loop {
             self.sync_from_supervisor_log();
             if self.applied_cp_index.load(Ordering::Acquire) >= reply.index {
                 return Ok(policy);
             }
-            if Instant::now() >= deadline {
-                return Err(RedDBError::Internal(
-                    "tiering policy committed but local catalog has not caught up".into(),
-                ));
-            }
+            crate::bail_if!(
+                Instant::now() >= deadline,
+                RedDBError::internal(
+                    "tiering policy committed but local catalog has not caught up"
+                )
+            );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -4781,8 +4780,7 @@ impl LiveClusterCoordinator {
         time_bucket_ns: Option<u64>,
     ) -> RedDBResult<()> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
         if self.catalog.read().ranges_for(&coll_id).next().is_some() {
             self.shard_columns
                 .write()
@@ -4805,11 +4803,12 @@ impl LiveClusterCoordinator {
             .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
             .cloned()
             .collect();
-        if data_peers.is_empty() {
-            return Err(RedDBError::InvalidConfig(
-                "cluster has no active non-draining data members configured".into(),
-            ));
-        }
+        crate::bail_if!(
+            data_peers.is_empty(),
+            RedDBError::invalid_config(
+                "cluster has no active non-draining data members configured"
+            )
+        );
 
         let member_count = data_peers.len();
         let num_ranges = if self.config.ranges_per_collection > 0 {
@@ -4833,11 +4832,11 @@ impl LiveClusterCoordinator {
         } else {
             self.initial_replication_factor(collection, member_count)
         };
-        if rf > member_count {
-            return Err(RedDBError::InvalidConfig(format!(
-                "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
-            )));
-        }
+        crate::bail_if!(
+            rf > member_count,
+            InvalidConfig,
+            "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
+        );
         let strict_views = if let Some(key) = spread_key {
             let views = self.member_layout_views();
             crate::cluster::failure_domain::validate_collection_placement(
@@ -4846,9 +4845,7 @@ impl LiveClusterCoordinator {
                 Some(key),
                 None,
             )
-            .map_err(|err| {
-                RedDBError::InvalidConfig(format!("cannot place `{collection}`: {err}"))
-            })?;
+            .map_err(|err| crate::err!(InvalidConfig, "cannot place `{collection}`: {err}"))?;
             Some(views)
         } else {
             None
@@ -4875,10 +4872,11 @@ impl LiveClusterCoordinator {
                     None,
                 )
                 .map_err(|err| {
-                    RedDBError::InvalidConfig(format!(
+                    crate::err!(
+                        InvalidConfig,
                         "cannot satisfy strict `{key}` spread for `{collection}` range {}: {err}",
                         idx + 1
-                    ))
+                    )
                 })?
             } else {
                 let candidates = (1..member_count).map(|offset| {
@@ -4906,7 +4904,7 @@ impl LiveClusterCoordinator {
             wire_ranges.push(WireRangeOwnership {
                 collection: collection.to_string(),
                 range_id: (idx + 1) as u64,
-                shard_key_mode: "hash".to_string(),
+                shard_key_mode: "hash".into(),
                 slot_start,
                 slot_end,
                 owner_id,
@@ -4920,24 +4918,24 @@ impl LiveClusterCoordinator {
         let event = ClusterCatalogEvent::EstablishCollection {
             collection: collection.to_string(),
             shard_column: shard_column.to_string(),
-            shard_key_mode: "hash".to_string(),
+            shard_key_mode: "hash".into(),
             ranges: wire_ranges,
             time_bucket_ns,
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize catalog event: {err}"))?;
 
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
-            .map_err(|err| RedDBError::Internal(format!("propose collection placement: {err}")))?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "collection placement not committed by supervisor quorum: {}",
-                reply.error
-            )));
-        }
+            .map_err(|err| crate::err!(Internal, "propose collection placement: {err}"))?;
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "collection placement not committed by supervisor quorum: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
@@ -5197,11 +5195,10 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
     ) -> RedDBResult<Option<ClusterPeerInfo>> {
-        if peer.node_id.trim().is_empty() || peer.grpc_addr.trim().is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "join_member requires non-empty `node_id` and `grpc_addr`".into(),
-            ));
-        }
+        crate::bail_if!(
+            peer.node_id.trim().is_empty() || peer.grpc_addr.trim().is_empty(),
+            RedDBError::invalid_op("join_member requires non-empty `node_id` and `grpc_addr`")
+        );
         let normalized_id = peer.node_id.trim().to_string();
         let failure_domains = if peer.failure_domains.is_empty() {
             self.failure_domains.read().labels_for(&normalized_id)
@@ -5222,37 +5219,34 @@ impl LiveClusterCoordinator {
             if self.peer_info(&normalized.node_id).is_some() {
                 return Ok(None);
             }
-            if !self
-                .supervisor
-                .matches_inventory(&normalized.to_supervisor_peer())
-                .await
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "candidate is unavailable or has a different inventory".into(),
-                ));
-            }
-            if !self.supervisor.is_control_leader() || !self.supervisor.has_valid_cluster_lease() {
-                return Err(RedDBError::ReadOnly(
-                    "managed admission requires a leased leader".into(),
-                ));
-            }
+            crate::bail_if!(
+                !self
+                    .supervisor
+                    .matches_inventory(&normalized.to_supervisor_peer())
+                    .await,
+                RedDBError::invalid_op("candidate is unavailable or has a different inventory")
+            );
+            crate::bail_if!(
+                !self.supervisor.is_control_leader() || !self.supervisor.has_valid_cluster_lease(),
+                RedDBError::read_only("managed admission requires a leased leader")
+            );
         }
         let event = ClusterCatalogEvent::JoinMember {
             peer: normalized.clone(),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize JoinMember: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize JoinMember: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
-            .map_err(|err| RedDBError::Internal(format!("propose JoinMember: {err}")))?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "JoinMember not committed by supervisor quorum: {}",
-                reply.error
-            )));
-        }
+            .map_err(|err| crate::err!(Internal, "propose JoinMember: {err}"))?;
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "JoinMember not committed by supervisor quorum: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
@@ -5381,18 +5375,18 @@ impl LiveClusterCoordinator {
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(format!("scan reset {collection}: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "scan reset {collection}: {err}"))?;
         if to_delete.is_empty() {
             return Ok(0);
         }
         let _guard = LocalExecGuard::enter();
         store
             .stage_range_cursor(collection, range_id, None)
-            .map_err(|err| RedDBError::Internal(format!("reset {collection} position: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "reset {collection} position: {err}"))?;
         store
             .delete_batch(collection, &to_delete)
             .map(|deleted| deleted.len())
-            .map_err(|err| RedDBError::Internal(format!("reset {collection} range: {err}")))
+            .map_err(|err| crate::err!(Internal, "reset {collection} range: {err}"))
     }
 
     pub fn evict_unowned_ranges(&self) -> usize {
@@ -5473,30 +5467,30 @@ impl LiveClusterCoordinator {
         target_grpc_addr: &str,
     ) -> RedDBResult<(u64, u64)> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
         let range = {
             let catalog = self.catalog.read();
             catalog
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned()
                 .ok_or_else(|| {
-                    RedDBError::InvalidOperation(format!(
+                    crate::err!(
+                        InvalidOperation,
                         "range {collection}/{range_id} not found for backfill"
-                    ))
+                    )
                 })?
         };
-        if range.role_of(&self.local_identity) == RangeRole::NoCopy {
-            return Err(RedDBError::InvalidOperation(format!(
-                "node `{}` holds no copy of {collection}/{range_id} for backfill",
-                self.config.node_id
-            )));
-        }
-        if node_id_from_identity(range.owner()) == target_node_id {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot backfill the current owner of {collection}/{range_id}"
-            )));
-        }
+        crate::bail_if!(
+            range.role_of(&self.local_identity) == RangeRole::NoCopy,
+            InvalidOperation,
+            "node `{}` holds no copy of {collection}/{range_id} for backfill",
+            self.config.node_id
+        );
+        crate::bail_if!(
+            node_id_from_identity(range.owner()) == target_node_id,
+            InvalidOperation,
+            "cannot backfill the current owner of {collection}/{range_id}"
+        );
         self.stream_snapshot(&range, target_node_id, target_grpc_addr, false, None)
             .await
     }
@@ -5576,7 +5570,7 @@ impl LiveClusterCoordinator {
                 true
             },
         )
-        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "scan snapshot {collection}: {err}"))?;
         if !interned.is_empty() {
             let mut series_tags = Some(crate::runtime::load_timeseries_series_tags_map(
                 store, collection,
@@ -5613,7 +5607,7 @@ impl LiveClusterCoordinator {
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))
+        .map_err(|err| crate::err!(Internal, "scan snapshot {collection}: {err}"))
     }
 
     fn snapshot_metadata(
@@ -5622,7 +5616,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<Option<reddb_wire::replication::ChangeRecordJsonValue>> {
         Ok(coll
             .try_get_metadata(id, usize::MAX)
-            .map_err(|err| RedDBError::Internal(format!("snapshot metadata: {err}")))?
+            .map_err(|err| crate::err!(Internal, "snapshot metadata: {err}"))?
             .map(|m| {
                 crate::replication::cdc::server_json_to_wire_json(
                     crate::application::entity::metadata_to_json(&m),
@@ -5704,31 +5698,27 @@ impl LiveClusterCoordinator {
             let waiting = Instant::now();
             let write_state = range_lock.lock();
             if let Some(revision) = handoff_revision {
-                if write_state.handoff_revision()? != revision {
-                    return Err(RedDBError::InvalidOperation(
-                        "range changed during handoff".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    write_state.handoff_revision()? != revision,
+                    RedDBError::invalid_op("range changed during handoff")
+                );
             }
-            if self
-                .catalog
-                .read()
-                .range(range.collection(), range.range_id())
-                != Some(range)
-            {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "placement changed before backfill of {collection}/{range_id}"
-                )));
-            }
+            crate::bail_if!(
+                self.catalog
+                    .read()
+                    .range(range.collection(), range.range_id())
+                    != Some(range),
+                InvalidOperation,
+                "placement changed before backfill of {collection}/{range_id}"
+            );
             let mirror = self.range_mirror_state(collection, range_id);
             let state = mirror.state.lock();
-            if !matches!(state.snapshot, SnapshotInstall::Idle)
-                || self.range_install_incomplete(collection, range_id)
-            {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "snapshot incomplete for {collection}/{range_id}"
-                )));
-            }
+            crate::bail_if!(
+                !matches!(state.snapshot, SnapshotInstall::Idle)
+                    || self.range_install_incomplete(collection, range_id),
+                InvalidOperation,
+                "snapshot incomplete for {collection}/{range_id}"
+            );
             let snap_lsn = self.local_range_applied_lsn(collection, range_id);
             let lock_ms = waiting.elapsed().as_millis() as u64;
             let records = self.snapshot_rows(&runtime.db().store(), &wire_cur, term)?;
@@ -5787,16 +5777,13 @@ impl LiveClusterCoordinator {
                 .send_replicate_range_batch_rpc(target_grpc_addr, req, SNAPSHOT_CHUNK_TIMEOUT)
                 .await
                 .map_err(|err| {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "backfill {collection}/{range_id} chunk {idx} to {target_node_id}: {err}"
-                    ))
+                    )
                 })?;
-            if !reply.accepted || (is_final && reply.range_applied_lsn < snapshot_lsn) {
-                return Err(RedDBError::Internal(format!(
-                    "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
-                    reply.range_applied_lsn, reply.error
-                )));
-            }
+            crate::bail_if!(!reply.accepted || (is_final && reply.range_applied_lsn < snapshot_lsn), Internal, "backfill {collection}/{range_id} on {target_node_id}: expected LSN {snapshot_lsn}, got {} ({})",
+                    reply.range_applied_lsn, reply.error);
         }
         Ok((total_sent, snapshot_lsn))
     }
@@ -5844,7 +5831,10 @@ impl LiveClusterCoordinator {
         let range_id = expected.range_id().value();
         let source_node_id = node_id_from_identity(expected.owner());
         let target_peer = self.peer_info(target_node_id).ok_or_else(|| {
-            RedDBError::InvalidOperation(format!("unknown backfill target `{target_node_id}`"))
+            crate::err!(
+                InvalidOperation,
+                "unknown backfill target `{target_node_id}`"
+            )
         })?;
         struct Backfill<'a> {
             active: &'a Mutex<BTreeSet<(String, String, u64)>>,
@@ -5857,22 +5847,20 @@ impl LiveClusterCoordinator {
         }
         let placement = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
-        if self
-            .catalog
-            .read()
-            .range(expected.collection(), expected.range_id())
-            != Some(expected)
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "placement changed before backfill of {collection}/{range_id}"
-            )));
-        }
+        crate::bail_if!(
+            self.catalog
+                .read()
+                .range(expected.collection(), expected.range_id())
+                != Some(expected),
+            InvalidOperation,
+            "placement changed before backfill of {collection}/{range_id}"
+        );
         let key = (target_node_id.to_owned(), collection.to_owned(), range_id);
-        if !self.active_backfills.lock().insert(key.clone()) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "backfill already active for {collection}/{range_id} on {target_node_id}"
-            )));
-        }
+        crate::bail_if!(
+            !self.active_backfills.lock().insert(key.clone()),
+            InvalidOperation,
+            "backfill already active for {collection}/{range_id} on {target_node_id}"
+        );
         let _guard = Backfill {
             active: &self.active_backfills,
             key,
@@ -5915,7 +5903,10 @@ impl LiveClusterCoordinator {
                 .await;
         }
         let source_peer = self.peer_info(&source_node_id).ok_or_else(|| {
-            RedDBError::InvalidOperation(format!("unknown backfill source `{source_node_id}`"))
+            crate::err!(
+                InvalidOperation,
+                "unknown backfill source `{source_node_id}`"
+            )
         })?;
         let reply = self
             .supervisor
@@ -5930,16 +5921,14 @@ impl LiveClusterCoordinator {
             )
             .await
             .map_err(|err| {
-                RedDBError::Internal(format!(
-                    "remote BackfillRange {collection}/{range_id} from {source_node_id} -> {target_node_id}: {err}"
-                ))
+                crate::err!(Internal, "remote BackfillRange {collection}/{range_id} from {source_node_id} -> {target_node_id}: {err}")
             })?;
-        if !reply.ok || (fill_version.is_some() && !reply.mirror_replaced) {
-            return Err(RedDBError::Internal(format!(
-                "remote BackfillRange {collection}/{range_id} failed: {}",
-                reply.error
-            )));
-        }
+        crate::bail_if!(
+            !reply.ok || (fill_version.is_some() && !reply.mirror_replaced),
+            Internal,
+            "remote BackfillRange {collection}/{range_id} failed: {}",
+            reply.error
+        );
         Ok((reply.records_sent, reply.snapshot_lsn))
     }
 
@@ -6690,7 +6679,7 @@ impl LiveClusterCoordinator {
                 ok: false,
                 bytes_written: 0,
                 local_path: String::new(),
-                error: "erasure shard failed CRC32 verification on write".to_string(),
+                error: "erasure shard failed CRC32 verification on write".into(),
             };
         }
         let path = match self.archive_shard_file_path(
@@ -6824,23 +6813,20 @@ impl LiveClusterCoordinator {
                 };
             }
         };
-        let range = match self
+        let Some(range) = self
             .catalog
             .read()
             .range(&coll_id, RangeId::new(req.range_id))
             .cloned()
-        {
-            Some(r) => r,
-            None => {
-                return ClusterExportRangeArchiveReply {
-                    ok: false,
-                    error: format!(
-                        "range {}/{} not found in catalog",
-                        req.collection, req.range_id
-                    ),
-                    ..Default::default()
-                };
-            }
+        else {
+            return ClusterExportRangeArchiveReply {
+                ok: false,
+                error: format!(
+                    "range {}/{} not found in catalog",
+                    req.collection, req.range_id
+                ),
+                ..Default::default()
+            };
         };
         if range.role_of(&self.local_identity) == RangeRole::NoCopy {
             return ClusterExportRangeArchiveReply {
@@ -6944,17 +6930,17 @@ impl LiveClusterCoordinator {
         range_id: u64,
     ) -> RedDBResult<ClusterExportRangeArchiveReply> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
         let range = self
             .catalog
             .read()
             .range(&coll_id, RangeId::new(range_id))
             .cloned()
             .ok_or_else(|| {
-                RedDBError::InvalidOperation(format!(
+                crate::err!(
+                    InvalidOperation,
                     "range {collection}/{range_id} not found in cluster catalog"
-                ))
+                )
             })?;
 
         let owner_id = node_id_from_identity(range.owner());
@@ -6996,9 +6982,10 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        Err(RedDBError::Internal(format!(
+        Err(crate::err!(
+            Internal,
             "failed to export range archive {collection}/{range_id}: {last_err}"
-        )))
+        ))
     }
 
     pub async fn seal_range_to_erasure_archive(
@@ -7010,11 +6997,11 @@ impl LiveClusterCoordinator {
         archive_id: Option<String>,
     ) -> RedDBResult<WireRangeArchiveManifest> {
         let total_shards = usize::from(data_shards) + usize::from(parity_shards);
-        if data_shards == 0 || parity_shards == 0 || total_shards > 255 {
-            return Err(RedDBError::InvalidOperation(format!(
-                "invalid Reed-Solomon scheme {data_shards}+{parity_shards}"
-            )));
-        }
+        crate::bail_if!(
+            data_shards == 0 || parity_shards == 0 || total_shards > 255,
+            InvalidOperation,
+            "invalid Reed-Solomon scheme {data_shards}+{parity_shards}"
+        );
 
         let exported = self
             .fetch_authoritative_range_archive(collection, range_id)
@@ -7048,12 +7035,8 @@ impl LiveClusterCoordinator {
         if healthy.len() < total_shards {
             healthy = data_nodes;
         }
-        if healthy.len() < total_shards {
-            return Err(RedDBError::InvalidOperation(format!(
-                "erasure coding {data_shards}+{parity_shards} requires {total_shards} distinct data nodes, only {} available",
-                healthy.len()
-            )));
-        }
+        crate::bail_if!(healthy.len() < total_shards, InvalidOperation, "erasure coding {data_shards}+{parity_shards} requires {total_shards} distinct data nodes, only {} available",
+                healthy.len());
         let target_peers: Vec<ClusterPeerInfo> = healthy.into_iter().take(total_shards).collect();
 
         let compressed_len = exported.compressed_payload.len() as u64;
@@ -7064,7 +7047,7 @@ impl LiveClusterCoordinator {
             data_shards,
             parity_shards,
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
 
         let total_erasure_bytes: u64 = shards.iter().map(|s| s.bytes.len() as u64).sum();
         let shard_nodes: Vec<String> = target_peers.iter().map(|p| p.node_id.clone()).collect();
@@ -7075,9 +7058,7 @@ impl LiveClusterCoordinator {
             let coll = collection.to_string();
             let aid = archive_id.clone();
             let shard_idx = u32::from(shard.shard_index);
-            let file_bytes = shard
-                .encode_file()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let file_bytes = shard.encode_file().map_err(RedDBError::internal)?;
             set.spawn(async move {
                 let req = ClusterArchiveShardStoreRequest {
                     collection: coll,
@@ -7114,7 +7095,7 @@ impl LiveClusterCoordinator {
         }
         while let Some(joined) = set.join_next().await {
             joined
-                .map_err(|e| RedDBError::Internal(e.to_string()))?
+                .map_err(RedDBError::internal)?
                 .map_err(RedDBError::Internal)?;
         }
 
@@ -7142,19 +7123,18 @@ impl LiveClusterCoordinator {
         let event = ClusterCatalogEvent::RegisterArchive {
             manifest: manifest.clone(),
         };
-        let payload =
-            serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let payload = serde_json::to_vec(&event).map_err(RedDBError::internal)?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "cluster failed to commit RegisterArchive manifest: {}",
-                reply.error
-            )));
-        }
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "cluster failed to commit RegisterArchive manifest: {}",
+            reply.error
+        );
         self.apply_catalog_event(event);
         Ok(manifest)
     }
@@ -7183,11 +7163,10 @@ impl LiveClusterCoordinator {
         backup_path: &Path,
         archive_id: Option<String>,
     ) -> RedDBResult<RangeFileBackupOutcome> {
-        if backup_path.as_os_str().is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "backup path must not be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            backup_path.as_os_str().is_empty(),
+            RedDBError::invalid_op("backup path must not be empty")
+        );
         let exported = self
             .fetch_authoritative_range_archive(collection, range_id)
             .await?;
@@ -7216,8 +7195,7 @@ impl LiveClusterCoordinator {
             compressed_crc32,
             created_at_ms,
         };
-        let header_json =
-            serde_json::to_vec(&header).map_err(|e| RedDBError::Internal(e.to_string()))?;
+        let header_json = serde_json::to_vec(&header).map_err(RedDBError::internal)?;
         let mut envelope = Vec::with_capacity(
             RANGE_BACKUP_MAGIC.len()
                 + 1
@@ -7282,9 +7260,10 @@ impl LiveClusterCoordinator {
             .get(archive_id)
             .cloned()
             .ok_or_else(|| {
-                RedDBError::InvalidOperation(format!(
+                crate::err!(
+                    InvalidOperation,
                     "erasure archive `{archive_id}` not found in cluster catalog"
-                ))
+                )
             })?;
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -7339,10 +7318,9 @@ impl LiveClusterCoordinator {
             manifest.compressed_bytes_len,
             manifest.compressed_crc32,
         )
-        .map_err(|err| RedDBError::Internal(format!("Reed-Solomon decode failed: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "Reed-Solomon decode failed: {err}"))?;
 
-        let coll_id = CollectionId::new(&manifest.collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(&manifest.collection).map_err(RedDBError::invalid_op)?;
         let archived = ArchivedRangeReplica::new(
             coll_id,
             RangeId::new(manifest.range_id),
@@ -7351,9 +7329,7 @@ impl LiveClusterCoordinator {
             manifest.raw_crc32,
             CommitWatermark::new(manifest.watermark_term, manifest.watermark_lsn),
         );
-        let restored = archived
-            .restore()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let restored = archived.restore().map_err(RedDBError::internal)?;
 
         let ddl_opt = if manifest.ddl_sql.is_empty() {
             None
@@ -7408,50 +7384,48 @@ impl LiveClusterCoordinator {
         operator_reason: Option<&str>,
     ) -> RedDBResult<RangeRestoreOutcome> {
         let raw_file = std::fs::read(backup_path).map_err(|err| {
-            RedDBError::InvalidOperation(format!(
+            crate::err!(
+                InvalidOperation,
                 "read range backup {}: {err}",
                 backup_path.display()
-            ))
+            )
         })?;
-        if raw_file.len() < 17 || raw_file[0..4] != RANGE_BACKUP_MAGIC {
-            return Err(RedDBError::InvalidOperation(
-                "invalid range backup file magic (expected RDAR)".to_string(),
-            ));
-        }
-        if raw_file[4] != RANGE_BACKUP_VERSION {
-            return Err(RedDBError::InvalidOperation(format!(
-                "unsupported range backup version {}",
-                raw_file[4]
-            )));
-        }
+        crate::bail_if!(
+            raw_file.len() < 17 || raw_file[0..4] != RANGE_BACKUP_MAGIC,
+            RedDBError::invalid_op("invalid range backup file magic (expected RDAR)")
+        );
+        crate::bail_if!(
+            raw_file[4] != RANGE_BACKUP_VERSION,
+            InvalidOperation,
+            "unsupported range backup version {}",
+            raw_file[4]
+        );
         let header_len = u32::from_le_bytes(raw_file[5..9].try_into().unwrap()) as usize;
         let header_end = 9 + header_len;
-        if raw_file.len() < header_end + 8 {
-            return Err(RedDBError::InvalidOperation(
-                "range backup file truncated before payload".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            raw_file.len() < header_end + 8,
+            RedDBError::invalid_op("range backup file truncated before payload")
+        );
         let header: PhysicalRangeBackupHeader = serde_json::from_slice(&raw_file[9..header_end])
-            .map_err(|err| RedDBError::InvalidOperation(format!("invalid backup header: {err}")))?;
+            .map_err(|err| crate::err!(InvalidOperation, "invalid backup header: {err}"))?;
         let payload_len =
             u64::from_le_bytes(raw_file[header_end..header_end + 8].try_into().unwrap()) as usize;
         let payload_start = header_end + 8;
-        if raw_file.len() != payload_start + payload_len {
-            return Err(RedDBError::InvalidOperation(
-                "range backup payload length mismatch".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            raw_file.len() != payload_start + payload_len,
+            RedDBError::invalid_op("range backup payload length mismatch")
+        );
         let compressed_payload = raw_file[payload_start..].to_vec();
         let computed_comp_crc = crc32fast::hash(&compressed_payload);
-        if computed_comp_crc != header.compressed_crc32 {
-            return Err(RedDBError::InvalidOperation(format!(
-                "range backup compressed CRC32 mismatch: expected {:#010x}, computed {:#010x}",
-                header.compressed_crc32, computed_comp_crc
-            )));
-        }
+        crate::bail_if!(
+            computed_comp_crc != header.compressed_crc32,
+            InvalidOperation,
+            "range backup compressed CRC32 mismatch: expected {:#010x}, computed {:#010x}",
+            header.compressed_crc32,
+            computed_comp_crc
+        );
 
-        let coll_id = CollectionId::new(&header.collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(&header.collection).map_err(RedDBError::invalid_op)?;
         let archived = ArchivedRangeReplica::new(
             coll_id,
             RangeId::new(header.range_id),
@@ -7460,9 +7434,7 @@ impl LiveClusterCoordinator {
             header.raw_crc32,
             CommitWatermark::new(header.watermark_term, header.watermark_lsn),
         );
-        let restored = archived
-            .restore()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let restored = archived.restore().map_err(RedDBError::internal)?;
 
         let ddl_opt = if header.ddl_sql.is_empty() {
             None
@@ -7510,9 +7482,10 @@ impl LiveClusterCoordinator {
             .get(archive_id)
             .cloned()
             .ok_or_else(|| {
-                RedDBError::InvalidOperation(format!(
+                crate::err!(
+                    InvalidOperation,
                     "erasure archive `{archive_id}` not found in cluster catalog"
-                ))
+                )
             })?;
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let mut deleted_count = 0usize;
@@ -7570,17 +7543,17 @@ impl LiveClusterCoordinator {
         operator_reason: Option<&str>,
     ) -> RedDBResult<RangeRestoreOutcome> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
         let range = self
             .catalog
             .read()
             .range(&coll_id, RangeId::new(range_id))
             .cloned()
             .ok_or_else(|| {
-                RedDBError::InvalidOperation(format!(
+                crate::err!(
+                    InvalidOperation,
                     "range {collection}/{range_id} not found in cluster catalog"
-                ))
+                )
             })?;
 
         let cur_owner_id = node_id_from_identity(range.owner());
@@ -7613,7 +7586,7 @@ impl LiveClusterCoordinator {
 
         let archive_id = restored.archive_id().to_string();
         let mut decoded_records = decode_change_batch_binary(restored.seed_bytes())
-            .map_err(|err| RedDBError::Internal(format!("decode restored RDCB seed: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "decode restored RDCB seed: {err}"))?;
         let records_restored = decoded_records.len() as u64;
 
         let mut new_ownership_epoch = range.epoch().value();
@@ -7633,7 +7606,7 @@ impl LiveClusterCoordinator {
                 operator_reason
                     .unwrap_or("disaster recovery restore from validated archive replica"),
             )
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+            .map_err(RedDBError::invalid_op)?;
             let recovery_req = ArchiveRecoveryRequest::new(
                 coll_id.clone(),
                 RangeId::new(range_id),
@@ -7651,35 +7624,32 @@ impl LiveClusterCoordinator {
                 .as_millis() as u64;
             let recovery_outcome =
                 recover_archive_replica(&mut catalog_copy, &recovery_req, now_ms)
-                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    .map_err(RedDBError::invalid_op)?;
             is_zero_rpo = recovery_outcome.is_zero_rpo();
             rpo_lsn = recovery_outcome.rpo_lsn();
 
             let updated_range = catalog_copy
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned()
-                .ok_or_else(|| {
-                    RedDBError::Internal("recovered range missing from catalog".into())
-                })?;
+                .ok_or_else(|| RedDBError::internal("recovered range missing from catalog"))?;
             new_ownership_epoch = updated_range.epoch().value();
             ownership_promoted_to = Some(primary_target_id.clone());
 
             let event = ClusterCatalogEvent::UpdateRange {
                 range: WireRangeOwnership::from_range(&updated_range),
             };
-            let payload =
-                serde_json::to_vec(&event).map_err(|e| RedDBError::Internal(e.to_string()))?;
+            let payload = serde_json::to_vec(&event).map_err(RedDBError::internal)?;
             let reply = self
                 .supervisor
                 .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
                 .await
                 .map_err(RedDBError::Internal)?;
-            if !reply.committed {
-                return Err(RedDBError::Internal(format!(
-                    "failed to commit archive recovery ownership transition: {}",
-                    reply.error
-                )));
-            }
+            crate::bail_if!(
+                !reply.committed,
+                Internal,
+                "failed to commit archive recovery ownership transition: {}",
+                reply.error
+            );
             self.apply_catalog_event(event);
         } else {
             let covers = restored_wm.term > latest_wm.term
@@ -7693,12 +7663,8 @@ impl LiveClusterCoordinator {
                 } else {
                     latest_wm.lsn
                 };
-                if mode == ArchiveRecoveryMode::RequireFullWatermark {
-                    return Err(RedDBError::InvalidOperation(format!(
-                        "archive `{archive_id}` watermark (term={}, lsn={}) is behind latest committed watermark (term={}, lsn={}); pass force_with_rpo_evidence=true to restore with RPO gap of {gap} LSNs",
-                        restored_wm.term, restored_wm.lsn, latest_wm.term, latest_wm.lsn
-                    )));
-                }
+                crate::bail_if!(mode == ArchiveRecoveryMode::RequireFullWatermark, InvalidOperation, "archive `{archive_id}` watermark (term={}, lsn={}) is behind latest committed watermark (term={}, lsn={}); pass force_with_rpo_evidence=true to restore with RPO gap of {gap} LSNs",
+                        restored_wm.term, restored_wm.lsn, latest_wm.term, latest_wm.lsn);
                 is_zero_rpo = false;
                 rpo_lsn = gap;
             }
@@ -7786,23 +7752,21 @@ impl LiveClusterCoordinator {
                     self.handle_replicate_range_batch(batch_req)
                 } else {
                     let peer = self.peer_info(&node_id).ok_or_else(|| {
-                        RedDBError::InvalidOperation(format!("unknown restore target `{node_id}`"))
+                        crate::err!(InvalidOperation, "unknown restore target `{node_id}`")
                     })?;
                     self.supervisor
                         .send_replicate_range_batch_rpc(&peer.grpc_addr, batch_req, timeout)
                         .await
                         .map_err(|err| {
-                            RedDBError::Internal(format!(
-                                "restore snapshot RPC to {node_id} failed: {err}"
-                            ))
+                            crate::err!(Internal, "restore snapshot RPC to {node_id} failed: {err}")
                         })?
                 };
-                if !reply.accepted {
-                    return Err(RedDBError::Internal(format!(
-                        "target `{node_id}` rejected range restore for {collection}/{range_id}: {}",
-                        reply.error
-                    )));
-                }
+                crate::bail_if!(
+                    !reply.accepted,
+                    Internal,
+                    "target `{node_id}` rejected range restore for {collection}/{range_id}: {}",
+                    reply.error
+                );
             }
             repaired_nodes.push(node_id);
         }
@@ -7835,15 +7799,15 @@ impl LiveClusterCoordinator {
         target_replica_id: Option<&str>,
     ) -> RedDBResult<(WireRangeOwnership, WireRangeOwnership)> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
 
         let (range, max_range_id) = {
             let catalog = self.catalog.read();
             let Some(range) = catalog.range(&coll_id, RangeId::new(range_id)).cloned() else {
-                return Err(RedDBError::InvalidOperation(format!(
+                crate::bail!(
+                    InvalidOperation,
                     "range {collection}/{range_id} not found in cluster catalog"
-                )));
+                );
             };
             let max_id = catalog
                 .ranges_for(&coll_id)
@@ -7854,20 +7818,16 @@ impl LiveClusterCoordinator {
         };
         self.require_complete_range(collection, range.range_id())?;
         let wire_orig = WireRangeOwnership::from_range(&range);
-        if wire_orig.slot_end.saturating_sub(wire_orig.slot_start) < 2 {
-            return Err(RedDBError::InvalidOperation(format!(
-                "range {collection}/{range_id} covers fewer than 2 slots ([{}, {})) and cannot be split",
-                wire_orig.slot_start, wire_orig.slot_end
-            )));
-        }
+        crate::bail_if!(wire_orig.slot_end.saturating_sub(wire_orig.slot_start) < 2, InvalidOperation, "range {collection}/{range_id} covers fewer than 2 slots ([{}, {})) and cannot be split",
+                wire_orig.slot_start, wire_orig.slot_end);
         let mid_slot = wire_orig.slot_start + (wire_orig.slot_end - wire_orig.slot_start) / 2;
         let new_range_id = RangeId::new(max_range_id.saturating_add(1));
         if let Some(target_id) = target_replica_id.filter(|s| !s.is_empty()) {
-            if self.is_member_draining(target_id) {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "cannot split range onto draining member `{target_id}`"
-                )));
-            }
+            crate::bail_if!(
+                self.is_member_draining(target_id),
+                InvalidOperation,
+                "cannot split range onto draining member `{target_id}`"
+            );
         }
         let target_identity = target_replica_id
             .filter(|s| !s.is_empty())
@@ -7881,7 +7841,7 @@ impl LiveClusterCoordinator {
             new_range_id,
             target_identity,
         )
-        .map_err(|err| RedDBError::InvalidOperation(format!("split_range failed: {err}")))?;
+        .map_err(|err| crate::err!(InvalidOperation, "split_range failed: {err}"))?;
 
         let retained_wire = WireRangeOwnership::from_range(split.retained());
         let moved_wire = WireRangeOwnership::from_range(split.moved());
@@ -7890,18 +7850,18 @@ impl LiveClusterCoordinator {
             moved: moved_wire.clone(),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize SplitRange: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize SplitRange: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
-            .map_err(|err| RedDBError::Internal(format!("propose SplitRange: {err}")))?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "SplitRange not committed by supervisor quorum: {}",
-                reply.error
-            )));
-        }
+            .map_err(|err| crate::err!(Internal, "propose SplitRange: {err}"))?;
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "SplitRange not committed by supervisor quorum: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
@@ -7946,21 +7906,20 @@ impl LiveClusterCoordinator {
         expected_version: Option<u64>,
     ) -> RedDBResult<WireRangeOwnership> {
         self.sync_from_supervisor_log();
-        let coll_id = CollectionId::new(collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
-        let target_peer = self.peer_info(new_owner_id).ok_or_else(|| {
-            RedDBError::InvalidOperation(format!("unknown target node `{new_owner_id}`"))
-        })?;
-        if target_peer.is_witness {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot transfer data range to witness node `{new_owner_id}`"
-            )));
-        }
-        if self.is_member_draining(new_owner_id) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot transfer data range to draining node `{new_owner_id}`"
-            )));
-        }
+        let coll_id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
+        let target_peer = self
+            .peer_info(new_owner_id)
+            .ok_or_else(|| crate::err!(InvalidOperation, "unknown target node `{new_owner_id}`"))?;
+        crate::bail_if!(
+            target_peer.is_witness,
+            InvalidOperation,
+            "cannot transfer data range to witness node `{new_owner_id}`"
+        );
+        crate::bail_if!(
+            self.is_member_draining(new_owner_id),
+            InvalidOperation,
+            "cannot transfer data range to draining node `{new_owner_id}`"
+        );
 
         let range = {
             let catalog = self.catalog.read();
@@ -7968,16 +7927,17 @@ impl LiveClusterCoordinator {
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned()
                 .ok_or_else(|| {
-                    RedDBError::InvalidOperation(format!("range {collection}/{range_id} not found"))
+                    crate::err!(InvalidOperation, "range {collection}/{range_id} not found")
                 })?
         };
         let old_owner_id = node_id_from_identity(range.owner());
-        let stale = || RedDBError::InvalidOperation("range changed during owner transfer".into());
-        if expected_version.is_some_and(|version| {
-            version != range.version().value() || range.owner() != &self.local_identity
-        }) {
-            return Err(stale());
-        }
+        let stale = || RedDBError::invalid_op("range changed during owner transfer");
+        crate::bail_if!(
+            expected_version.is_some_and(|version| {
+                version != range.version().value() || range.owner() != &self.local_identity
+            }),
+            stale()
+        );
         if old_owner_id == new_owner_id {
             return Ok(WireRangeOwnership::from_range(&range));
         }
@@ -8095,18 +8055,18 @@ impl LiveClusterCoordinator {
             range: updated_wire.clone(),
         };
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize UpdateRange: {err}"))?;
         {
             let lock = self.range_write_lock(collection, range_id);
             let mut state = lock.lock();
             self.sync_from_supervisor_log();
-            if self.catalog.read().range(&coll_id, RangeId::new(range_id)) != Some(&range)
-                || self.supervisor.current_term() != term
-                || !self.supervisor.has_valid_cluster_lease()
-                || self.supervisor.is_stopped()
-            {
-                return Err(stale());
-            }
+            crate::bail_if!(
+                self.catalog.read().range(&coll_id, RangeId::new(range_id)) != Some(&range)
+                    || self.supervisor.current_term() != term
+                    || !self.supervisor.has_valid_cluster_lease()
+                    || self.supervisor.is_stopped(),
+                stale()
+            );
             state.fence_handoff(
                 range.version().value(),
                 revision,
@@ -8121,13 +8081,13 @@ impl LiveClusterCoordinator {
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
-            .map_err(|err| RedDBError::Internal(format!("propose rebalance UpdateRange: {err}")))?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "rebalance UpdateRange not committed by supervisor quorum: {}",
-                reply.error
-            )));
-        }
+            .map_err(|err| crate::err!(Internal, "propose rebalance UpdateRange: {err}"))?;
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "rebalance UpdateRange not committed by supervisor quorum: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         loop {
             self.sync_from_supervisor_log();
@@ -8137,17 +8097,16 @@ impl LiveClusterCoordinator {
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned();
             if let Some(current) = current.filter(|r| r.version() > range.version()) {
-                if current.owner() != updated.owner() || current.epoch() != updated.epoch() {
-                    return Err(stale());
-                }
+                crate::bail_if!(
+                    current.owner() != updated.owner() || current.epoch() != updated.epoch(),
+                    stale()
+                );
                 if self.supervisor.is_control_leader() {
                     let _ = self.supervisor.broadcast_heartbeat_once().await;
                 }
                 return Ok(WireRangeOwnership::from_range(&current));
             }
-            if Instant::now() >= deadline {
-                return Err(stale());
-            }
+            crate::bail_if!(Instant::now() >= deadline, stale());
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -8345,23 +8304,23 @@ impl LiveClusterCoordinator {
                 .collect();
             format!("[{}]", parts.join(","))
         };
-        RedDBError::Query(format!(
-            "{LOCAL_INSTALL_PENDING}: local snapshot install pending for collection '{collection}' (pending_ranges={summary}, generation={}, waited_ms={waited_ms})",
-            generation.completed
-        ))
+        crate::err!(Query, "{LOCAL_INSTALL_PENDING}: local snapshot install pending for collection '{collection}' (pending_ranges={summary}, generation={}, waited_ms={waited_ms})",
+            generation.completed)
     }
 
     fn require_complete_range(&self, collection: &str, range_id: RangeId) -> RedDBResult<()> {
-        if self.range_install_incomplete(collection, range_id.value()) {
-            return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            self.range_install_incomplete(collection, range_id.value()),
+            RedDBError::Query(OWNER_UNAVAILABLE.into())
+        );
         Ok(())
     }
 
     fn require_complete_local_collection(&self, collection: &str) -> RedDBResult<()> {
-        if self.collection_install_incomplete(collection) {
-            return Err(self.local_install_pending_error(collection, Duration::ZERO));
-        }
+        crate::bail_if!(
+            self.collection_install_incomplete(collection),
+            self.local_install_pending_error(collection, Duration::ZERO)
+        );
         Ok(())
     }
 
@@ -8404,9 +8363,10 @@ impl LiveClusterCoordinator {
         name: &str,
         before: snapshot_installs::ReadGeneration,
     ) -> RedDBResult<()> {
-        if before.completed != self.collection_read_generation(name).completed {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            before.completed != self.collection_read_generation(name).completed,
+            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+        );
         Ok(())
     }
 
@@ -8475,13 +8435,8 @@ impl LiveClusterCoordinator {
         use crate::runtime::execution_context::{
             current_scope_override, current_tenant, SessionTenantGuard,
         };
-        if current_scope_override()
-            .is_some_and(|scope| scope.user.is_active() || scope.role.is_active())
-        {
-            return Err(RedDBError::InvalidOperation(
-                "unsupported in a cluster: WITHIN can name a tenant, but no USER and no ROLE, because the other servers don't learn them".to_string(),
-            ));
-        }
+        crate::bail_if!(current_scope_override()
+            .is_some_and(|scope| scope.user.is_active() || scope.role.is_active()), RedDBError::invalid_op("unsupported in a cluster: WITHIN can name a tenant, but no USER and no ROLE, because the other servers don't learn them"));
         let _tenant = SessionTenantGuard::install(current_tenant());
         self.intercept_query_with_expr(
             statement,
@@ -8499,14 +8454,9 @@ impl LiveClusterCoordinator {
             let Ok(id) = CollectionId::new(table) else {
                 continue;
             };
-            if catalog
+            crate::bail_if!(catalog
                 .ranges_for(&id)
-                .any(|range| !is_copy(range.role_of(&self.local_identity)))
-            {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "unsupported in a cluster: this statement needs every row of `{table}` on one server, and the table has fewer copies than the cluster has servers. Read each table with its own SELECT and combine the rows in your application"
-                )));
-            }
+                .any(|range| !is_copy(range.role_of(&self.local_identity))), InvalidOperation, "unsupported in a cluster: this statement needs every row of `{table}` on one server, and the table has fewer copies than the cluster has servers. Read each table with its own SELECT and combine the rows in your application");
         }
         Ok(())
     }
@@ -8638,24 +8588,18 @@ impl LiveClusterCoordinator {
             Some(reason) => ClusterStatement::Unsupported(reason),
             None => classified,
         };
-        if in_transaction
+        crate::bail_if!(in_transaction
             && !matches!(classified, ClusterStatement::TxnEnd { is_commit: false })
-            && self.txn_aborted.lock().contains(&connection_id)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"
-                    .to_string(),
-            ));
-        }
+            && self.txn_aborted.lock().contains(&connection_id), RedDBError::invalid_op("current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"));
         if crate::runtime::execution_context::current_auth_identity().is_some() {
             let authenticated_expr = if parsed_expr.is_none() {
-                let (parsed, vectors) = reddb_rql::modes::parse_multi_for_binding(sql)
-                    .map_err(|error| RedDBError::Query(error.to_string()))?;
+                let (parsed, vectors) =
+                    reddb_rql::modes::parse_multi_for_binding(sql).map_err(RedDBError::query)?;
                 Some(if params.is_empty() && vectors.searches().is_empty() {
                     parsed
                 } else {
                     crate::storage::query::user_params::bind_with_vectors(&parsed, &vectors, params)
-                        .map_err(|error| RedDBError::Query(error.to_string()))?
+                        .map_err(RedDBError::query)?
                 })
             } else {
                 None
@@ -8684,11 +8628,10 @@ impl LiveClusterCoordinator {
                     | ClusterStatement::Ddl { .. }
                     | ClusterStatement::ScatterWrite { .. }
             );
-            if is_write_stmt {
-                return Err(RedDBError::ReadOnly(
-                    "read-only cluster session cannot execute write statements".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                is_write_stmt,
+                RedDBError::read_only("read-only cluster session cannot execute write statements")
+            );
         }
         let deadline = (!local_only
             && incoming_hops == 0
@@ -8742,14 +8685,15 @@ impl LiveClusterCoordinator {
                             let Some(shifted_name) = shifted else {
                                 return Ok(Some(res));
                             };
-                            if attempt == 2 || Instant::now() >= wait_deadline {
-                                return Err(self.local_install_pending_error(
+                            crate::bail_if!(
+                                attempt == 2 || Instant::now() >= wait_deadline,
+                                self.local_install_pending_error(
                                     shifted_name,
                                     max_wait.saturating_sub(
                                         wait_deadline.saturating_duration_since(Instant::now()),
                                     ),
-                                ));
-                            }
+                                )
+                            );
                         }
                     } else {
                         for name in refs {
@@ -8760,12 +8704,7 @@ impl LiveClusterCoordinator {
                 Ok(None)
             }
             ClusterStatement::TxnEnd { is_commit } => {
-                if is_commit && self.txn_aborted.lock().contains(&connection_id) {
-                    return Err(RedDBError::InvalidOperation(
-                        "current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"
-                            .to_string(),
-                    ));
-                }
+                crate::bail_if!(is_commit && self.txn_aborted.lock().contains(&connection_id), RedDBError::invalid_op("current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"));
                 self.txn_targets.lock().remove(&connection_id);
                 self.txn_aborted.lock().remove(&connection_id);
                 Ok(None)
@@ -8793,9 +8732,10 @@ impl LiveClusterCoordinator {
                 is_create,
                 strict_peers,
             } => {
-                if in_transaction {
-                    return Err(self.reject_cluster_txn_write(connection_id, "DDL", &collection));
-                }
+                crate::bail_if!(
+                    in_transaction,
+                    self.reject_cluster_txn_write(connection_id, "DDL", &collection)
+                );
                 let res = {
                     let _guard = LocalExecGuard::enter();
                     runtime.execute_query_with_params(sql, params)?
@@ -8847,8 +8787,7 @@ impl LiveClusterCoordinator {
                 shard_key,
                 is_write,
             } => {
-                let coll_id = CollectionId::new(&collection)
-                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                let coll_id = CollectionId::new(&collection).map_err(RedDBError::invalid_op)?;
                 if in_transaction && is_write {
                     let has_ranges = self.catalog.read().ranges_for(&coll_id).next().is_some();
                     let auto_place_keyed_write = matches!(
@@ -8859,17 +8798,13 @@ impl LiveClusterCoordinator {
                                 | QueryExpr::ProbabilisticCommand(_)
                         )
                     );
-                    if has_ranges
-                        || (!local_only
-                            && (runtime.db().store().get_collection(&collection).is_some()
-                                || auto_place_keyed_write))
-                    {
-                        return Err(self.reject_cluster_txn_write(
-                            connection_id,
-                            "write",
-                            &collection,
-                        ));
-                    }
+                    crate::bail_if!(
+                        has_ranges
+                            || (!local_only
+                                && (runtime.db().store().get_collection(&collection).is_some()
+                                    || auto_place_keyed_write)),
+                        self.reject_cluster_txn_write(connection_id, "write", &collection,)
+                    );
                 }
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
@@ -8950,17 +8885,10 @@ impl LiveClusterCoordinator {
                             return Ok(Some(res));
                         }
                     }
-                    if local_only {
-                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                    }
-                    if crate::runtime::execution_context::current_auth_identity().is_some()
+                    crate::bail_if!(local_only, RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                    crate::bail_if!(crate::runtime::execution_context::current_auth_identity().is_some()
                         && Self::collection_requires_client_identity(runtime, &collection)
-                        && !self.can_forward_client_identity()
-                    {
-                        return Err(RedDBError::Query(format!(
-                            "authenticated query on protected collection '{collection}' must target a locally owned range"
-                        )));
-                    }
+                        && !self.can_forward_client_identity(), Query, "authenticated query on protected collection '{collection}' must target a locally owned range");
                     let mut eligible_mirrors: Vec<ClusterTopologyMirror> = range
                         .hot_mirror_replicas()
                         .iter()
@@ -8980,11 +8908,12 @@ impl LiveClusterCoordinator {
                     eligible_mirrors
                         .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
                     let Some(target_mirror) = eligible_mirrors.first() else {
-                        return Err(RedDBError::Query(format!(
+                        crate::bail!(
+                            Query,
                             "no healthy hot-mirror replica within read preference budget for {}/{}",
                             coll_id,
                             range.range_id().value()
-                        )));
+                        );
                     };
                     let res = self.forward_single_key_to_mirror(
                         &coll_id,
@@ -9306,8 +9235,7 @@ impl LiveClusterCoordinator {
                 columns,
                 shard_keys,
             } => {
-                let coll_id = CollectionId::new(&collection)
-                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                let coll_id = CollectionId::new(&collection).map_err(RedDBError::invalid_op)?;
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     if runtime.db().store().get_collection(&collection).is_some() && !local_only {
@@ -9337,17 +9265,12 @@ impl LiveClusterCoordinator {
                 }
 
                 let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
-                if crate::runtime::execution_context::current_auth_identity().is_some()
+                crate::bail_if!(crate::runtime::execution_context::current_auth_identity().is_some()
                     && Self::collection_requires_client_identity(runtime, &collection)
                     && !self.can_forward_client_identity()
                     && grouped
                         .keys()
-                        .any(|(owner, _, _)| owner != &self.local_identity)
-                {
-                    return Err(RedDBError::Query(format!(
-                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
-                    )));
-                }
+                        .any(|(owner, _, _)| owner != &self.local_identity), Query, "authenticated query on protected collection '{collection}' must target locally owned ranges");
                 if grouped.len() == 1 {
                     let ((owner, range_id, epoch), _) = grouped.into_iter().next().unwrap();
                     if owner == self.local_identity {
@@ -9445,8 +9368,7 @@ impl LiveClusterCoordinator {
                 has_filter,
                 limit,
             } => {
-                let coll_id = CollectionId::new(&collection)
-                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                let coll_id = CollectionId::new(&collection).map_err(RedDBError::invalid_op)?;
                 if read_pref.uses_mirrors() {
                     if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                         self.require_complete_local_collection(&collection)?;
@@ -9465,7 +9387,7 @@ impl LiveClusterCoordinator {
                     )?;
                     return Ok(Some(res));
                 }
-                if !local_only
+                crate::bail_if!(!local_only
                     && crate::runtime::execution_context::current_auth_identity().is_some()
                     && Self::collection_requires_client_identity(runtime, &collection)
                     && !self.can_forward_client_identity()
@@ -9473,12 +9395,7 @@ impl LiveClusterCoordinator {
                         .catalog
                         .read()
                         .ranges_for(&coll_id)
-                        .any(|range| range.owner() != &self.local_identity)
-                {
-                    return Err(RedDBError::Query(format!(
-                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
-                    )));
-                }
+                        .any(|range| range.owner() != &self.local_identity), Query, "authenticated query on protected collection '{collection}' must target locally owned ranges");
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     return Ok(None);
@@ -9490,13 +9407,14 @@ impl LiveClusterCoordinator {
                             .read()
                             .ranges_for(&coll_id)
                             .any(|range| range.owner() != &self.local_identity);
-                        if has_remote_owner {
-                            return Err(self.reject_cluster_snapshot_read(
+                        crate::bail_if!(
+                            has_remote_owner,
+                            self.reject_cluster_snapshot_read(
                                 connection_id,
                                 isolation,
                                 &collection,
-                            ));
-                        }
+                            )
+                        );
                     }
                 }
                 let res = self.execute_scatter_read(
@@ -9517,14 +9435,10 @@ impl LiveClusterCoordinator {
             } => {
                 if in_transaction {
                     self.txn_aborted.lock().insert(connection_id);
-                    return Err(RedDBError::InvalidOperation(
-                        "unsupported in cluster transaction: secondary-key UPDATE/DELETE across sharded ranges requires shard-key equality"
-                            .to_string(),
-                    ));
+                    return Err(RedDBError::invalid_op("unsupported in cluster transaction: secondary-key UPDATE/DELETE across sharded ranges requires shard-key equality"));
                 }
-                let coll_id = CollectionId::new(&collection)
-                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
-                if !local_only
+                let coll_id = CollectionId::new(&collection).map_err(RedDBError::invalid_op)?;
+                crate::bail_if!(!local_only
                     && crate::runtime::execution_context::current_auth_identity().is_some()
                     && Self::collection_requires_client_identity(runtime, &collection)
                     && !self.can_forward_client_identity()
@@ -9532,12 +9446,7 @@ impl LiveClusterCoordinator {
                         .catalog
                         .read()
                         .ranges_for(&coll_id)
-                        .any(|range| range.owner() != &self.local_identity)
-                {
-                    return Err(RedDBError::Query(format!(
-                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
-                    )));
-                }
+                        .any(|range| range.owner() != &self.local_identity), Query, "authenticated query on protected collection '{collection}' must target locally owned ranges");
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     if !local_only && runtime.db().store().get_collection(&collection).is_some() {
@@ -9611,9 +9520,7 @@ impl LiveClusterCoordinator {
             _ => "REPEATABLE READ",
         };
         self.txn_aborted.lock().insert(connection_id);
-        RedDBError::InvalidOperation(format!(
-            "unsupported in a cluster: a {label} transaction can't read `{collection}` here, because the rows are on more than one server. Read it outside a transaction, or start the transaction with BEGIN ISOLATION LEVEL READ COMMITTED (a plain BEGIN uses REPEATABLE READ)"
-        ))
+        crate::err!(InvalidOperation, "unsupported in a cluster: a {label} transaction can't read `{collection}` here, because the rows are on more than one server. Read it outside a transaction, or start the transaction with BEGIN ISOLATION LEVEL READ COMMITTED (a plain BEGIN uses REPEATABLE READ)")
     }
     #[allow(clippy::too_many_arguments)]
     fn execute_local_single_key(
@@ -9636,16 +9543,16 @@ impl LiveClusterCoordinator {
             let generation = self.collection_read_generation(coll_id.as_str());
             let check_owner = || {
                 let catalog = self.catalog.read();
-                if !catalog
-                    .route_shard_key(coll_id, shard_key)
-                    .is_some_and(|r| {
-                        r.range_id() == range_id
-                            && r.epoch() == epoch
-                            && r.owner() == &self.local_identity
-                    })
-                {
-                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                }
+                crate::bail_if!(
+                    !catalog
+                        .route_shard_key(coll_id, shard_key)
+                        .is_some_and(|r| {
+                            r.range_id() == range_id
+                                && r.epoch() == epoch
+                                && r.owner() == &self.local_identity
+                        }),
+                    RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                );
                 self.require_complete_range(coll_id.as_str(), range_id)
             };
             check_owner()?;
@@ -9692,14 +9599,14 @@ impl LiveClusterCoordinator {
                 requested_commit_policy.unwrap_or(self.config.default_commit_policy);
             if self.supervisor.inventory_id().is_some() {
                 let peers = self.degraded_write_peers(coll_id, range_id, epoch, effective_policy);
-                if !peers.is_empty()
-                    && !self.peers_reachable(
-                        peers,
-                        Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
-                    )?
-                {
-                    return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
-                }
+                crate::bail_if!(
+                    !peers.is_empty()
+                        && !self.peers_reachable(
+                            peers,
+                            Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                        )?,
+                    RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into())
+                );
             }
             let _write = self.track_write();
             let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
@@ -9729,19 +9636,20 @@ impl LiveClusterCoordinator {
                                 owner_addr,
                                 ownership_epoch: epoch.value(),
                                 catalog_version: catalog.topology_snapshot().version().value(),
-                                reason: "not_owner".to_string(),
+                                reason: "not_owner".into(),
                             })
                         }
                         other => RedDBError::ReadOnly(other.to_string()),
                     })?;
                 write_state.targets(self, range, effective_policy)?
             };
-            if !self.supervisor.has_valid_cluster_lease() {
-                return Err(RedDBError::ReadOnly(format!(
-                    "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
-                    coll_id, range_id
-                )));
-            }
+            crate::bail_if!(
+                !self.supervisor.has_valid_cluster_lease(),
+                ReadOnly,
+                "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
+                coll_id,
+                range_id
+            );
             let pqs = crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone());
             let resolved_group =
                 pqs.resolve_fanout_ack_group(&queue_name, &group_hint, delivery_hint.as_deref());
@@ -9766,7 +9674,7 @@ impl LiveClusterCoordinator {
             };
             let encoded_sql = format!(
                 "{INTERNAL_FANOUT_GROUP_SYNC_PREFIX}{}",
-                serde_json::to_string(&payload).map_err(|e| RedDBError::Internal(e.to_string()))?
+                serde_json::to_string(&payload).map_err(RedDBError::internal)?
             );
             drop(write_state);
             self.block_on_cluster(self.broadcast_fanout_group_sync(
@@ -9782,14 +9690,14 @@ impl LiveClusterCoordinator {
         if self.supervisor.inventory_id().is_some() {
             let policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
             let peers = self.degraded_write_peers(coll_id, range_id, epoch, policy);
-            if !peers.is_empty()
-                && !self.peers_reachable(
-                    peers,
-                    Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
-                )?
-            {
-                return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
-            }
+            crate::bail_if!(
+                !peers.is_empty()
+                    && !self.peers_reachable(
+                        peers,
+                        Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                    )?,
+                RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into())
+            );
         }
 
         self.execute_local_range_write(
@@ -9858,9 +9766,10 @@ impl LiveClusterCoordinator {
                     (write()?, None)
                 };
                 let cdc = if let Some(batch) = &captured {
-                    if result.affected_rows != batch.inserted.len() as u64 {
-                        return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
-                    }
+                    crate::bail_if!(
+                        result.affected_rows != batch.inserted.len() as u64,
+                        RedDBError::Query(FORWARD_UNCERTAIN.into())
+                    );
                     Vec::new()
                 } else {
                     runtime.cdc_poll(before, 4096)
@@ -10024,7 +9933,7 @@ impl LiveClusterCoordinator {
                                 owner_addr,
                                 ownership_epoch: epoch.value(),
                                 catalog_version: catalog.topology_snapshot().version().value(),
-                                reason: "not_owner".to_string(),
+                                reason: "not_owner".into(),
                             })
                         }
                         other => RedDBError::ReadOnly(other.to_string()),
@@ -10047,18 +9956,18 @@ impl LiveClusterCoordinator {
                         owner_addr,
                         ownership_epoch: range.epoch().value(),
                         catalog_version: catalog.topology_snapshot().version().value(),
-                        reason: "not_owner".to_string(),
+                        reason: "not_owner".into(),
                     }));
                 }
-                if range.epoch() != epoch {
-                    return Err(RedDBError::ReadOnly(format!(
-                        "stale ownership epoch for {}/{}: expected {}, current {}",
-                        coll_id,
-                        range_id.value(),
-                        epoch.value(),
-                        range.epoch().value()
-                    )));
-                }
+                crate::bail_if!(
+                    range.epoch() != epoch,
+                    ReadOnly,
+                    "stale ownership epoch for {}/{}: expected {}, current {}",
+                    coll_id,
+                    range_id.value(),
+                    epoch.value(),
+                    range.epoch().value()
+                );
                 range
             };
             let slot_start = match range.bounds().lower() {
@@ -10078,12 +9987,13 @@ impl LiveClusterCoordinator {
             let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
             (addrs, needed, slot_start, slot_end)
         };
-        if !self.supervisor.has_valid_cluster_lease() {
-            return Err(RedDBError::ReadOnly(format!(
-                "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
-                coll_id, range_id
-            )));
-        }
+        crate::bail_if!(
+            !self.supervisor.has_valid_cluster_lease(),
+            ReadOnly,
+            "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
+            coll_id,
+            range_id
+        );
 
         let coll_name = coll_id.as_str().to_string();
         let shard_col = self.shard_column_for(&coll_name);
@@ -10237,7 +10147,7 @@ impl LiveClusterCoordinator {
         drop(write_state);
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
 
         if waiting {
             let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
@@ -10282,10 +10192,11 @@ impl LiveClusterCoordinator {
                             removed = removed.len(), "rolled back fenced range inserts");
                     }
                     self.sync_from_supervisor_log();
-                    return Err(RedDBError::ReadOnly(format!(
+                    crate::bail!(
+                        ReadOnly,
                         "range {coll_name}/{} fenced by hot-mirror replica: {msg}",
                         range_id.value()
-                    )));
+                    );
                 }
                 self.sync_from_supervisor_log();
                 return Err(RedDBError::CommitUncertain {
@@ -10296,15 +10207,13 @@ impl LiveClusterCoordinator {
                     ),
                 });
             }
-            if acks < needed_remote_acks {
-                return Err(RedDBError::CommitUncertain {
+            crate::bail_if!(acks < needed_remote_acks, RedDBError::CommitUncertain {
                     lsn: highest_range_lsn,
                     detail: format!(
                         "cluster hot-mirror quorum not met for {coll_name}/{} (acks={acks} needed={needed_remote_acks})",
                         range_id.value()
                     ),
                 });
-            }
         }
 
         check_replication_coverage(needed_remote_acks, expected, new_records, highest_range_lsn)?;
@@ -10378,11 +10287,7 @@ impl LiveClusterCoordinator {
             })
         };
         for table in tables {
-            if has_other_owner(table) && runtime.caller_has_denied_columns(table) {
-                return Err(RedDBError::Query(format!(
-                    "authenticated query on protected collection '{table}' must target locally owned ranges"
-                )));
-            }
+            crate::bail_if!(has_other_owner(table) && runtime.caller_has_denied_columns(table), Query, "authenticated query on protected collection '{table}' must target locally owned ranges");
         }
         Ok(())
     }
@@ -10440,12 +10345,12 @@ impl LiveClusterCoordinator {
                 let Some(range) = catalog.route_shard_key(coll_id, shard_key).cloned() else {
                     return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                 };
-                if range.range_id() != range_id
-                    || range.epoch() != epoch
-                    || range.role_of(&self.local_identity) != RangeRole::Replica
-                {
-                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                }
+                crate::bail_if!(
+                    range.range_id() != range_id
+                        || range.epoch() != epoch
+                        || range.role_of(&self.local_identity) != RangeRole::Replica,
+                    RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                );
                 range
             };
             self.require_complete_range(coll_id.as_str(), range_id)?;
@@ -10465,13 +10370,13 @@ impl LiveClusterCoordinator {
                 &reachable_peers,
                 &peers_map,
             );
-            if !Self::mirror_eligible_for_preference(&state, read_pref) {
-                return Err(RedDBError::Query(format!(
-                    "local hot-mirror replica for {}/{} no longer within read preference budget",
-                    coll_id,
-                    range_id.value()
-                )));
-            }
+            crate::bail_if!(
+                !Self::mirror_eligible_for_preference(&state, read_pref),
+                Query,
+                "local hot-mirror replica for {}/{} no longer within read preference budget",
+                coll_id,
+                range_id.value()
+            );
             Ok(())
         };
         check_mirror()?;
@@ -10498,9 +10403,9 @@ impl LiveClusterCoordinator {
         read_pref: ClusterReadPreference,
     ) -> RedDBResult<RuntimeQueryResult> {
         let params_json = encode_values_json(params)?;
-        let mirror_peer = self.peer_info(mirror_id).ok_or_else(|| {
-            RedDBError::Internal(format!("unknown hot-mirror peer `{mirror_id}`"))
-        })?;
+        let mirror_peer = self
+            .peer_info(mirror_id)
+            .ok_or_else(|| crate::err!(Internal, "unknown hot-mirror peer `{mirror_id}`"))?;
         let mut snap = self.capture_forwarded_identity_snapshot();
         let (pref_str, max_lag_ms) = read_pref.as_proto();
         snap.read_only = true;
@@ -10527,13 +10432,9 @@ impl LiveClusterCoordinator {
                 Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
             ))?
             .map_err(|err| {
-                RedDBError::Query(format!(
-                    "hot-mirror read leg on `{mirror_id}` failed: {err}"
-                ))
+                crate::err!(Query, "hot-mirror read leg on `{mirror_id}` failed: {err}")
             })?;
-        if !reply.ok {
-            return Err(RedDBError::Query(reply.error));
-        }
+        crate::bail_if!(!reply.ok, RedDBError::Query(reply.error));
         decode_forward_reply_to_runtime_result(sql, reply)
     }
     #[allow(clippy::too_many_arguments)]
@@ -10550,23 +10451,22 @@ impl LiveClusterCoordinator {
         read_until: Option<Instant>,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
         let runtime = self.runtime_ref()?;
-        if crate::runtime::execution_context::current_auth_identity().is_some()
-            && Self::collection_requires_client_identity(runtime, hint.collection().as_str())
-            && !self.can_forward_client_identity()
-        {
-            return Err(RedDBError::Query(format!(
-                "authenticated query on protected collection '{}' must target a locally owned range",
-                hint.collection().as_str()
-            )));
-        }
+        crate::bail_if!(
+            crate::runtime::execution_context::current_auth_identity().is_some()
+                && Self::collection_requires_client_identity(runtime, hint.collection().as_str())
+                && !self.can_forward_client_identity(),
+            Query,
+            "authenticated query on protected collection '{}' must target a locally owned range",
+            hint.collection().as_str()
+        );
         let params_json = encode_values_json(params)?;
         let commit_policy_str = requested_commit_policy
             .map(CommitPolicy::detail_label)
             .unwrap_or_default();
         let owner_id = node_id_from_identity(hint.owner());
-        let owner_peer = self.peer_info(&owner_id).ok_or_else(|| {
-            RedDBError::Internal(format!("unknown range owner peer `{owner_id}`"))
-        })?;
+        let owner_peer = self
+            .peer_info(&owner_id)
+            .ok_or_else(|| crate::err!(Internal, "unknown range owner peer `{owner_id}`"))?;
         let fwd_snap = self.capture_forwarded_identity_snapshot();
         let forward_result = self.forward_coordinator.execute(
             decision,
@@ -10653,9 +10553,7 @@ impl LiveClusterCoordinator {
                         }
                         return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
                     }
-                    return Err(RedDBError::Internal(format!(
-                        "forward RPC to {owner_id}: {err}"
-                    )));
+                    crate::bail!(Internal, "forward RPC to {owner_id}: {err}");
                 }
             },
             Err(crate::cluster::routing::ForwardError::HopLimitExceeded { .. }) => {
@@ -10673,9 +10571,7 @@ impl LiveClusterCoordinator {
                 return Err(RedDBError::MovedRedirect(moved));
             }
         }
-        if !reply.ok {
-            return Err(RedDBError::Query(reply.error));
-        }
+        crate::bail_if!(!reply.ok, RedDBError::Query(reply.error));
 
         decode_forward_reply_to_runtime_result(sql, reply).map(Some)
     }
@@ -10697,11 +10593,10 @@ impl LiveClusterCoordinator {
         let time_bucket_ns = self.time_bucket_ns_for(coll_name);
         let stmt_type = if is_delete { "delete" } else { "update" };
 
-        if !local_only && incoming_hops >= 1 {
-            return Err(RedDBError::Query(
-                "max cluster forwarding hops exceeded for scatter-write".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            !local_only && incoming_hops >= 1,
+            RedDBError::query("max cluster forwarding hops exceeded for scatter-write")
+        );
         let (local_ranges, remote_owners, expected_all): (
             Vec<(RangeId, OwnershipEpoch, u16, u16)>,
             Vec<(String, String, Vec<LegRangeCut>)>,
@@ -10709,15 +10604,12 @@ impl LiveClusterCoordinator {
         ) = {
             let catalog = self.catalog.read();
             let mut ranges: Vec<&RangeOwnership> = catalog.ranges_for(coll_id).collect();
-            if ranges.is_empty() {
-                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-            }
+            crate::bail_if!(
+                ranges.is_empty(),
+                RedDBError::Query(SCATTER_UNAVAILABLE.into())
+            );
             ranges.sort_by(|a, b| cmp_range_bound(a.bounds().lower(), b.bounds().lower()));
-            if !ranges_cover_full_keyspace(&ranges) {
-                return Err(RedDBError::Query(format!(
-                    "cluster scatter-write aborted for `{coll_name}`: incomplete range keyspace coverage"
-                )));
-            }
+            crate::bail_if!(!ranges_cover_full_keyspace(&ranges), Query, "cluster scatter-write aborted for `{coll_name}`: incomplete range keyspace coverage");
 
             let mut local_r = Vec::new();
             let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
@@ -10741,25 +10633,23 @@ impl LiveClusterCoordinator {
                 for (owner_id, mut cuts) in by_owner {
                     cuts.sort_unstable();
                     let Some(peer) = peers.get(&owner_id) else {
-                        return Err(RedDBError::Query(format!(
-                            "{OWNER_UNAVAILABLE}: unknown range owner `{owner_id}` for `{coll_name}`"
-                        )));
+                        crate::bail!(Query, "{OWNER_UNAVAILABLE}: unknown range owner `{owner_id}` for `{coll_name}`");
                     };
-                    if peer.grpc_addr.is_empty() {
-                        return Err(RedDBError::Query(format!(
-                            "{OWNER_UNAVAILABLE}: missing gRPC endpoint for owner `{owner_id}`"
-                        )));
-                    }
+                    crate::bail_if!(
+                        peer.grpc_addr.is_empty(),
+                        Query,
+                        "{OWNER_UNAVAILABLE}: missing gRPC endpoint for owner `{owner_id}`"
+                    );
                     remotes.push((owner_id, peer.grpc_addr.clone(), cuts));
                 }
             }
             (local_r, remotes, all_ids)
         };
-        if !self.supervisor.has_valid_cluster_lease() {
-            return Err(RedDBError::ReadOnly(format!(
-                "cluster owner lease expired for `{coll_name}` — scatter-write refused before mutation"
-            )));
-        }
+        crate::bail_if!(
+            !self.supervisor.has_valid_cluster_lease(),
+            ReadOnly,
+            "cluster owner lease expired for `{coll_name}` — scatter-write refused before mutation"
+        );
         for &(range_id, _, _, _) in &local_ranges {
             self.require_complete_range(coll_name, range_id)?;
         }
@@ -10889,16 +10779,17 @@ impl LiveClusterCoordinator {
             for (owner_id, expected_cuts, reply_res) in remote_results {
                 let expected_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
                 let reply = reply_res.map_err(|err| {
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "{FORWARD_UNCERTAIN}: scatter-write leg on `{owner_id}` failed: {err}"
-                    ))
+                    )
                 })?;
-                if !reply.ok {
-                    return Err(RedDBError::Query(format!(
-                        "scatter-write leg on `{owner_id}` rejected: {}",
-                        reply.error
-                    )));
-                }
+                crate::bail_if!(
+                    !reply.ok,
+                    Query,
+                    "scatter-write leg on `{owner_id}` rejected: {}",
+                    reply.error
+                );
                 let mut got_rids = reply.served_ranges;
                 got_rids.sort_unstable();
                 let verified_cut =
@@ -10907,27 +10798,19 @@ impl LiveClusterCoordinator {
                         .is_some_and(|(c, o, cuts, _)| {
                             c == coll_name && o == owner_id && cuts == expected_cuts
                         });
-                if got_rids != expected_rids || !verified_cut {
-                    return Err(RedDBError::Query(format!(
-                        "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `{owner_id}` (expected {expected_rids:?}, served {got_rids:?})"
-                    )));
-                }
+                crate::bail_if!(got_rids != expected_rids || !verified_cut, Query, "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `{owner_id}` (expected {expected_rids:?}, served {got_rids:?})");
                 for rid in got_rids {
-                    if !covered_ranges.insert(rid) {
-                        return Err(RedDBError::Query(format!(
-                            "{FORWARD_UNCERTAIN}: duplicate range {rid} served during scatter-write"
-                        )));
-                    }
+                    crate::bail_if!(
+                        !covered_ranges.insert(rid),
+                        Query,
+                        "{FORWARD_UNCERTAIN}: duplicate range {rid} served during scatter-write"
+                    );
                 }
                 total_affected = total_affected.saturating_add(reply.affected);
             }
         }
 
-        if covered_ranges != expected_all {
-            return Err(RedDBError::Query(format!(
-                "{FORWARD_UNCERTAIN}: scatter-write covered {covered_ranges:?} of expected {expected_all:?}"
-            )));
-        }
+        crate::bail_if!(covered_ranges != expected_all, Query, "{FORWARD_UNCERTAIN}: scatter-write covered {covered_ranges:?} of expected {expected_all:?}");
 
         Ok(RuntimeQueryResult::dml_result(
             sql.to_string(),
@@ -10985,14 +10868,14 @@ impl LiveClusterCoordinator {
         }
 
         let check_owned_ranges = || -> RedDBResult<()> {
-            if self.collection_install_incomplete(coll_name)
-                && self.catalog.read().ranges_for(coll_id).any(|range| {
-                    range.owner() == &self.local_identity
-                        && self.range_install_incomplete(coll_name, range.range_id().value())
-                })
-            {
-                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-            }
+            crate::bail_if!(
+                self.collection_install_incomplete(coll_name)
+                    && self.catalog.read().ranges_for(coll_id).any(|range| {
+                        range.owner() == &self.local_identity
+                            && self.range_install_incomplete(coll_name, range.range_id().value())
+                    }),
+                RedDBError::Query(SCATTER_UNAVAILABLE.into())
+            );
             Ok(())
         };
         let execute_local_leg = || -> RedDBResult<RuntimeQueryResult> {
@@ -11094,9 +10977,10 @@ impl LiveClusterCoordinator {
                         #[cfg(test)]
                         LAST_CLUSTER_SCATTER_READ_OUTCOME.with(|cell| cell.set(outcome));
                         if outcome.enforced {
-                            if outcome.saw_missing_key {
-                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                            }
+                            crate::bail_if!(
+                                outcome.saw_missing_key,
+                                RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                            );
                             let needs_explicit_key =
                                 generation.pending && !self.only_displaced_installs(coll_id);
                             if needs_explicit_key
@@ -11112,9 +10996,10 @@ impl LiveClusterCoordinator {
                                         _ => false,
                                     })
                                 });
-                                if !projects_key {
-                                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                                }
+                                crate::bail_if!(
+                                    !projects_key,
+                                    RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                                );
                             }
                             let mut raw = raw;
                             raw.result.pre_serialized_json = None;
@@ -11169,12 +11054,12 @@ impl LiveClusterCoordinator {
                                 _ => false,
                             })
                         });
-                        if hidden.is_some()
-                            || !projects_key
-                            || raw.result.records.iter().any(|r| r.get(key).is_none())
-                        {
-                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                        }
+                        crate::bail_if!(
+                            hidden.is_some()
+                                || !projects_key
+                                || raw.result.records.iter().any(|r| r.get(key).is_none()),
+                            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                        );
                     }
                     self.filter_result_to_owned_ranges(
                         &mut raw,
@@ -11342,7 +11227,7 @@ impl LiveClusterCoordinator {
                     let snap_owned = fwd_snap.clone();
                     set.spawn(async move {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
-                            RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
+                            crate::err!(Internal, "unknown scatter peer `{owner_id}`")
                         })?;
                         for attempt in 0..4usize {
                             let mut fwd_req = ClusterForwardRequest {
@@ -11399,9 +11284,10 @@ impl LiveClusterCoordinator {
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
                                     let Some(until) = read_until else {
-                                        return Err(RedDBError::Internal(format!(
+                                        crate::bail!(
+                                            Internal,
                                             "scatter read leg to {owner_id}: {err}"
-                                        )));
+                                        );
                                     };
                                     if coord
                                         .wait_for_read_reassignment(
@@ -11469,8 +11355,7 @@ impl LiveClusterCoordinator {
                 };
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
-                    let (maybe_reply, leg_reassigned) =
-                        joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    let (maybe_reply, leg_reassigned) = joined.map_err(RedDBError::internal)??;
                     if leg_reassigned {
                         set.shutdown().await;
                         return Ok::<_, RedDBError>(Some((local_res, Vec::new(), true)));
@@ -12733,7 +12618,7 @@ impl LiveClusterCoordinator {
                 }
                 true
             })
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
             return Ok(count);
         }
 
@@ -12774,7 +12659,7 @@ impl LiveClusterCoordinator {
                     }
                     true
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 return Ok(count);
             }
             coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
@@ -12788,7 +12673,7 @@ impl LiveClusterCoordinator {
                 }
                 true
             })
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
             return Ok(count);
         }
 
@@ -12803,7 +12688,7 @@ impl LiveClusterCoordinator {
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
         Ok(count)
     }
 
@@ -12984,9 +12869,7 @@ impl LiveClusterCoordinator {
                 .route_shard_key(coll_id, &key_bytes)
                 .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
         });
-        if missing {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(missing, RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         result.result.pre_serialized_json = None;
         Ok(())
     }
@@ -13022,9 +12905,7 @@ impl LiveClusterCoordinator {
                 .route_shard_key(coll_id, &key_bytes)
                 .is_some_and(|r| allowed_range_ids.contains(&r.range_id().value()))
         });
-        if missing {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(missing, RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         result.result.pre_serialized_json = None;
         Ok(())
     }
@@ -13109,9 +12990,10 @@ impl LiveClusterCoordinator {
             None
         };
         let generation = self.collection_read_generation(coll_name);
-        if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref),
+            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+        );
         self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), is_copy)?;
         let allowed_ids: BTreeSet<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
         let _guard = LocalExecGuard::enter();
@@ -13254,9 +13136,10 @@ impl LiveClusterCoordinator {
             raw
         };
 
-        if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref),
+            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+        );
         self.check_read_generation(coll_name, generation)?;
         if let Some(tq) = &parsed_tq {
             truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), tq.limit);
@@ -13366,12 +13249,13 @@ impl LiveClusterCoordinator {
                     })
                     .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
                     .collect();
-                if eligible.is_empty() {
-                    return Err(RedDBError::Query(format!(
-                        "no healthy hot-mirror replica within read preference budget for {}/{}",
-                        coll_name, cut.range_id
-                    )));
-                }
+                crate::bail_if!(
+                    eligible.is_empty(),
+                    Query,
+                    "no healthy hot-mirror replica within read preference budget for {}/{}",
+                    coll_name,
+                    cut.range_id
+                );
                 if eligible.iter().any(|m| m.node_id == self.config.node_id) {
                     local_cuts.push(cut);
                 } else {
@@ -13396,18 +13280,14 @@ impl LiveClusterCoordinator {
                 by_mirror.into_iter().collect(),
             )
         };
-        if !collection_cut_is_complete(&expected_full_cut) {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
-        if !remote_mirrors.is_empty()
+        crate::bail_if!(
+            !collection_cut_is_complete(&expected_full_cut),
+            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+        );
+        crate::bail_if!(!remote_mirrors.is_empty()
             && crate::runtime::execution_context::current_auth_identity().is_some()
             && Self::collection_requires_client_identity(runtime, coll_name)
-            && !self.can_forward_client_identity()
-        {
-            return Err(RedDBError::Query(format!(
-                "authenticated query on protected collection '{coll_name}' must target locally owned ranges"
-            )));
-        }
+            && !self.can_forward_client_identity(), Query, "authenticated query on protected collection '{coll_name}' must target locally owned ranges");
 
         let params_json = encode_values_json(params)?;
         let mut fwd_snap = self.capture_forwarded_identity_snapshot();
@@ -13453,9 +13333,7 @@ impl LiveClusterCoordinator {
                     let snap_owned = fwd_snap.clone();
                     set.spawn(async move {
                         let peer = coord.peer_info(&mirror_id).ok_or_else(|| {
-                            RedDBError::Internal(format!(
-                                "unknown hot-mirror scatter peer `{mirror_id}`"
-                            ))
+                            crate::err!(Internal, "unknown hot-mirror scatter peer `{mirror_id}`")
                         })?;
                         let mut fwd_req = ClusterForwardRequest {
                             sql: sql_owned,
@@ -13477,13 +13355,12 @@ impl LiveClusterCoordinator {
                             .send_forward_query_rpc(&peer.grpc_addr, fwd_req, timeout)
                             .await
                             .map_err(|err| {
-                                RedDBError::Query(format!(
+                                crate::err!(
+                                    Query,
                                     "hot-mirror scatter leg on `{mirror_id}` failed: {err}"
-                                ))
+                                )
                             })?;
-                        if !reply.ok {
-                            return Err(RedDBError::Query(reply.error));
-                        }
+                        crate::bail_if!(!reply.ok, RedDBError::Query(reply.error));
                         let mut served = reply.served_ranges.clone();
                         served.sort_unstable();
                         let expected_rids: Vec<u64> =
@@ -13497,9 +13374,10 @@ impl LiveClusterCoordinator {
                         let Some(inner_bookmark) = verified_inner else {
                             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                         };
-                        if served != expected_rids {
-                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                        }
+                        crate::bail_if!(
+                            served != expected_rids,
+                            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+                        );
                         reply.bookmark = inner_bookmark;
                         Ok::<_, RedDBError>((reply, expected_cuts))
                     });
@@ -13522,7 +13400,7 @@ impl LiveClusterCoordinator {
 
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
-                    let pair = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    let pair = joined.map_err(RedDBError::internal)??;
                     replies.push(pair);
                 }
                 Ok::<_, RedDBError>((loc, replies))
@@ -13540,11 +13418,11 @@ impl LiveClusterCoordinator {
             .iter()
             .map(|r| r.served_ranges.as_slice())
             .collect();
-        if combined_cuts != expected_full_cut
-            || !scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all)
-        {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            combined_cuts != expected_full_cut
+                || !scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all),
+            RedDBError::Query(SCATTER_UNAVAILABLE.into())
+        );
 
         let local_result = match local_result {
             Some(result) => result,
@@ -13616,18 +13494,18 @@ impl LiveClusterCoordinator {
         event: ClusterCatalogEvent,
     ) -> RedDBResult<()> {
         let payload = serde_json::to_vec(&event)
-            .map_err(|err| RedDBError::Internal(format!("serialize DDL catalog event: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "serialize DDL catalog event: {err}"))?;
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
-            .map_err(|err| RedDBError::Internal(format!("propose DDL catalog event: {err}")))?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(format!(
-                "DDL catalog event not committed by supervisor quorum: {}",
-                reply.error
-            )));
-        }
+            .map_err(|err| crate::err!(Internal, "propose DDL catalog event: {err}"))?;
+        crate::bail_if!(
+            !reply.committed,
+            Internal,
+            "DDL catalog event not committed by supervisor quorum: {}",
+            reply.error
+        );
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
@@ -13697,9 +13575,7 @@ impl LiveClusterCoordinator {
         collection: &str,
     ) -> RedDBError {
         self.txn_aborted.lock().insert(connection_id);
-        RedDBError::InvalidOperation(format!(
-            "unsupported in sharded cluster transaction: {operation} on `{collection}` requires autocommit (explicit BEGIN/COMMIT/ROLLBACK writes are not yet supported on replicated sharded collections); issue ROLLBACK"
-        ))
+        crate::err!(InvalidOperation, "unsupported in sharded cluster transaction: {operation} on `{collection}` requires autocommit (explicit BEGIN/COMMIT/ROLLBACK writes are not yet supported on replicated sharded collections); issue ROLLBACK")
     }
 
     fn next_fanout_sync_seq(&self, queue: &str, group: &str) -> u64 {
@@ -13721,11 +13597,7 @@ impl LiveClusterCoordinator {
         needed_remote_acks: usize,
     ) -> RedDBResult<()> {
         if replica_addrs.is_empty() {
-            if needed_remote_acks > 0 {
-                return Err(RedDBError::Query(format!(
-                    "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks=0 needed={needed_remote_acks} (no reachable mirrors)"
-                )));
-            }
+            crate::bail_if!(needed_remote_acks > 0, Query, "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks=0 needed={needed_remote_acks} (no reachable mirrors)");
             return Ok(());
         }
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -13758,12 +13630,8 @@ impl LiveClusterCoordinator {
                 Err(join_err) => errors.push(join_err.to_string()),
             }
         }
-        if acked < needed_remote_acks {
-            return Err(RedDBError::Query(format!(
-                "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks={acked} needed={needed_remote_acks} ({})",
-                errors.join("; ")
-            )));
-        }
+        crate::bail_if!(acked < needed_remote_acks, Query, "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks={acked} needed={needed_remote_acks} ({})",
+                errors.join("; "));
         Ok(())
     }
 
@@ -13782,9 +13650,7 @@ impl LiveClusterCoordinator {
                     })
                     .await
                 {
-                    if strict_peers {
-                        return Err(err);
-                    }
+                    crate::bail_if!(strict_peers, err);
                     tracing::warn!(
                         target: "reddb::cluster",
                         collection,
@@ -13838,12 +13704,12 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        if strict_peers && !failures.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "cluster DDL propagation failed on peer(s): {}",
-                failures.join("; ")
-            )));
-        }
+        crate::bail_if!(
+            strict_peers && !failures.is_empty(),
+            Query,
+            "cluster DDL propagation failed on peer(s): {}",
+            failures.join("; ")
+        );
         Ok(())
     }
 
@@ -13908,8 +13774,7 @@ impl LiveClusterCoordinator {
         runtime.check_insert_columns(&collection, columns.iter().map(String::as_str))?;
         runtime.check_wire_fields_inserted(&collection, &columns, &rows)?;
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
-        let coll_id = CollectionId::new(&collection)
-            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        let coll_id = CollectionId::new(&collection).map_err(RedDBError::invalid_op)?;
 
         if self.catalog.read().ranges_for(&coll_id).next().is_none() {
             self.require_complete_local_collection(&collection)?;
@@ -13922,9 +13787,10 @@ impl LiveClusterCoordinator {
                 for row in rows {
                     let mut vals = Vec::with_capacity(row.len());
                     for wv in row {
-                        vals.push(Value::try_from(wv).map_err(|e| {
-                            RedDBError::InvalidOperation(format!("binary bulk: {e}"))
-                        })?);
+                        vals.push(
+                            Value::try_from(wv)
+                                .map_err(|e| crate::err!(InvalidOperation, "binary bulk: {e}"))?,
+                        );
                     }
                     val_rows.push(vals);
                 }
@@ -13952,16 +13818,18 @@ impl LiveClusterCoordinator {
                     .map(|wv| wire_value_to_shard_key_bytes(wv, time_bucket_ns))
                     .unwrap_or_default();
                 let Some(range) = catalog.route_shard_key(&coll_id, &key_bytes) else {
-                    return Err(RedDBError::InvalidOperation(format!(
+                    crate::bail!(
+                        InvalidOperation,
                         "no range covers shard key for collection {collection}"
-                    )));
+                    );
                 };
                 if range.owner() == &self.local_identity {
                     let mut vals = Vec::with_capacity(row.len());
                     for wv in row {
-                        vals.push(Value::try_from(wv).map_err(|e| {
-                            RedDBError::InvalidOperation(format!("binary bulk: {e}"))
-                        })?);
+                        vals.push(
+                            Value::try_from(wv)
+                                .map_err(|e| crate::err!(InvalidOperation, "binary bulk: {e}"))?,
+                        );
                     }
                     let entry = local_groups
                         .entry((range.range_id(), range.epoch()))
@@ -13981,7 +13849,7 @@ impl LiveClusterCoordinator {
                             owner_addr,
                             ownership_epoch: range.epoch().value(),
                             catalog_version: catalog.topology_snapshot().version().value(),
-                            reason: "bulk_hop_limit".to_string(),
+                            reason: "bulk_hop_limit".into(),
                         });
                     }
                     remote_groups.entry(owner_id).or_default().push(row);
@@ -13994,15 +13862,10 @@ impl LiveClusterCoordinator {
                 return Err(RedDBError::MovedRedirect(moved));
             }
         }
-        if !remote_groups.is_empty()
+        crate::bail_if!(!remote_groups.is_empty()
             && caller_context.auth.is_some()
             && (runtime.tenant_column(&collection).is_some()
-                || crate::runtime::rls_injection::rls_is_enabled(runtime, &collection))
-        {
-            return Err(RedDBError::Query(format!(
-                "authenticated binary bulk insert into tenant- or RLS-protected collection '{collection}' must target locally owned ranges"
-            )));
-        }
+                || crate::runtime::rls_injection::rls_is_enabled(runtime, &collection)), Query, "authenticated binary bulk insert into tenant- or RLS-protected collection '{collection}' must target locally owned ranges");
 
         let schema_arc = Arc::new(columns.clone());
         if remote_groups.is_empty() {
@@ -14022,7 +13885,7 @@ impl LiveClusterCoordinator {
             Vec::with_capacity(remote_groups.len());
         for (owner_id, owner_rows) in remote_groups {
             let payload = encode_bulk_binary_payload(&collection, &col_refs, &owner_rows)
-                .map_err(|e| RedDBError::Internal(format!("encode remote bulk batch: {e}")))?;
+                .map_err(|e| crate::err!(Internal, "encode remote bulk batch: {e}"))?;
             encoded_remote_batches.push((owner_id, payload));
         }
 
@@ -14050,7 +13913,7 @@ impl LiveClusterCoordinator {
                 let coll = collection.clone();
                 set.spawn(async move {
                     let peer = coord.peer_info(&owner_id).ok_or_else(|| {
-                        RedDBError::Internal(format!("unknown cluster peer `{owner_id}`"))
+                        crate::err!(Internal, "unknown cluster peer `{owner_id}`")
                     })?;
                     coord
                         .forwarded_requests_total
@@ -14071,24 +13934,20 @@ impl LiveClusterCoordinator {
                         )
                         .await
                         .map_err(|err| {
-                            RedDBError::Internal(format!(
-                                "forward_bulk_insert RPC to {owner_id}: {err}"
-                            ))
+                            crate::err!(Internal, "forward_bulk_insert RPC to {owner_id}: {err}")
                         })?;
                     if !reply.moved_json.is_empty() {
                         if let Ok(moved) = reddb_wire::decode_moved_redirect(&reply.moved_json) {
                             return Err(RedDBError::MovedRedirect(moved));
                         }
                     }
-                    if !reply.ok {
-                        return Err(RedDBError::Query(reply.error));
-                    }
+                    crate::bail_if!(!reply.ok, RedDBError::Query(reply.error));
                     Ok::<u64, RedDBError>(reply.inserted)
                 });
             }
             let mut total = 0u64;
             while let Some(joined) = set.join_next().await {
-                let n = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                let n = joined.map_err(RedDBError::internal)??;
                 total = total.saturating_add(n);
             }
             Ok::<u64, RedDBError>(total)
@@ -14156,7 +14015,7 @@ impl LiveClusterCoordinator {
                                 owner_addr,
                                 ownership_epoch: epoch.value(),
                                 catalog_version: catalog.topology_snapshot().version().value(),
-                                reason: "not_owner".to_string(),
+                                reason: "not_owner".into(),
                             })
                         }
                         other => RedDBError::ReadOnly(other.to_string()),
@@ -14189,11 +14048,11 @@ impl LiveClusterCoordinator {
             }
         }
 
-        if !self.supervisor.has_valid_cluster_lease() {
-            return Err(RedDBError::ReadOnly(format!(
-                "cluster owner lease expired for {coll_name} — self-fenced until quorum is restored"
-            )));
-        }
+        crate::bail_if!(
+            !self.supervisor.has_valid_cluster_lease(),
+            ReadOnly,
+            "cluster owner lease expired for {coll_name} — self-fenced until quorum is restored"
+        );
         let mut pending_quorum: Vec<(
             RangeId,
             usize,
@@ -14350,7 +14209,7 @@ impl LiveClusterCoordinator {
 
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if !pending_quorum.is_empty() {
             self.block_on_cluster(async {
                 let mut outer = JoinSet::new();
@@ -14362,25 +14221,21 @@ impl LiveClusterCoordinator {
                             waiters, needed, Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), |_| {},
                         ).await;
                         if let Some(msg) = fenced_msg {
-                            return Err(RedDBError::ReadOnly(format!(
-                                "range {coll}/{} fenced by hot-mirror replica: {msg}",
-                                range_id.value()
-                            )));
+                            crate::bail!(ReadOnly, "range {coll}/{} fenced by hot-mirror replica: {msg}",
+                                range_id.value());
                         }
-                        if acks < needed {
-                            return Err(RedDBError::CommitUncertain {
+                        crate::bail_if!(acks < needed, RedDBError::CommitUncertain {
                                 lsn: highest_lsn,
                                 detail: format!(
                                     "cluster hot-mirror quorum not met for {coll}/{} (acks={acks} needed={needed})",
                                     range_id.value()
                                 ),
                             });
-                        }
                         Ok::<(), RedDBError>(())
                     });
                 }
                 while let Some(joined) = outer.join_next().await {
-                    joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    joined.map_err(RedDBError::internal)??;
                 }
                 Ok::<(), RedDBError>(())
             })??;
@@ -14396,25 +14251,23 @@ impl LiveClusterCoordinator {
         forwarded: bool,
     ) -> RedDBResult<u64> {
         self.sync_from_supervisor_log();
-        let id = CollectionId::new(collection)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let id = CollectionId::new(collection).map_err(RedDBError::invalid_op)?;
         let key = metrics_shard_key(&write.tenant, &write.namespace);
         let (owner, range_id, epoch) = {
             let catalog = self.catalog.read();
             let range = catalog.route_shard_key(&id, &key).ok_or_else(|| {
-                RedDBError::Internal(format!("missing metrics placement for {collection}"))
+                crate::err!(Internal, "missing metrics placement for {collection}")
             })?;
             (range.owner().clone(), range.range_id(), range.epoch())
         };
         if owner != self.local_identity {
-            if forwarded {
-                return Err(RedDBError::Internal(
-                    "metrics owner changed during forward".into(),
-                ));
-            }
+            crate::bail_if!(
+                forwarded,
+                RedDBError::internal("metrics owner changed during forward")
+            );
             let peer = self
                 .peer_info(&node_id_from_identity(&owner))
-                .ok_or_else(|| RedDBError::Internal("metrics owner unavailable".into()))?;
+                .ok_or_else(|| RedDBError::internal("metrics owner unavailable"))?;
             let request = ClusterBulkForwardRequest {
                 collection: collection.to_string(),
                 metrics: Some(write),
@@ -14497,10 +14350,8 @@ impl LiveClusterCoordinator {
             && (runtime.tenant_column(&decoded.collection).is_some()
                 || crate::runtime::rls_injection::rls_is_enabled(runtime, &decoded.collection))
         {
-            return Self::bulk_reply(Err(RedDBError::Query(format!(
-                "forwarded binary bulk insert into tenant- or RLS-protected collection '{}' requires client identity",
-                decoded.collection
-            ))));
+            return Self::bulk_reply(Err(crate::err!(Query, "forwarded binary bulk insert into tenant- or RLS-protected collection '{}' requires client identity",
+                decoded.collection)));
         }
         let commit_policy = if req.commit_policy.is_empty() {
             None
@@ -14663,7 +14514,7 @@ impl LiveClusterCoordinator {
                 owner_addr,
                 ownership_epoch: range.epoch().value(),
                 catalog_version: range.version().value(),
-                reason: "stale_forward_epoch".to_string(),
+                reason: "stale_forward_epoch".into(),
             };
             ClusterForwardReply {
                 ok: false,
@@ -16022,7 +15873,7 @@ impl LiveClusterCoordinator {
                                     accepted: false,
                                     range_applied_lsn: applied,
                                     fenced: false,
-                                    error: "sim: stopped at SyncedBeforePublish".to_string(),
+                                    error: "sim: stopped at SyncedBeforePublish".into(),
                                 });
                             }
                         }
@@ -17270,23 +17121,21 @@ fn persist_owner_range_cursor(
     if UnifiedStore::deferred_store_wal_capture_active() {
         store
             .stage_range_cursor(collection, range_id, Some(cursor))
-            .map_err(|err| RedDBError::Internal(format!("stage owner range cursor: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "stage owner range cursor: {err}"))?;
         return Ok(());
     }
     let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
     store
         .stage_range_cursor(collection, range_id, Some(cursor))
-        .map_err(|err| RedDBError::Internal(format!("stage owner range cursor: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "stage owner range cursor: {err}"))?;
     let wal_actions = capture.finish();
     if let Some((mut pending, actions)) = store
         .enqueue_deferred_store_wal_actions_for_collection(wal_actions, collection)
-        .map_err(|err| RedDBError::Internal(format!("enqueue owner range cursor wal: {err}")))?
+        .map_err(|err| crate::err!(Internal, "enqueue owner range cursor wal: {err}"))?
     {
         store
             .complete_grouped_actions(&mut pending, &actions)
-            .map_err(|err| {
-                RedDBError::Internal(format!("complete owner range cursor wal: {err}"))
-            })?;
+            .map_err(|err| crate::err!(Internal, "complete owner range cursor wal: {err}"))?;
     }
     Ok(())
 }
@@ -18965,9 +18814,8 @@ fn plan_and_inject_scatter_sort_keys(
             } else if let Some(ref src_col) = key_opt {
                 extra_projections.push(Projection::Alias(src_col.clone(), hidden.clone()));
             } else {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported distributed ORDER BY expression without SELECT projection list"
-                        .to_string(),
+                return Err(RedDBError::invalid_op(
+                    "unsupported distributed ORDER BY expression without SELECT projection list",
                 ));
             }
             if !tq.columns.is_empty() {
@@ -19203,12 +19051,13 @@ fn check_replication_coverage(
     captured: usize,
     lsn: u64,
 ) -> RedDBResult<()> {
-    if required_acks > 0 && (captured as u64) < affected {
-        return Err(RedDBError::CommitUncertain {
+    crate::bail_if!(
+        required_acks > 0 && (captured as u64) < affected,
+        RedDBError::CommitUncertain {
             lsn,
             detail: format!("range WAL captured {captured} of {affected} affected rows"),
-        });
-    }
+        }
+    );
     Ok(())
 }
 
@@ -19289,9 +19138,7 @@ fn inline_mirror_series_tags_cached(
                     .or_else(|| {
                         crate::runtime::resolve_timeseries_series_tags(store, collection, id)
                     })
-                    .ok_or_else(|| {
-                        RedDBError::Internal(format!("missing series {id} for {collection}"))
-                    })?;
+                    .ok_or_else(|| crate::err!(Internal, "missing series {id} for {collection}"))?;
             }
         }
     }
@@ -23742,7 +23589,7 @@ mod tests {
     }
 
     fn check_native_route(ddl: &str, insert: &str, expected: &str) {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec(ddl);
         let ClusterStatement::Ddl {
             collection,
@@ -23780,7 +23627,7 @@ mod tests {
 
     #[test]
     fn queue_group_create_uses_ddl_and_group_seek_routes_to_owner() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let (create_stmt, _) = classify_cluster_query_with_expr(
             &runtime,
             "QUEUE GROUP CREATE events grp_a",
@@ -23884,7 +23731,7 @@ mod tests {
                 "id",
             ),
         ] {
-            let rt = RedDBRuntime::in_memory().unwrap();
+            let rt = RedDBRuntime::mem();
             rt.exec(ddl);
             let (coord, _, _) = two_mirrored_ranges(rt.clone());
             assert!(coord.runtime.set(rt).is_ok());
@@ -23935,7 +23782,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_join_rebalances_wait_and_refresh_membership_before_planning() {
-        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let first = peer.rebalance_pass.lock().await;
         let queued = peer.rebalance_cluster_online(None);
         tokio::pin!(queued);
@@ -23993,7 +23840,7 @@ mod tests {
         use crate::RedDBOptions;
 
         let local = ClusterPeerInfo::data("a", "a:5001", "", "");
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let config = SupervisorConfig::from_failover_profile(
             "a",
             "a:5001",
@@ -24042,7 +23889,7 @@ mod tests {
         let n1 = ClusterPeerInfo::data("node-1", "n1:5001", "", "");
         let n2 = ClusterPeerInfo::data("node-2", "n2:5001", "", "");
         let n3 = ClusterPeerInfo::data("node-3", "n3:5001", "", "");
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let config = SupervisorConfig::from_failover_profile(
             "node-2",
             "n2:5001",
@@ -24338,7 +24185,7 @@ mod tests {
     #[test]
     fn wire_tiering_policy_validates_and_round_trips() {
         let valid = WireTieringPolicy {
-            collection: "telemetry".to_string(),
+            collection: "telemetry".into(),
             replication_factor: Some(2),
             compress_third_replica: false,
             enabled: true,
@@ -24384,7 +24231,7 @@ mod tests {
         bad_rs.parity_shards = 0;
         assert!(bad_rs.validate().is_err());
         let split_only = WireTieringPolicy {
-            collection: "hot_events".to_string(),
+            collection: "hot_events".into(),
             replication_factor: None,
             compress_third_replica: false,
             enabled: true,
@@ -24400,18 +24247,13 @@ mod tests {
 
     #[test]
     fn transient_epoch_transition_error_classifier_distinguishes_rebalance_from_lease_loss() {
-        assert!(is_transient_epoch_transition_error(&RedDBError::Query(
-            "read-only violation: range telemetry/6 fenced by hot-mirror replica: stale ownership epoch 1 < catalog epoch 2".into()
+        assert!(is_transient_epoch_transition_error(&RedDBError::query("read-only violation: range telemetry/6 fenced by hot-mirror replica: stale ownership epoch 1 < catalog epoch 2")));
+        assert!(is_transient_epoch_transition_error(&RedDBError::read_only(
+            "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch"
         )));
-        assert!(is_transient_epoch_transition_error(&RedDBError::ReadOnly(
-            "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch".into()
-        )));
-        assert!(!is_transient_epoch_transition_error(&RedDBError::ReadOnly(
-            "cluster owner lease expired for telemetry/6 — self-fenced until quorum is restored"
-                .into()
-        )));
-        assert!(!is_transient_epoch_transition_error(&RedDBError::Query(
-            "syntax error near FROM".into()
+        assert!(!is_transient_epoch_transition_error(&RedDBError::read_only("cluster owner lease expired for telemetry/6 — self-fenced until quorum is restored")));
+        assert!(!is_transient_epoch_transition_error(&RedDBError::query(
+            "syntax error near FROM"
         )));
     }
 
@@ -24426,7 +24268,7 @@ mod tests {
         let url = format!("http://{addr}");
         let coll = CollectionId::new("orders").unwrap();
         let node = |name: &str, id: u64| {
-            let rt = RedDBRuntime::in_memory().unwrap();
+            let rt = RedDBRuntime::mem();
             rt.exec("CREATE TABLE orders (id BIGINT PRIMARY KEY)");
             let sup = SupervisorNode::new_data(
                 rt.clone(),
@@ -24536,7 +24378,7 @@ mod tests {
 
     #[test]
     fn scatter_kv_uses_the_real_key_even_when_omitted_or_shadowed() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE KV "kv""#);
         let key_in = |lower: bool| {
             (0..100)
@@ -24598,7 +24440,7 @@ mod tests {
 
     #[test]
     fn scatter_retries_after_a_local_install_finishes() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#);
         let (coord, lower, upper) = two_mirrored_ranges(rt.clone());
@@ -24812,7 +24654,7 @@ mod tests {
 
     #[test]
     fn catalog_replay_evicts_only_ranges_still_unowned_at_commit() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
@@ -24873,7 +24715,7 @@ mod tests {
 
     #[test]
     fn replaying_a_departure_and_its_replacement_evicts_only_the_displaced_rows() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
@@ -24994,7 +24836,7 @@ mod tests {
 
     #[test]
     fn repair_cursor_wraps_when_filling_a_vacancy_reorders_ranges() {
-        let (_, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (_, lower, upper) = two_mirrored_ranges(RedDBRuntime::mem());
         let live = BTreeSet::from(["node-1".into(), "node-2".into(), "node-3".into()]);
         let order = |upper, cursor| {
             repair_order(vec![lower.clone(), upper], &live, cursor)
@@ -25009,7 +24851,7 @@ mod tests {
 
     #[test]
     fn repair_counts_live_destinations_before_catalog_vacancies() {
-        let (_, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (_, range, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let live = BTreeSet::from(["node-1".to_owned(), "node-2".to_owned()]);
         let lost = range.update_replicas([node_identity_for_id("node-3")]);
         let vacant = range.update_replicas([node_identity_for_id("node-1")]);
@@ -25022,7 +24864,7 @@ mod tests {
 
     #[test]
     fn only_the_owner_probes_required_mirrors_during_recovery() {
-        let (coord, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (coord, range, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let mirror = node_identity_for_id("node-3");
         let peers = |r: &RangeOwnership, policy| {
             coord.degraded_write_peers(r.collection(), r.range_id(), r.epoch(), policy)
@@ -25171,7 +25013,7 @@ mod tests {
 
     #[test]
     fn live_and_snapshot_series_use_the_receivers_tag_dictionary() {
-        let source = RedDBRuntime::in_memory().unwrap();
+        let source = RedDBRuntime::mem();
         let ddl = "CREATE TIMESERIES cpu_metrics";
         source.exec(ddl);
         source.exec(
@@ -25200,7 +25042,7 @@ mod tests {
             min_ownership_epoch: 1,
         };
         for snapshot in [true, false] {
-            let target = RedDBRuntime::in_memory().unwrap();
+            let target = RedDBRuntime::mem();
             target.exec(ddl);
             crate::runtime::intern_timeseries_series(
                 &target.db().store(),
@@ -25235,7 +25077,7 @@ mod tests {
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
-        mirror_replica_of(RedDBRuntime::in_memory().unwrap())
+        mirror_replica_of(RedDBRuntime::mem())
     }
 
     fn mirror_replica_of(rt: RedDBRuntime) -> Arc<LiveClusterCoordinator> {
@@ -25974,7 +25816,7 @@ mod tests {
 
     #[test]
     fn displaced_mirror_fence_does_not_block_document_projections() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE DOCUMENT "kv""#);
         rt.exec(r#"INSERT INTO "kv" DOCUMENT VALUES ({"pet":1,"anexo":"Luna"})"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
@@ -26197,7 +26039,7 @@ mod tests {
                 .fenced
         );
         let rt = peer.runtime_ref().unwrap();
-        assert_eq!(rt.exec(r#"SELECT id FROM "kv""#).result.records.len(), 34);
+        assert_eq!(rt.rows(r#"SELECT id FROM "kv""#).len(), 34);
         for id in 1..=34 {
             assert!(rt.db().store().get("kv", EntityId::new(id)).is_some());
         }
@@ -26220,7 +26062,7 @@ mod tests {
 
     #[test]
     fn mirror_upsert_ships_the_live_successor_of_the_public_cdc_id() {
-        let db = RedDBRuntime::in_memory().unwrap();
+        let db = RedDBRuntime::mem();
         db.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)");
         db.exec("INSERT INTO events (id, payload) VALUES (7, 'initial')");
         let cursor = db.cdc_current_lsn();
@@ -26258,7 +26100,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let (coord, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (coord, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let policy = serde_json::from_value(serde_json::json!({
             "collection": "kv", "replication_factor": 3, "compress_third_replica": true
         }))
@@ -26390,7 +26232,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_owner_proposal_cannot_override_a_committed_mirror_change() {
-        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let transfer = lower.transfer_to(
             node_identity_for_id("node-3"),
             [peer.local_identity.clone()],
@@ -26408,7 +26250,7 @@ mod tests {
 
     #[tokio::test]
     async fn ownership_proposal_cannot_publish_an_active_backfill_target() {
-        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::mem());
         let transfer = |range: &RangeOwnership| {
             let next = range.transfer_to(
                 node_identity_for_id("node-3"),
@@ -26437,7 +26279,7 @@ mod tests {
 
     #[tokio::test]
     async fn failover_batch_checks_every_destination_before_commit() {
-        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::mem());
         let ranges = [&upper, &lower]
             .map(|range| {
                 WireRangeOwnership::from_range(&range.transfer_to(
@@ -26467,7 +26309,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_backfill_rpc_cannot_reset_the_new_owner() {
-        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let prior = lower.transfer_to(
             peer.local_identity.clone(),
             [node_identity_for_id("node-3")],
@@ -26497,7 +26339,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_backfill_rechecks_placement_after_an_ownership_commit() {
-        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let next = lower.transfer_to(
             node_identity_for_id("node-3"),
             [peer.local_identity.clone()],
@@ -26526,7 +26368,7 @@ mod tests {
 
     #[test]
     fn only_an_idle_fenced_local_restart_can_skip_lag_observation() {
-        let (peer, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, range, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let mirror = peer.range_mirror_state("kv", 0);
         let ready = || peer.restart_probe_ready(&range, "node-1");
         mirror.state.lock().resume_epoch = Some(range.epoch().value());
@@ -26551,7 +26393,7 @@ mod tests {
     #[test]
     fn failover_advances_only_an_armed_probe_on_the_same_mirror_range() {
         let transition = |armed, change: fn(&mut WireRangeOwnership)| {
-            let (coord, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().expect(""));
+            let (coord, lower, _) = two_mirrored_ranges(RedDBRuntime::mem());
             let mirror = coord.range_mirror_state("kv", 0);
             mirror.state.lock().resume_epoch = armed;
             coord
@@ -26589,7 +26431,7 @@ mod tests {
 
     #[test]
     fn failover_skips_a_busy_mirror_without_waiting_for_io() {
-        let (coord, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().expect(""));
+        let (coord, lower, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let mirror = coord.range_mirror_state("kv", 0);
         let mut busy = mirror.state.lock();
         busy.resume_epoch = Some(1);
@@ -26984,7 +26826,7 @@ mod tests {
                 operation: ChangeOperation::Insert,
                 collection: coll.to_string(),
                 entity_id: eid,
-                entity_kind: "table_row".to_string(),
+                entity_kind: "table_row".into(),
                 entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
                     &entity, fmt,
                 )),
@@ -27336,38 +27178,28 @@ mod tests {
             let (min_term, min_epoch) = self.min_authority.get(&key).copied().unwrap_or((0, 0));
 
             if self.incomplete.contains(&key) {
-                if ack.accepted {
-                    return Err(format!(
+                crate::bail_if!(ack.accepted, format!(
                         "B-32 oracle violation on {coll}/{range_id}: accepted live frame seq={} on incomplete snapshot install",
                         ack.seq
                     ));
-                }
-                if ack.range_applied_lsn > durable {
-                    return Err(format!(
+                crate::bail_if!(ack.range_applied_lsn > durable, format!(
                         "B-32 oracle violation on {coll}/{range_id}: applied_lsn={} advanced beyond durable={} on incomplete install",
                         ack.range_applied_lsn, durable
                     ));
-                }
             }
 
-            if ack.accepted && ack.range_applied_lsn > durable {
-                return Err(format!(
+            crate::bail_if!(ack.accepted && ack.range_applied_lsn > durable, format!(
                     "B-32 oracle violation on {coll}/{range_id}: positive ACK seq={} reported applied_lsn={} > durable_contiguous={durable}",
                     ack.seq, ack.range_applied_lsn
                 ));
-            }
 
             if let Some((wm_term, wm_lsn, wm_epoch)) = observed_watermark {
-                if wm_lsn > durable {
-                    return Err(format!(
+                crate::bail_if!(wm_lsn > durable, format!(
                         "B-32 oracle violation on {coll}/{range_id}: published watermark lsn={wm_lsn} exceeds durable_contiguous={durable}"
                     ));
-                }
-                if wm_term < min_term || wm_epoch < min_epoch {
-                    return Err(format!(
+                crate::bail_if!(wm_term < min_term || wm_epoch < min_epoch, format!(
                         "B-32 oracle violation on {coll}/{range_id}: authority lowered to ({wm_term},{wm_epoch}) below ({min_term},{min_epoch})"
                     ));
-                }
             }
             Ok(())
         }
@@ -27443,7 +27275,7 @@ mod tests {
             operation: ChangeOperation::Insert,
             collection: coll.to_string(),
             entity_id: eid,
-            entity_kind: "table_row".to_string(),
+            entity_kind: "table_row".into(),
             entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
                 &entity, fmt,
             )),
@@ -27713,7 +27545,7 @@ mod tests {
                 )
                 .expect("");
         }
-        let rows = rt.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
+        let rows = rt.rows("SELECT id, v FROM m_a ORDER BY id");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1001)));
         assert_eq!(rows[1].get("id"), Some(&Value::Integer(1002)));
@@ -27759,7 +27591,7 @@ mod tests {
         drop(coord);
         drop(rt);
         let (rt2, coord2) = build_b32_mirror_fixture(&path, false);
-        let persisted_rows = rt2.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
+        let persisted_rows = rt2.rows("SELECT id, v FROM m_a ORDER BY id");
         assert_eq!(persisted_rows.len(), 3);
         let retry_all = coord2.handle_replicate_range_stream_batch(vec![ClusterRangeStreamFrame {
             seq: 31,
@@ -27777,7 +27609,7 @@ mod tests {
         }]);
         assert!(retry_all[0].accepted);
         assert_eq!(retry_all[0].range_applied_lsn, 3);
-        let after_retry = rt2.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
+        let after_retry = rt2.rows("SELECT id, v FROM m_a ORDER BY id");
         assert_eq!(after_retry.len(), 3);
     }
 
@@ -27824,7 +27656,7 @@ mod tests {
 
     #[test]
     fn b45_kv_incr_decr_and_cas_classify_as_single_key_writes() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let cases = [
             ("KV INCR hits", "kv_default", "hits"),
             ("KV INCR counters.hits BY 5", "counters", "hits"),
@@ -28003,7 +27835,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("");
         let node_ids = ["n1", "n2", "n3"];
-        let rt_check = RedDBRuntime::in_memory().expect("");
+        let rt_check = RedDBRuntime::mem();
         let (dur_stmt, _) = classify_cluster_query_with_expr(
             &rt_check,
             "SET CONFIG durability.mode = 'async_window(1000)'",
@@ -29338,9 +29170,9 @@ mod tests {
                 lsn: 101 + i as u64,
                 timestamp: 1_700_000_000 + i as u64,
                 operation: ChangeOperation::Insert,
-                collection: "accounts".to_string(),
+                collection: "accounts".into(),
                 entity_id: 10_000 + i as u64,
-                entity_kind: "kv".to_string(),
+                entity_kind: "kv".into(),
                 entity_bytes: Some(
                     (0..payload_size)
                         .map(|j| {
@@ -29857,9 +29689,7 @@ mod tests {
         );
         let _g = LocalExecGuard::enter();
         let surv_count = runtimes[survivor_idx]
-            .exec("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")
-            .result
-            .records[0]
+            .rows("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")[0]
             .get("c")
             .cloned();
         assert_eq!(surv_count, Some(Value::Integer(4)));
@@ -30517,7 +30347,7 @@ mod tests {
 
     #[test]
     fn b82_exhaustive_cluster_statement_classifier_blocks_silent_local_only_mutations() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let classify = |sql: &str, shard_col: &str| {
             classify_cluster_query_with_expr(
                 &rt,
@@ -30921,9 +30751,7 @@ mod tests {
 
         let dump_query = |rt: &RedDBRuntime, sql: &str, cols: &[&str]| -> Vec<String> {
             let mut rows: Vec<String> = rt
-                .exec(sql)
-                .result
-                .records
+                .rows(sql)
                 .into_iter()
                 .map(|r| {
                     cols.iter()
@@ -31043,7 +30871,7 @@ mod tests {
                         .iter()
                         .map(|rt| {
                             let _guard = LocalExecGuard::enter();
-                            rt.exec("SHOW INDEXES ON bench_docs").result.records.len()
+                            rt.rows("SHOW INDEXES ON bench_docs").len()
                         })
                         .collect()
                 };
@@ -31130,7 +30958,7 @@ mod tests {
 
     #[test]
     fn b81b_indexed_doc_scatter_uses_hash_index_without_exposing_body() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE COLLECTION bench_docs KIND document");
         rt.exec("CREATE INDEX idx_doc_id ON bench_docs (doc_id) USING HASH");
@@ -31671,9 +31499,7 @@ mod tests {
             let rt =
                 RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path)).expect("");
             let mut kv_pairs: Vec<String> = rt
-                .exec("KV LIST bench_kv")
-                .result
-                .records
+                .rows("KV LIST bench_kv")
                 .iter()
                 .map(|r| {
                     format!(
@@ -31687,9 +31513,7 @@ mod tests {
             assert_eq!(kv_pairs, expected_kv);
 
             let mut order_rows: Vec<String> = rt
-                .exec("SELECT id, score FROM orders")
-                .result
-                .records
+                .rows("SELECT id, score FROM orders")
                 .iter()
                 .map(|r| {
                     format!(
@@ -32001,11 +31825,9 @@ mod tests {
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         let read_payloads =
             |rt: &RedDBRuntime, qname: &str, grp: &str, consumer: &str| -> Vec<String> {
-                rt.exec(&format!(
+                rt.rows(&format!(
                     "QUEUE READ {qname} GROUP {grp} CONSUMER {consumer} COUNT 4"
                 ))
-                .result
-                .records
                 .iter()
                 .map(|r| {
                     r.get("payload")
@@ -32159,7 +31981,7 @@ mod tests {
 
     #[test]
     fn b75b_forward_query_rejects_unchecked_stale_future_missing_and_aba_cuts() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV bench_kv");
         rt.exec("KV PUT bench_kv.keep_0 = 'v1'");
 
@@ -32469,7 +32291,7 @@ mod tests {
             let db_paths: Vec<PathBuf> = (0..3)
                 .map(|i| dir.path().join(format!("b81c_p{paged}_n{i}.rdb")))
                 .collect();
-            let standalone = RedDBRuntime::in_memory().expect("");
+            let standalone = RedDBRuntime::mem();
             standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
             standalone.exec("CREATE COLLECTION docs KIND document");
             standalone.exec("CREATE COLLECTION empty_docs KIND document");
@@ -32636,7 +32458,7 @@ mod tests {
             let db_paths: Vec<PathBuf> = (0..3)
                 .map(|i| dir.path().join(format!("b81c_anon_p{paged}_n{i}.rdb")))
                 .collect();
-            let standalone = RedDBRuntime::in_memory().expect("");
+            let standalone = RedDBRuntime::mem();
             standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
             standalone.exec("CREATE COLLECTION anon_docs KIND document");
             standalone.exec("CREATE COLLECTION mvcc_docs KIND document");
@@ -32839,7 +32661,7 @@ mod tests {
 
     #[test]
     fn b84d_default_off_and_config_validation_rejects_prune() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let sup = crate::replication::supervisor::SupervisorNode::new_data(
             rt.clone(),
             crate::replication::supervisor::SupervisorConfig::from_failover_profile(
@@ -35213,7 +35035,7 @@ mod tests {
             let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
 
             for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::in_memory().expect("");
+                let rt = RedDBRuntime::mem();
                 let mut cfg = SupervisorConfig::from_failover_profile(
                     node_ids[i],
                     &urls[i],
@@ -35651,7 +35473,7 @@ mod tests {
                     require_auth: true,
                     ..AuthConfig::default()
                 }));
-                let rt = RedDBRuntime::in_memory().expect("");
+                let rt = RedDBRuntime::mem();
                 rt.set_auth_store(Arc::clone(&auth_store));
                 let mut cfg = SupervisorConfig::from_failover_profile(
                     node_ids[i],
@@ -36014,7 +35836,7 @@ mod tests {
                     clear_current_auth_identity();
                     clear_current_tenant();
                 }
-                let unauth_rt = RedDBRuntime::in_memory().expect("");
+                let unauth_rt = RedDBRuntime::mem();
                 unauth_rt.set_auth_store(Arc::new(AuthStore::new(AuthConfig {
                     enabled: true,
                     require_auth: true,

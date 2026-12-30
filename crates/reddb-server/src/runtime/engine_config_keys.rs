@@ -173,18 +173,13 @@ pub(crate) fn names_engine_objects(key: &str, value: Option<&Value>) -> bool {
 
 pub(crate) fn check_engine_config_write(key: &str) -> RedDBResult<()> {
     let is_schema = below(&key.trim().to_ascii_lowercase(), "schema").is_some();
-    if is_schema || is_server_state(key) {
-        return Err(RedDBError::Query(format!(
-            "config key `{key}` holds engine state and cannot be set; change it with the statement that owns it, such as ALTER TABLE"
-        )));
-    }
-    if key.trim().eq_ignore_ascii_case(REST_PUBLICATIONS)
-        && !super::authz::privilege::caller_is_platform_admin()
-    {
-        return Err(RedDBError::Query(format!(
-            "permission denied: only a platform administrator can set config key `{key}`"
-        )));
-    }
+    crate::bail_if!(is_schema || is_server_state(key), Query, "config key `{key}` holds engine state and cannot be set; change it with the statement that owns it, such as ALTER TABLE");
+    crate::bail_if!(
+        key.trim().eq_ignore_ascii_case(REST_PUBLICATIONS)
+            && !super::authz::privilege::caller_is_platform_admin(),
+        Query,
+        "permission denied: only a platform administrator can set config key `{key}`"
+    );
     Ok(())
 }
 
@@ -366,7 +361,7 @@ mod tests {
         }
         for value in [Value::Null, Value::Boolean(false)] {
             let put = ConfigCommand::Put {
-                collection: "red.config".to_string(),
+                collection: "red.config".into(),
                 key: key.to_string(),
                 value,
                 value_type: None,
@@ -379,7 +374,7 @@ mod tests {
             );
         }
         let delete = ConfigCommand::Delete {
-            collection: "red.config".to_string(),
+            collection: "red.config".into(),
             key: key.to_string(),
         };
         outcomes.push(
@@ -667,7 +662,7 @@ mod tests {
 
     #[test]
     fn a_guessed_schema_name_is_not_confirmed() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         install_auth(&runtime, true);
         for statement in [
             "CREATE SCHEMA zzhid_schema",
@@ -715,7 +710,7 @@ mod tests {
 
     #[test]
     fn only_the_schema_statements_change_schema_names() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         install_auth(&runtime, true);
         ok(&runtime, ROOT, "CREATE SCHEMA sales");
         for user in [ANN, CHIEF, PLAIN, ROOT] {
@@ -738,7 +733,7 @@ mod tests {
 
     #[test]
     fn only_a_platform_administrator_publishes_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         install_auth(&runtime, true);
         for user in [ANN, CHIEF, PLAIN] {
             let error =
@@ -751,7 +746,7 @@ mod tests {
 
     #[test]
     fn a_tenant_writes_no_setting_of_the_server() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         install_auth(&runtime, true);
         let matrix = crate::runtime::config_matrix::MATRIX;
         let mut keys: Vec<String> = matrix.iter().map(|entry| entry.key.to_string()).collect();
@@ -818,7 +813,7 @@ mod tests {
     #[test]
     fn search_leaves_out_system_collections_for_a_tenant_administrator() {
         for policies in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             install_auth(&runtime, policies);
             ok(&runtime, ROOT, "CREATE TABLE things (id INTEGER)");
             let system = |user: User| {
@@ -837,7 +832,7 @@ mod tests {
 
     #[test]
     fn config_readers_do_not_describe_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         install_auth(&runtime, true);
         for statement in [
             "CREATE TABLE zzhid_tab (id INTEGER PRIMARY KEY, score INTEGER)",
@@ -911,7 +906,7 @@ mod tests {
         }
 
         let list = ConfigCommand::List {
-            collection: "red.config".to_string(),
+            collection: "red.config".into(),
             prefix: None,
             limit: None,
             offset: 0,
@@ -951,7 +946,7 @@ mod tests {
             }
             for key in &keys {
                 let get = ConfigCommand::Get {
-                    collection: "red.config".to_string(),
+                    collection: "red.config".into(),
                     key: key.clone(),
                 };
                 let found = act(user, || runtime.execute_config_command("GET CONFIG", &get));

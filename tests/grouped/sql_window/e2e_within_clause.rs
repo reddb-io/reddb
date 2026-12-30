@@ -3,7 +3,7 @@ use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::RedDBRuntime;
 
 fn rows(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn run_with_large_stack(name: &str, f: fn()) {

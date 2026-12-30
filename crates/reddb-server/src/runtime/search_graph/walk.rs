@@ -590,7 +590,7 @@ mod tests {
 
     fn random_graph(seed: u64) -> (RedDBRuntime, Vec<String>) {
         let mut random = numbers(seed);
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let collections = ["links", "places"];
         for collection in collections {
@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn equal_paths_give_the_one_with_the_smallest_numbers() {
         for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let store = runtime.db().store();
             store.get_or_create_collection("links");
             let nodes: Vec<_> = (0..6).map(|_| store.next_entity_id()).collect();
@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     fn the_work_for_one_step_does_not_grow_with_the_graph() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.get_or_create_collection("links");
         let nodes: Vec<_> = (0..2_000).map(|_| store.next_entity_id()).collect();

@@ -21,9 +21,7 @@ impl std::error::Error for ClusterIdError {}
 impl ClusterId {
     pub fn new(value: impl AsRef<str>) -> Result<Self, ClusterIdError> {
         let value = value.as_ref().trim();
-        if value.is_empty() {
-            return Err(ClusterIdError);
-        }
+        crate::bail_if!(value.is_empty(), ClusterIdError);
         Ok(Self(value.to_string()))
     }
 

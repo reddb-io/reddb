@@ -1048,9 +1048,7 @@ impl HypertableRegistry {
         schema_ref: u64,
         granule_size: u32,
     ) -> Result<ChunkId, CompactionError> {
-        if source_ids.len() < 2 {
-            return Err(CompactionError::InsufficientSources);
-        }
+        crate::bail_if!(source_ids.len() < 2, CompactionError::InsufficientSources);
 
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -1062,15 +1060,15 @@ impl HypertableRegistry {
                 .chunks
                 .get(&key)
                 .ok_or_else(|| CompactionError::ChunkNotFound(id.clone()))?;
-            if !meta.sealed {
-                return Err(CompactionError::ChunkNotSealed(id.clone()));
-            }
-            if !meta.is_columnar() {
-                return Err(CompactionError::ChunkNotColumnar(id.clone()));
-            }
-            if !guard.columnar_blocks.contains_key(&key) {
-                return Err(CompactionError::BlockNotResident(id.clone()));
-            }
+            crate::bail_if!(!meta.sealed, CompactionError::ChunkNotSealed(id.clone()));
+            crate::bail_if!(
+                !meta.is_columnar(),
+                CompactionError::ChunkNotColumnar(id.clone())
+            );
+            crate::bail_if!(
+                !guard.columnar_blocks.contains_key(&key),
+                CompactionError::BlockNotResident(id.clone())
+            );
         }
         let mut all_points = Vec::new();
         for id in source_ids {
@@ -1797,7 +1795,7 @@ mod tests {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
         let open_id = ChunkId {
-            hypertable: "m".to_string(),
+            hypertable: "m".into(),
             start_ns: 0,
         };
         reg.restore_chunk(ChunkMeta::new(open_id.clone(), DAY_NS));

@@ -60,9 +60,7 @@ impl RuntimeReplicationState {
                 let vote_path = reddb_file::layout::election_last_vote_path(data_path);
                 let store = FileTermStore::with_default_term(&term_path, options.replication.term);
                 let shared = SharedTermStore::from_store(store, options.replication.term).map_err(
-                    |err| {
-                        RedDBError::Internal(format!("open durable replication term store: {err}"))
-                    },
+                    |err| crate::err!(Internal, "open durable replication term store: {err}"),
                 )?;
                 (shared, Some(vote_path))
             } else {
@@ -152,7 +150,7 @@ impl RedDBRuntime {
             .replication_state
             .term_fence
             .adopt(term)
-            .map_err(|err| RedDBError::Internal(format!("persist replication term: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "persist replication term: {err}"))?;
         let adopted = self.current_replication_term();
         self.inner.write_gate.sync_primary_replica_term(adopted);
         Ok(adopted)
@@ -175,10 +173,7 @@ impl RedDBRuntime {
     }
 
     pub fn db_causal(&self) -> RedDBResult<Arc<RedDB>> {
-        self.inner
-            .db
-            .read_causal()
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+        self.inner.db.read_causal().map_err(RedDBError::invalid_op)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -226,17 +221,16 @@ impl RedDBRuntime {
         applied_lsn: u64,
     ) -> RedDBResult<HotPromotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
-        if !self.is_replica() {
-            return Err(RedDBError::InvalidOperation(
-                "hot promotion requires current role to be Replica".into(),
-            ));
-        }
+        crate::bail_if!(
+            !self.is_replica(),
+            RedDBError::invalid_op("hot promotion requires current role to be Replica")
+        );
         let current_term = self.current_replication_term();
-        if new_term < current_term {
-            return Err(RedDBError::InvalidOperation(format!(
-                "hot promotion term {new_term} is older than current term {current_term}"
-            )));
-        }
+        crate::bail_if!(
+            new_term < current_term,
+            InvalidOperation,
+            "hot promotion term {new_term} is older than current term {current_term}"
+        );
         self.stop_replica_loop();
 
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
@@ -258,9 +252,10 @@ impl RedDBRuntime {
         let primary = Arc::new(
             PrimaryReplication::new_with_store(db.path(), &promoted_cfg, Arc::clone(&store))
                 .map_err(|err| {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "initialize primary replication on hot promotion: {err}"
-                    ))
+                    )
                 })?,
         );
 
@@ -335,11 +330,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<HotDemotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
         let current_term = self.current_replication_term();
-        if new_term < current_term {
-            return Err(RedDBError::InvalidOperation(format!(
-                "hot demotion term {new_term} is older than current term {current_term}"
-            )));
-        }
+        crate::bail_if!(
+            new_term < current_term,
+            InvalidOperation,
+            "hot demotion term {new_term} is older than current term {current_term}"
+        );
         let new_role = ReplicationRole::Replica {
             primary_addr: primary_addr.clone(),
         };
@@ -431,8 +426,8 @@ impl RedDBRuntime {
             }
             ReplicationRole::Replica { .. } => {}
             _ => {
-                return Err(RedDBError::InvalidOperation(
-                    "repoint_replica_primary is only valid on a replica".into(),
+                return Err(RedDBError::invalid_op(
+                    "repoint_replica_primary is only valid on a replica",
                 ));
             }
         }
@@ -525,27 +520,27 @@ impl RedDBRuntime {
         expected_checkpoint_lsn: u64,
     ) -> RedDBResult<OnlineRebootstrapOutcome> {
         let _cutover_guard = self.inner.replication_state.swap_cutover_lock.write();
-        if !self.is_replica() {
-            return Err(RedDBError::InvalidOperation(
-                "online rebootstrap swap is only allowed on a replica".into(),
-            ));
-        }
+        crate::bail_if!(
+            !self.is_replica(),
+            RedDBError::invalid_op("online rebootstrap swap is only allowed on a replica")
+        );
         let current_db = self.db();
         let data_path = current_db
             .options()
             .data_path
             .clone()
-            .ok_or_else(|| RedDBError::Internal("replica data path unavailable".into()))?;
+            .ok_or_else(|| RedDBError::internal("replica data path unavailable"))?;
 
         let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).map_err(|err| {
-            RedDBError::Internal(format!("read rebootstrap ready marker before swap: {err}"))
+            crate::err!(Internal, "read rebootstrap ready marker before swap: {err}")
         })?;
-        if expected_checkpoint_lsn > 0 && ready.checkpoint_lsn != expected_checkpoint_lsn {
-            return Err(RedDBError::Internal(format!(
-                "rebootstrap ready marker checkpoint_lsn {} != expected {}",
-                ready.checkpoint_lsn, expected_checkpoint_lsn
-            )));
-        }
+        crate::bail_if!(
+            expected_checkpoint_lsn > 0 && ready.checkpoint_lsn != expected_checkpoint_lsn,
+            Internal,
+            "rebootstrap ready marker checkpoint_lsn {} != expected {}",
+            ready.checkpoint_lsn,
+            expected_checkpoint_lsn
+        );
 
         self.inner.db.begin_rebootstrap();
 
@@ -582,7 +577,7 @@ impl RedDBRuntime {
         let (fresh_db, settings) = {
             if !close_old_first {
                 reddb_file::promote_rebootstrap_pending_database(&data_path).map_err(|err| {
-                    RedDBError::Internal(format!("promote rebootstrap pending database: {err}"))
+                    crate::err!(Internal, "promote rebootstrap pending database: {err}")
                 })?;
                 let (fresh, settings) = match open_replacement() {
                     Ok(fresh) => fresh,
@@ -628,9 +623,7 @@ impl RedDBRuntime {
                         {
                             reopened_old = reopen_old();
                             return Err((
-                                RedDBError::Internal(format!(
-                                    "promote rebootstrap pending database: {err}"
-                                )),
+                                crate::err!(Internal, "promote rebootstrap pending database: {err}"),
                                 reopened_old.clone(),
                             ));
                         }
@@ -665,9 +658,7 @@ impl RedDBRuntime {
                                     .runtime_ledger
                                     .rebind_store(Arc::clone(&restored_store));
                                 self.inner.query_audit.rebind_store(restored_store);
-                                return Err(RedDBError::Internal(
-                                    "online rebootstrap cutover timed out waiting for in-flight readers to release old store handles".into(),
-                                ));
+                                return Err(RedDBError::internal("online rebootstrap cutover timed out waiting for in-flight readers to release old store handles"));
                             }
                             std::thread::sleep(ONLINE_REBOOTSTRAP_RETRY_SLEEP);
                         }
@@ -698,7 +689,7 @@ impl RedDBRuntime {
         self.inner
             .result_blob_cache
             .rebind_internal_l2(Arc::clone(&new_store))
-            .map_err(|err| RedDBError::Internal(format!("rebind blob cache L2: {err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "rebind blob cache L2: {err:?}"))?;
         self.inner
             .runtime_ledger
             .rebind_store(Arc::clone(&new_store));
@@ -782,20 +773,20 @@ impl RedDBRuntime {
         self.rehydrate_snapshot_xid_floor()?;
         self.rehydrate_vcs_snapshot_pins()?;
         self.bootstrap_system_keyed_collections()
-            .map_err(|err| RedDBError::Internal(format!("bootstrap system collections: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "bootstrap system collections: {err}"))?;
         self.rehydrate_declared_column_schemas();
         super::control_event_index::prepare(self)?;
         super::queue_storage_index::prepare(self)?;
         self.rehydrate_runtime_index_registry()?;
         self.rehydrate_kv_tags()?;
         self.load_probabilistic_state()
-            .map_err(|err| RedDBError::Internal(format!("load probabilistic state: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "load probabilistic state: {err}"))?;
         self.rehydrate_tenant_tables()?;
         self.hydrate_table_masking_from_contracts();
         let auth = self.inner.auth_store.read().clone();
         if let (Some(auth), Some(pager)) = (auth, fresh_db.store().pager()) {
             auth.replace_pager(Arc::clone(pager))
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;

@@ -130,16 +130,16 @@ impl LeaseLifecycle {
                             .field(AuditFieldEscaper::field("error", err.clone()))
                             .build(),
                     );
-                    return Err(RedDBError::ReadOnly(format!(
+                    crate::bail!(
+                        ReadOnly,
                         "writer lease acquired but generation head claim failed: {err}"
-                    )));
+                    );
                 }
                 if let Some(publication) = &self.snapshot_publication {
                     let local_snapshot =
                         self.initial_snapshot_path.as_deref().ok_or_else(|| {
-                            RedDBError::Internal(
-                                "snapshot publication configured without a local snapshot path"
-                                    .to_string(),
+                            RedDBError::internal(
+                                "snapshot publication configured without a local snapshot path",
                             )
                         })?;
                     if let Err(err) = publication.claim(&lease, local_snapshot) {
@@ -153,16 +153,15 @@ impl LeaseLifecycle {
                                 .field(AuditFieldEscaper::field("error", err.to_string()))
                                 .build(),
                         );
-                        return Err(RedDBError::ReadOnly(format!(
+                        crate::bail!(
+                            ReadOnly,
                             "writer lease acquired but snapshot head claim failed: {err}"
-                        )));
+                        );
                     }
                 }
                 if Instant::now() >= deadline {
                     self.on_refresh_lost("acquire response arrived after the local lease deadline");
-                    return Err(RedDBError::ReadOnly(
-                        "writer lease expired during acquire".into(),
-                    ));
+                    return Err(RedDBError::read_only("writer lease expired during acquire"));
                 }
                 *self.current.lock().expect("poisoned lease mutex") = Some(lease.clone());
                 self.write_gate.grant_lease_until(deadline);
@@ -192,7 +191,7 @@ impl LeaseLifecycle {
                         .field(AuditFieldEscaper::field("error", err.to_string()))
                         .build(),
                 );
-                Err(RedDBError::Internal(format!("acquire writer lease: {err}")))
+                Err(crate::err!(Internal, "acquire writer lease: {err}"))
             }
         }
     }
@@ -209,9 +208,10 @@ impl LeaseLifecycle {
         if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
             let _transition = self.transition.lock().expect("poisoned lease transition");
             self.on_refresh_lost(&err);
-            return Err(RedDBError::ReadOnly(format!(
+            crate::bail!(
+                ReadOnly,
                 "writer snapshot publication lost its fence: {err}"
-            )));
+            );
         }
         Ok(true)
     }
@@ -220,8 +220,8 @@ impl LeaseLifecycle {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         if self.write_gate.lease_state() != LeaseGateState::Held {
             self.on_refresh_lost("local writer lease expired before snapshot publication");
-            return Err(RedDBError::ReadOnly(
-                "writer lease expired before snapshot publication".to_string(),
+            return Err(RedDBError::read_only(
+                "writer lease expired before snapshot publication",
             ));
         }
         self.current
@@ -229,9 +229,7 @@ impl LeaseLifecycle {
             .expect("poisoned lease mutex")
             .clone()
             .ok_or_else(|| {
-                RedDBError::ReadOnly(
-                    "snapshot publication requires an acquired writer lease".to_string(),
-                )
+                RedDBError::read_only("snapshot publication requires an acquired writer lease")
             })
     }
 
@@ -252,28 +250,21 @@ impl LeaseLifecycle {
     fn try_refresh(&self, pause: Duration) -> RedDBResult<bool> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         let deadline = self.request_deadline()?;
-        let snapshot = match self.current.lock().expect("poisoned lease mutex").clone() {
-            Some(lease) => lease,
-            None => {
-                return Err(RedDBError::Internal(
-                    "refresh called without an acquired lease".to_string(),
-                ));
-            }
+        let Some(snapshot) = self.current.lock().expect("poisoned lease mutex").clone() else {
+            return Err(RedDBError::internal(
+                "refresh called without an acquired lease",
+            ));
         };
         if self.write_gate.lease_state() != LeaseGateState::Held {
             self.on_refresh_lost("local writer lease deadline expired");
-            return Err(RedDBError::ReadOnly(
-                "writer lease expired before refresh".into(),
-            ));
+            return Err(RedDBError::read_only("writer lease expired before refresh"));
         }
         let term = (self.current_term)();
         match self.store.refresh_for_term(&snapshot, self.ttl_ms, term) {
             Ok(updated) => {
                 if Instant::now() >= deadline {
                     self.on_refresh_lost("refresh response arrived after the local lease deadline");
-                    return Err(RedDBError::ReadOnly(
-                        "writer lease expired during refresh".into(),
-                    ));
+                    return Err(RedDBError::read_only("writer lease expired during refresh"));
                 }
                 *self.current.lock().expect("poisoned lease mutex") = Some(updated);
                 self.write_gate.grant_lease_until(deadline);
@@ -292,7 +283,7 @@ impl LeaseLifecycle {
             }
             Err(err) => {
                 self.on_refresh_lost(err);
-                Err(RedDBError::Internal("writer lease lost".into()))
+                Err(RedDBError::internal("writer lease lost"))
             }
         }
     }
@@ -359,12 +350,10 @@ impl LeaseLifecycle {
             .ttl_ms
             .checked_sub(1)
             .filter(|ttl| *ttl > 0)
-            .ok_or_else(|| {
-                RedDBError::InvalidOperation("writer lease TTL must exceed 1 ms".into())
-            })?;
+            .ok_or_else(|| RedDBError::invalid_op("writer lease TTL must exceed 1 ms"))?;
         Instant::now()
             .checked_add(Duration::from_millis(ttl))
-            .ok_or_else(|| RedDBError::InvalidOperation("writer lease TTL is too large".into()))
+            .ok_or_else(|| RedDBError::invalid_op("writer lease TTL is too large"))
     }
 
     fn on_refresh_lost(&self, err: impl std::fmt::Display) {

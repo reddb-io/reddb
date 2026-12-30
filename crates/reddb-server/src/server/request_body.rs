@@ -134,18 +134,17 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
     let text =
         std::str::from_utf8(body).map_err(|_| json_error(400, "request body must be UTF-8"))?;
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(json_error(400, "missing query body"));
-    }
+    crate::bail_if!(trimmed.is_empty(), json_error(400, "missing query body"));
 
     if trimmed.starts_with('{') {
         let parsed = parse_json(trimmed)
             .map_err(|err| json_error(400, format!("invalid JSON body: {err}")))?;
         let json = JsonValue::from(parsed);
         if let Some(query) = json.get("query").and_then(JsonValue::as_str) {
-            if query.trim().is_empty() {
-                return Err(json_error(400, "query field cannot be empty"));
-            }
+            crate::bail_if!(
+                query.trim().is_empty(),
+                json_error(400, "query field cannot be empty")
+            );
 
             let (entity_types, capabilities) =
                 crate::application::query_payload::parse_json_search_selection(&json)
@@ -228,27 +227,26 @@ fn validate_bounded_token(
     label: &str,
 ) -> Result<String, HttpResponse> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(json_error_code(
-            400,
-            code,
-            format!("'{label}' cannot be empty"),
-        ));
-    }
-    if trimmed.len() > max_bytes {
-        return Err(json_error_code(
+    crate::bail_if!(
+        trimmed.is_empty(),
+        json_error_code(400, code, format!("'{label}' cannot be empty"),)
+    );
+    crate::bail_if!(
+        trimmed.len() > max_bytes,
+        json_error_code(
             400,
             code,
             format!("'{label}' exceeds maximum length of {max_bytes} bytes"),
-        ));
-    }
-    if trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err(json_error_code(
+        )
+    );
+    crate::bail_if!(
+        trimmed.bytes().any(|b| b.is_ascii_control()),
+        json_error_code(
             400,
             code,
             format!("'{label}' must not contain control characters"),
-        ));
-    }
+        )
+    );
     Ok(trimmed.to_string())
 }
 

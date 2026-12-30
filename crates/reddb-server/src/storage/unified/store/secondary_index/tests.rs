@@ -13,11 +13,10 @@ impl SecondaryIndexProjector for IdentityProjection {
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
         let visit = self.visits.fetch_add(1, Ordering::SeqCst);
-        if visit == self.fail_at {
-            return Err(StoreError::Io(std::io::Error::other(
-                "injected projection failure",
-            )));
-        }
+        crate::bail_if!(
+            visit == self.fail_at,
+            StoreError::Io(std::io::Error::other("injected projection failure",))
+        );
         key[..8].copy_from_slice(&(entity.id.raw() % 3).to_be_bytes());
         Ok(Some(8))
     }

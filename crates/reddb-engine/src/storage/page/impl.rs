@@ -46,9 +46,10 @@ impl Page {
     }
 
     pub fn from_slice(slice: &[u8]) -> Result<Self, PageError> {
-        if slice.len() != PAGE_SIZE {
-            return Err(PageError::InvalidSize(slice.len()));
-        }
+        crate::bail_if!(
+            slice.len() != PAGE_SIZE,
+            PageError::InvalidSize(slice.len())
+        );
         let data = Box::<[u8]>::from(slice);
         Ok(Self::from_box(
             data.try_into().expect("the length was checked"),
@@ -181,22 +182,22 @@ impl Page {
 
     pub fn get_cell_pointer(&self, index: usize) -> Result<u16, PageError> {
         let count = self.cell_count() as usize;
-        if index >= count {
-            return Err(PageError::CellOutOfBounds(index));
-        }
+        crate::bail_if!(index >= count, PageError::CellOutOfBounds(index));
 
         reddb_file::paged_cell_pointer(&self.data, index).ok_or(PageError::CellOutOfBounds(index))
     }
 
     pub fn set_cell_pointer(&mut self, index: usize, pointer: u16) -> Result<(), PageError> {
-        if !reddb_file::paged_cell_pointer_is_valid(pointer) {
-            return Err(PageError::InvalidCellPointer(pointer));
-        }
+        crate::bail_if!(
+            !reddb_file::paged_cell_pointer_is_valid(pointer),
+            PageError::InvalidCellPointer(pointer)
+        );
 
         self.invalidate_digest();
-        if !reddb_file::set_paged_cell_pointer(&mut self.data, index, pointer) {
-            return Err(PageError::CellOutOfBounds(index));
-        }
+        crate::bail_if!(
+            !reddb_file::set_paged_cell_pointer(&mut self.data, index, pointer),
+            PageError::CellOutOfBounds(index)
+        );
         Ok(())
     }
 
@@ -210,30 +211,26 @@ impl Page {
     pub fn insert_cell(&mut self, key: &[u8], value: &[u8]) -> Result<usize, PageError> {
         let key_len = key.len();
         let value_len = value.len();
-        if key_len > u16::MAX as usize {
-            return Err(PageError::OverflowRequired);
-        }
+        crate::bail_if!(key_len > u16::MAX as usize, PageError::OverflowRequired);
 
         let cell_size =
             reddb_file::paged_cell_len(key_len, value_len).ok_or(PageError::OverflowRequired)?;
-        if cell_size > CONTENT_SIZE - 2 {
-            return Err(PageError::OverflowRequired);
-        }
+        crate::bail_if!(cell_size > CONTENT_SIZE - 2, PageError::OverflowRequired);
         let mut header = self.header()?;
         let space_needed = 2 + cell_size;
-        if header.free_space() < space_needed {
-            return Err(PageError::PageFull);
-        }
+        crate::bail_if!(header.free_space() < space_needed, PageError::PageFull);
         let cell_offset = header.free_end as usize - cell_size;
 
         self.invalidate_digest();
-        if !reddb_file::write_paged_cell(&mut self.data, cell_offset as u16, key, value) {
-            return Err(PageError::InvalidCellPointer(cell_offset as u16));
-        }
+        crate::bail_if!(
+            !reddb_file::write_paged_cell(&mut self.data, cell_offset as u16, key, value),
+            PageError::InvalidCellPointer(cell_offset as u16)
+        );
         let cell_index = header.cell_count as usize;
-        if !reddb_file::set_paged_cell_pointer(&mut self.data, cell_index, cell_offset as u16) {
-            return Err(PageError::CellOutOfBounds(cell_index));
-        }
+        crate::bail_if!(
+            !reddb_file::set_paged_cell_pointer(&mut self.data, cell_index, cell_offset as u16),
+            PageError::CellOutOfBounds(cell_index)
+        );
         header.cell_count += 1;
         header.free_start += 2;
         header.free_end = cell_offset as u16;
@@ -254,9 +251,7 @@ impl Page {
 
     pub fn search_key(&self, key: &[u8]) -> Result<usize, usize> {
         let count = self.cell_count() as usize;
-        if count == 0 {
-            return Err(0);
-        }
+        crate::bail_if!(count == 0, 0);
 
         let mut low = 0;
         let mut high = count;
@@ -306,16 +301,18 @@ impl Page {
     }
 
     pub fn verify_header_page(&self) -> Result<(), PageError> {
-        if !reddb_file::database_header_magic_matches(self.as_bytes()) {
-            return Err(PageError::InvalidPageType(self.data[0]));
-        }
+        crate::bail_if!(
+            !reddb_file::database_header_magic_matches(self.as_bytes()),
+            PageError::InvalidPageType(self.data[0])
+        );
         let stored_page_size = reddb_file::database_header_page_size(self.as_bytes())
             .map_err(|_| PageError::InvalidSize(self.data.len()))?
             as usize;
 
-        if stored_page_size != PAGE_SIZE {
-            return Err(PageError::InvalidSize(stored_page_size));
-        }
+        crate::bail_if!(
+            stored_page_size != PAGE_SIZE,
+            PageError::InvalidSize(stored_page_size)
+        );
 
         Ok(())
     }

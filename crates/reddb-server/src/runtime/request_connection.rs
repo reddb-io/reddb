@@ -75,7 +75,7 @@ mod tests {
     use crate::api::RedDBOptions;
 
     fn runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)");
         runtime
     }
@@ -115,10 +115,8 @@ mod tests {
         let runtime = runtime();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _request = RequestConnection::enter(&runtime);
-            runtime.execute_query("BEGIN").expect("");
-            runtime
-                .execute_query("INSERT INTO orders (id) VALUES (1)")
-                .expect("");
+            runtime.exec("BEGIN");
+            runtime.exec("INSERT INTO orders (id) VALUES (1)");
             panic!();
         }));
         assert!(panicked.is_err());

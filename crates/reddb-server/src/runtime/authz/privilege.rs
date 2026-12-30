@@ -608,11 +608,11 @@ pub(in crate::runtime) const VALUE_LIST: &str = "red.query.stats_catalog";
 const SERIES_LISTS: [&str; 2] = ["red.timeseries.series", "red.timeseries.tag_index"];
 
 fn check_login(what: &str) -> RedDBResult<()> {
-    if crate::runtime::execution_context::anonymous_request_active() {
-        return Err(RedDBError::Query(format!(
-            "permission denied: a request without a login cannot {what}; log in first"
-        )));
-    }
+    crate::bail_if!(
+        crate::runtime::execution_context::anonymous_request_active(),
+        Query,
+        "permission denied: a request without a login cannot {what}; log in first"
+    );
     Ok(())
 }
 
@@ -1008,13 +1008,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         let db = self.db();
-        if crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), collection)?
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "collection '{collection}' is a ledger or needs signed rows; use SQL INSERT, which seals and verifies each row"
-            )));
-        }
+        crate::bail_if!(crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?
+            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), collection)?, InvalidOperation, "collection '{collection}' is a ledger or needs signed rows; use SQL INSERT, which seals and verifies each row");
         Ok(())
     }
 
@@ -1059,10 +1054,12 @@ impl RedDBRuntime {
                 crate::auth::policies::Decision::Deny { .. }
             )
         }) {
-            Some(denied) => Err(RedDBError::Query(format!(
+            Some(denied) => Err(crate::err!(
+                Query,
                 "principal=`{username}` action=`{action}` resource=`{}:{}` denied by IAM policy",
-                denied.resource.kind, denied.resource.name
-            ))),
+                denied.resource.kind,
+                denied.resource.name
+            )),
             None => Ok(()),
         }
     }
@@ -1095,19 +1092,18 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
         collection: &str,
     ) -> RedDBResult<()> {
-        if crate::runtime::impl_kv::is_retired_config_alias(collection) {
-            return Err(crate::runtime::impl_kv::retired_config_alias_error());
-        }
+        crate::bail_if!(
+            crate::runtime::impl_kv::is_retired_config_alias(collection),
+            crate::runtime::impl_kv::retired_config_alias_error()
+        );
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
-        if crate::runtime::execution_context::VisitorInsert::active()
-            && (action != reddb_rql::ast::PolicyAction::Insert
-                || !crate::runtime::execution_context::VisitorInsert::permits(collection))
-        {
-            return Err(RedDBError::Query(
-                "visitor operation denied by IAM policy".into(),
-            ));
-        }
+        crate::bail_if!(
+            crate::runtime::execution_context::VisitorInsert::active()
+                && (action != reddb_rql::ast::PolicyAction::Insert
+                    || !crate::runtime::execution_context::VisitorInsert::permits(collection)),
+            RedDBError::query("visitor operation denied by IAM policy")
+        );
         if !crate::runtime::impl_kv::is_red_config_name(collection) {
             check_system_catalog_access(collection, action != reddb_rql::ast::PolicyAction::Select)
                 .map_err(RedDBError::Query)?;
@@ -1117,26 +1113,17 @@ impl RedDBRuntime {
         self.check_view_tenant(&[collection])
             .map_err(RedDBError::Query)?;
         self.check_masked_views(&[collection])
-            .map_err(|reason| RedDBError::Query(format!("permission denied: {reason}")))?;
+            .map_err(|reason| crate::err!(Query, "permission denied: {reason}"))?;
         let Some((username, role)) = current_auth_identity() else {
-            if crate::runtime::execution_context::anonymous_request_active()
-                && crate::runtime::impl_kv::is_red_config_name(collection)
-            {
-                return Err(RedDBError::Query(
-                    "permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first".into(),
-                ));
-            }
+            crate::bail_if!(crate::runtime::execution_context::anonymous_request_active()
+                && crate::runtime::impl_kv::is_red_config_name(collection), RedDBError::query("permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first"));
             return Ok(());
         };
         if crate::runtime::impl_kv::is_red_config_name(collection) {
             return match action {
                 reddb_rql::ast::PolicyAction::Select if caller_is_platform_admin() => Ok(()),
-                reddb_rql::ast::PolicyAction::Select => Err(RedDBError::Query(format!(
-                    "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
-                ))),
-                _ => Err(RedDBError::Query(format!(
-                    "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API"
-                ))),
+                reddb_rql::ast::PolicyAction::Select => Err(crate::err!(Query, "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API")),
+                _ => Err(crate::err!(Query, "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API")),
             };
         }
         let (action_name, allowed_by_role) = match action {
@@ -1145,11 +1132,11 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyAction::Update => ("update", role.can_write()),
             reddb_rql::ast::PolicyAction::Delete => ("delete", role.can_write()),
         };
-        if !allowed_by_role {
-            return Err(RedDBError::Query(format!(
-                "principal=`{username}` role=`{role:?}` cannot {action_name} collection `{collection}`"
-            )));
-        }
+        crate::bail_if!(
+            !allowed_by_role,
+            Query,
+            "principal=`{username}` role=`{role:?}` cannot {action_name} collection `{collection}`"
+        );
 
         self.check_collection_iam_privilege(action_name, collection, &username, role)?;
         if action == reddb_rql::ast::PolicyAction::Select {
@@ -1163,11 +1150,9 @@ impl RedDBRuntime {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
         let mut lists = NAME_LISTS.iter().chain(&SERIES_LISTS).chain([&VALUE_LIST]);
-        if lists.any(&is_name) && self.closed_stored_lists().iter().any(is_name) {
-            return Err(format!(
+        crate::bail_if!(lists.any(&is_name) && self.closed_stored_lists().iter().any(is_name), format!(
                 "permission denied: `{name}` shows names or values of many collections, and you may not read all of them"
             ));
-        }
         Ok(())
     }
 
@@ -1287,11 +1272,9 @@ impl RedDBRuntime {
                     !denied
                 })
                 .map_err(|error| error.to_string())?;
-            if denied {
-                return Err(format!(
+            crate::bail_if!(denied, format!(
                     "principal=`{username}` action=`config:read` resource=`config:{collection}.*` denied by IAM policy for at least one entry; LIST CONFIG {collection} returns the permitted ones"
                 ));
-            }
         }
         Ok(())
     }
@@ -1347,7 +1330,7 @@ impl RedDBRuntime {
         command: reddb_rql::ast::GraphCommand,
     ) -> RedDBResult<()> {
         self.check_query_privilege(&reddb_rql::ast::QueryExpr::GraphCommand(command))
-            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+            .map_err(|error| crate::err!(Query, "permission denied: {error}"))
     }
 
     pub(crate) fn authorize_graph_traversal(&self) -> RedDBResult<()> {
@@ -1557,14 +1540,9 @@ impl RedDBRuntime {
         if is_table || matches!(table_decision, crate::auth::policies::Decision::Deny { .. }) {
             decisions.push(table_decision);
         }
-        if decisions
+        crate::bail_if!(decisions
             .iter()
-            .any(|decision| matches!(decision, crate::auth::policies::Decision::Deny { .. }))
-        {
-            return Err(RedDBError::Query(format!(
-                "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"
-            )));
-        }
+            .any(|decision| matches!(decision, crate::auth::policies::Decision::Deny { .. })), Query, "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy");
         if decisions.iter().any(|decision| {
             matches!(
                 decision,
@@ -1580,9 +1558,7 @@ impl RedDBRuntime {
         ) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"
-            )))
+            Err(crate::err!(Query, "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"))
         }
     }
 
@@ -1607,19 +1583,18 @@ impl RedDBRuntime {
         ) {
             tables.extend(crate::runtime::impl_core::collect_table_refs(expr));
         }
-        if tables.iter().any(|table| {
-            self.inner
-                .db
-                .snapshot()
-                .collection_contract_arc(table)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::VAULT
-                })
-        }) {
-            return Err(RedDBError::Query(
-                "access vault entries through $secrets or VAULT commands".into(),
-            ));
-        }
+        crate::bail_if!(
+            tables.iter().any(|table| {
+                self.inner
+                    .db
+                    .snapshot()
+                    .collection_contract_arc(table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::VAULT
+                    })
+            }),
+            RedDBError::query("access vault entries through $secrets or VAULT commands")
+        );
         Ok(())
     }
 
@@ -1647,13 +1622,11 @@ impl RedDBRuntime {
             }
         }
 
-        if current_auth_identity().is_some()
-            || crate::runtime::execution_context::anonymous_request_active()
-        {
-            return Err(RedDBError::Query(
-                "permission denied: only an offline restore can import dumped rows".into(),
-            ));
-        }
+        crate::bail_if!(
+            current_auth_identity().is_some()
+                || crate::runtime::execution_context::anonymous_request_active(),
+            RedDBError::query("permission denied: only an offline restore can import dumped rows")
+        );
         let _reset =
             Reset(DUMP_IMPORT.with(|slot| slot.replace(Some((row.table.clone(), own_expiry)))));
         self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
@@ -1661,7 +1634,7 @@ impl RedDBRuntime {
 
     pub(crate) fn authorize_statement(&self, expr: &reddb_rql::ast::QueryExpr) -> RedDBResult<()> {
         self.check_query_privilege(expr)
-            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+            .map_err(|error| crate::err!(Query, "permission denied: {error}"))
     }
 
     pub(crate) fn check_query_privilege(
@@ -1677,11 +1650,10 @@ impl RedDBRuntime {
         expr: &reddb_rql::ast::QueryExpr,
     ) -> Result<(), String> {
         self.check_query_privilege(expr)?;
-        if checked_while_it_runs(expr) && !caller_is_platform_admin() {
-            return Err(
-                "only an administrator without a tenant can see the plan of this statement".into(),
-            );
-        }
+        crate::bail_if!(
+            checked_while_it_runs(expr) && !caller_is_platform_admin(),
+            "only an administrator without a tenant can see the plan of this statement".into()
+        );
         Ok(())
     }
 
@@ -1694,21 +1666,17 @@ impl RedDBRuntime {
             return Ok(());
         }
         let identity = current_auth_identity();
-        if identity.is_none() && needs_a_login(expr) {
-            return Err("this needs a login".into());
-        }
-        if credential_tenant().is_some() && reaches_beyond_a_tenant(expr) {
-            return Err(
-                "this reaches beyond one tenant; only an administrator without a tenant can do it"
-                    .into(),
-            );
-        }
-        if credential_tenant().is_some() && changes_a_group(expr) {
-            return Err(
-                "groups belong to the whole server; only an administrator without a tenant can change who is in them"
-                    .into(),
-            );
-        }
+        crate::bail_if!(
+            identity.is_none() && needs_a_login(expr),
+            "this needs a login".into()
+        );
+        crate::bail_if!(
+            credential_tenant().is_some() && reaches_beyond_a_tenant(expr),
+            "this reaches beyond one tenant; only an administrator without a tenant can do it"
+                .into()
+        );
+        crate::bail_if!(credential_tenant().is_some() && changes_a_group(expr), "groups belong to the whole server; only an administrator without a tenant can change who is in them"
+                    .into());
         use reddb_rql::ast::{AlterOperation, QueryExpr};
         let Some((action, collections)) = changed_collections(expr) else {
             return match extended_collection(expr) {
@@ -1824,12 +1792,12 @@ impl RedDBRuntime {
         let auth_store = self.inner.auth_store.read().clone();
         let identity = current_auth_identity();
         let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
-        if table_refs
-            .iter()
-            .any(|table| crate::runtime::impl_kv::is_retired_config_alias(table))
-        {
-            return Err(crate::runtime::impl_kv::retired_config_alias_error().to_string());
-        }
+        crate::bail_if!(
+            table_refs
+                .iter()
+                .any(|table| crate::runtime::impl_kv::is_retired_config_alias(table)),
+            crate::runtime::impl_kv::retired_config_alias_error().to_string()
+        );
         let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
         let vault_surface = matches!(
             expr,
@@ -1875,13 +1843,14 @@ impl RedDBRuntime {
                 "permission denied: {caller} cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
             ));
         }
-        if statement_write_targets(expr).into_iter().any(|name| {
-            crate::runtime::impl_ddl::is_system_schema_name(name)
-                && !crate::runtime::retention_sweeper::is_retention_delete(name)
-                && !self.importing_dump(name)
-        }) {
-            return Err(crate::runtime::red_schema::READ_ONLY_ERROR.into());
-        }
+        crate::bail_if!(
+            statement_write_targets(expr).into_iter().any(|name| {
+                crate::runtime::impl_ddl::is_system_schema_name(name)
+                    && !crate::runtime::retention_sweeper::is_retention_delete(name)
+                    && !self.importing_dump(name)
+            }),
+            crate::runtime::red_schema::READ_ONLY_ERROR.into()
+        );
         if auth_store.is_some() && !config_surface {
             let mut read = Vec::new();
             collect_nested_read_tables(expr, &mut read);
@@ -1924,28 +1893,23 @@ impl RedDBRuntime {
                 .collect();
             self.check_config_entries(&reads)?;
         }
-        if crate::runtime::execution_context::VisitorInsert::active()
-            && (identity.is_none()
-                || !auth_store
-                    .as_ref()
-                    .is_some_and(|s| s.iam_authorization_enabled())
-                || !matches!(expr, QueryExpr::Insert(q)
+        crate::bail_if!(
+            crate::runtime::execution_context::VisitorInsert::active()
+                && (identity.is_none()
+                    || !auth_store
+                        .as_ref()
+                        .is_some_and(|s| s.iam_authorization_enabled())
+                    || !matches!(expr, QueryExpr::Insert(q)
                     if crate::runtime::execution_context::VisitorInsert::permits(&q.table)
-                    && q.returning.is_none()))
-        {
-            return Err("visitor operation denied by IAM policy".into());
-        }
+                    && q.returning.is_none())),
+            "visitor operation denied by IAM policy".into()
+        );
         if let Some(auth_store) = &auth_store {
             self.check_administrator_statement(auth_store, expr)?;
         }
-        if auth_store.as_ref().is_some_and(|store| store.is_enabled())
-            && self.materializes_universal_source(expr)
-        {
-            return Err(
-                "a materialized view cannot read the universal source while authentication is enabled; name its collections"
-                    .into(),
-            );
-        }
+        crate::bail_if!(auth_store.as_ref().is_some_and(|store| store.is_enabled())
+            && self.materializes_universal_source(expr), "a materialized view cannot read the universal source while authentication is enabled; name its collections"
+                    .into());
         let (Some(auth_store), Some((username, role))) = (auth_store, identity) else {
             return Ok(());
         };
@@ -3180,24 +3144,25 @@ impl RedDBRuntime {
                 let iam_action = legacy_action_to_iam(Action::Select);
                 let iam_resource = legacy_resource_to_iam(&nested_resource, tenant.as_deref());
                 let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
-                if denied_under_other_name(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    iam_action,
-                    &iam_resource,
-                ) || !auth_store.check_policy_authz_with_role(
-                    &principal_id,
-                    iam_action,
-                    &iam_resource,
-                    &iam_ctx,
-                    role,
-                ) {
-                    return Err(format!(
+                crate::bail_if!(
+                    denied_under_other_name(
+                        &auth_store,
+                        &principal_id,
+                        role,
+                        iam_action,
+                        &iam_resource,
+                    ) || !auth_store.check_policy_authz_with_role(
+                        &principal_id,
+                        iam_action,
+                        &iam_resource,
+                        &iam_ctx,
+                        role,
+                    ),
+                    format!(
                         "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
                         username, iam_action, iam_resource.kind, iam_resource.name
-                    ));
-                }
+                    )
+                );
             } else {
                 auth_store
                     .check_grant(&ctx, Action::Select, &nested_resource)
@@ -3212,20 +3177,25 @@ impl RedDBRuntime {
             let iam_action = legacy_action_to_iam(action);
             let iam_resource = legacy_resource_to_iam(&resource, tenant.as_deref());
             let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
-            if denied_under_other_name(&auth_store, &principal_id, role, iam_action, &iam_resource)
-                || !auth_store.check_policy_authz_with_role(
+            crate::bail_if!(
+                denied_under_other_name(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    iam_action,
+                    &iam_resource
+                ) || !auth_store.check_policy_authz_with_role(
                     &principal_id,
                     iam_action,
                     &iam_resource,
                     &iam_ctx,
                     role,
-                )
-            {
-                return Err(format!(
+                ),
+                format!(
                     "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
                     username, iam_action, iam_resource.kind, iam_resource.name
-                ));
-            }
+                )
+            );
 
             if let QueryExpr::Table(table) = expr {
                 self.check_table_column_projection_privilege(
@@ -3250,15 +3220,16 @@ impl RedDBRuntime {
                             username, iam_action, denied.resource.kind, denied.resource.name
                         ));
                     }
-                    if !outcome.allowed() {
-                        return Err(format!(
+                    crate::bail_if!(
+                        !outcome.allowed(),
+                        format!(
                             "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
                             username,
                             iam_action,
                             outcome.table_resource.kind,
                             outcome.table_resource.name
-                        ));
-                    }
+                        )
+                    );
                     self.check_update_fields(update).map_err(gate_reason)?;
                 }
 
@@ -3272,12 +3243,13 @@ impl RedDBRuntime {
                             username, denied.resource.kind, denied.resource.name
                         ));
                     }
-                    if !outcome.allowed() {
-                        return Err(format!(
+                    crate::bail_if!(
+                        !outcome.allowed(),
+                        format!(
                             "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
                             username, outcome.table_resource.kind, outcome.table_resource.name
-                        ));
-                    }
+                        )
+                    );
                 }
             }
 
@@ -3340,16 +3312,17 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        if !matches!(
-            outcome.table_decision,
-            crate::auth::policies::Decision::Allow { .. }
-                | crate::auth::policies::Decision::AdminBypass
-        ) {
-            return Err(format!(
+        crate::bail_if!(
+            !matches!(
+                outcome.table_decision,
+                crate::auth::policies::Decision::Allow { .. }
+                    | crate::auth::policies::Decision::AdminBypass
+            ),
+            format!(
                 "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
                 principal, outcome.table_resource.kind, outcome.table_resource.name
-            ));
-        }
+            )
+        );
 
         let denied = outcome
             .first_denied_column()
@@ -3489,9 +3462,10 @@ impl RedDBRuntime {
             crate::auth::managed_config::ManagedConfigDecision::PassThrough { .. }
             | crate::auth::managed_config::ManagedConfigDecision::Allow { .. } => Ok(()),
             crate::auth::managed_config::ManagedConfigDecision::Deny { reason, .. } => {
-                Err(RedDBError::Query(format!(
+                Err(crate::err!(
+                    Query,
                     "permission denied: managed config mutation blocked for `{key}`: {reason}"
-                )))
+                ))
             }
         }
     }
@@ -3521,10 +3495,8 @@ impl RedDBRuntime {
         ) {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`secret:write` resource=`secret:{}` denied by IAM policy",
-            principal, key
-        )))
+        Err(crate::err!(Query, "permission denied: principal=`{}` action=`secret:write` resource=`secret:{}` denied by IAM policy",
+            principal, key))
     }
 
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
@@ -3536,21 +3508,16 @@ impl RedDBRuntime {
         key: &str,
         iam_resource: &str,
     ) -> RedDBResult<()> {
-        if key == super::super::function_catalog::REGISTRY_KEY {
-            return Err(RedDBError::Query(
-                "function catalog is managed through CREATE/ALTER/DROP FUNCTION".into(),
-            ));
-        }
+        crate::bail_if!(
+            key == super::super::function_catalog::REGISTRY_KEY,
+            RedDBError::query("function catalog is managed through CREATE/ALTER/DROP FUNCTION")
+        );
         super::super::engine_config_keys::check_engine_config_write(key)?;
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
         let Some((username, role)) = current_auth_identity() else {
-            if crate::runtime::execution_context::anonymous_request_active() {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
-                )));
-            }
+            crate::bail_if!(crate::runtime::execution_context::anonymous_request_active(), Query, "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first");
             return Ok(());
         };
         let lowered = key.to_ascii_lowercase();
@@ -3573,13 +3540,8 @@ impl RedDBRuntime {
         ]
         .iter()
         .any(|prefix| lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.'));
-        if credential_tenant().is_some()
-            && (admin_only || super::super::engine_config_keys::is_server_setting(key))
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied: config key `{key}` applies to every tenant; only an administrator without a tenant can write it"
-            )));
-        }
+        crate::bail_if!(credential_tenant().is_some()
+            && (admin_only || super::super::engine_config_keys::is_server_setting(key)), Query, "permission denied: config key `{key}` applies to every tenant; only an administrator without a tenant can write it");
         let tenant = current_tenant();
         if auth_store.iam_authorization_enabled() {
             let principal = caller_account(&username);
@@ -3600,10 +3562,8 @@ impl RedDBRuntime {
             ) {
                 return Ok(());
             }
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
-                principal, iam_resource
-            )));
+            crate::bail!(Query, "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
+                principal, iam_resource);
         }
         let allowed = if admin_only {
             role.can_admin()
@@ -3613,10 +3573,13 @@ impl RedDBRuntime {
         if allowed {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
+            Err(crate::err!(
+                Query,
                 "permission denied: principal=`{}` role=`{:?}` cannot SET CONFIG `{}`",
-                username, role, key
-            )))
+                username,
+                role,
+                key
+            ))
         }
     }
 
@@ -3642,10 +3605,8 @@ impl RedDBRuntime {
         {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`config:read` resource=`config:*` denied by IAM policy",
-            principal
-        )))
+        Err(crate::err!(Query, "permission denied: principal=`{}` action=`config:read` resource=`config:*` denied by IAM policy",
+            principal))
     }
 
     pub(crate) fn check_vcs_command_privilege(
@@ -3673,20 +3634,19 @@ impl RedDBRuntime {
         if allowed {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
+            Err(crate::err!(
+                Query,
                 "permission denied: principal=`{}` role=`{:?}` cannot issue {}",
-                username, role, verb
-            )))
+                username,
+                role,
+                verb
+            ))
         }
     }
 
     pub(crate) fn check_version_control_scope(&self) -> RedDBResult<()> {
         check_login("use version control")?;
-        if self.inner.auth_store.read().is_some() && credential_tenant().is_some() {
-            return Err(RedDBError::Query(
-                "permission denied: version control works on the rows of every tenant; only a user without a tenant can use it".into(),
-            ));
-        }
+        crate::bail_if!(self.inner.auth_store.read().is_some() && credential_tenant().is_some(), RedDBError::query("permission denied: version control works on the rows of every tenant; only a user without a tenant can use it"));
         Ok(())
     }
 
@@ -3694,18 +3654,17 @@ impl RedDBRuntime {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
+        Err(crate::err!(
+            Query,
             "permission denied: only an administrator without a tenant can {what}"
-        )))
+        ))
     }
 
     pub(crate) fn check_copy_from_privilege(&self, table: &str) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: cannot COPY `{table}` FROM a server file; only an administrator without a tenant can"
-        )))
+        Err(crate::err!(Query, "permission denied: cannot COPY `{table}` FROM a server file; only an administrator without a tenant can"))
     }
 
     pub(crate) fn check_set_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
@@ -3750,11 +3709,11 @@ impl RedDBRuntime {
         if !user_changes && !role_changes {
             return Ok(());
         }
-        if principal.tenant.is_some() {
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{principal}` cannot override credential user or role"
-            )));
-        }
+        crate::bail_if!(
+            principal.tenant.is_some(),
+            Query,
+            "permission denied: principal=`{principal}` cannot override credential user or role"
+        );
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
@@ -3773,9 +3732,7 @@ impl RedDBRuntime {
         ) {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{principal}` action=`identity:assume` resource=`user:{target}` denied by IAM policy"
-        )))
+        Err(crate::err!(Query, "permission denied: principal=`{principal}` action=`identity:assume` resource=`user:{target}` denied by IAM policy"))
     }
 
     pub(crate) fn check_scope_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
@@ -3795,9 +3752,7 @@ impl RedDBRuntime {
             if target == Some(own_tenant) {
                 return Ok(());
             }
-            return Err(RedDBError::Query(format!(
-                "permission denied: principal=`{principal}` role=`{role:?}` is scoped to tenant `{own_tenant}` and cannot switch tenant"
-            )));
+            crate::bail!(Query, "permission denied: principal=`{principal}` role=`{role:?}` is scoped to tenant `{own_tenant}` and cannot switch tenant");
         }
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
@@ -3814,10 +3769,8 @@ impl RedDBRuntime {
         ) {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{principal}` action=`tenant:assume` resource=`tenant:{}` denied by IAM policy",
-            target.unwrap_or("platform")
-        )))
+        Err(crate::err!(Query, "permission denied: principal=`{principal}` action=`tenant:assume` resource=`tenant:{}` denied by IAM policy",
+            target.unwrap_or("platform")))
     }
 
     pub(crate) fn check_kv_write_privilege(
@@ -3839,10 +3792,8 @@ impl RedDBRuntime {
         if auth_store.check_policy_authz_with_role(&principal, "kv:write", &resource, &ctx, role) {
             return Ok(());
         }
-        Err(RedDBError::Query(format!(
-            "permission denied: principal=`{}` action=`kv:write` resource=`kv:{}` denied by IAM policy",
-            principal, key
-        )))
+        Err(crate::err!(Query, "permission denied: principal=`{}` action=`kv:write` resource=`kv:{}` denied by IAM policy",
+            principal, key))
     }
 
     pub(crate) fn check_queue_op_privilege(
@@ -4066,7 +4017,7 @@ mod collection_boundary_tests {
 
     #[test]
     fn system_collection_alias_cannot_bypass_prefix_deny() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -4105,7 +4056,7 @@ mod collection_boundary_tests {
 
     #[test]
     fn shared_collection_boundary_enforces_role_and_tenant_aware_iam() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE secret_rows (id INT, value TEXT)");
         runtime.exec("INSERT INTO secret_rows (id, value) VALUES (1, 'seed')");
 
@@ -4134,7 +4085,7 @@ mod collection_boundary_tests {
         let writer = SnapshotBundle {
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
-            tenant: Some("acme".to_string()),
+            tenant: Some("acme".into()),
             ..Default::default()
         };
         with_snapshot_bundle(&writer, || {
@@ -4596,7 +4547,7 @@ mod b155_tests {
                         .map(drop),
                     runtime
                         .create_kv(CreateKvInput {
-                            collection: "b339_kv".to_string(),
+                            collection: "b339_kv".into(),
                             key: key.to_string(),
                             value: value(),
                             metadata: Vec::new(),
@@ -4844,7 +4795,7 @@ mod b163_tests {
 
     #[test]
     fn b163_graph_reads_follow_the_collection_policy() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let pair = seed(&runtime);
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -5338,7 +5289,7 @@ mod b187_tests {
     }
 
     fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for statement in [
             "CREATE TABLE b187_secret (id INTEGER, note TEXT)",
             "INSERT INTO b187_secret (id, note) VALUES (1, 'MARKSECRET')",
@@ -5592,7 +5543,7 @@ mod b187_tests {
 
     #[test]
     fn b187_a_view_without_a_recorded_owner_stops_refreshing_until_recreated() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for statement in [
             "CREATE TABLE b187_t (id INTEGER, note TEXT)",
             "INSERT INTO b187_t (id, note) VALUES (1, 'MARKOLD')",
@@ -6072,7 +6023,7 @@ mod b196_tests {
     }
 
     fn seed(mode: PolicyEnforcementMode) -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6389,7 +6340,7 @@ mod b189_tests {
 
     #[test]
     fn b189_a_denied_entry_is_not_readable_as_a_table() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for statement in [
             "CREATE CONFIG b189_cfg".to_string(),
             format!("PUT CONFIG b189_cfg secret = '{CANARY}'"),

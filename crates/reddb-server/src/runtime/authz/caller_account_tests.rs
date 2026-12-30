@@ -33,7 +33,7 @@ enum Named {
 const NAMED: [Named; 3] = [Named::Within, Named::Session, Named::Local];
 
 fn people(mode: PolicyEnforcementMode) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         "CREATE TABLE hidden (id INT, note TEXT)",
         "INSERT INTO hidden (id, note) VALUES (1, 'x')",

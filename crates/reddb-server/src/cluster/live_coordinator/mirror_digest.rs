@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn election_hashes_prioritize_the_waiting_range_before_catalog_order() {
-        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::mem());
         for range in [&lower, &upper] {
             peer.catalog
                 .write()
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn cold_vacancy_warms_only_with_a_retained_wal_tip() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn election_prepares_a_finished_copy_without_admitting_it() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn surviving_hot_mirror_prepares_without_owner_authority() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn concurrent_range_scans_preserve_only_same_image_hashes() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn mirror_digest_matches_snapshot_with_metadata_and_large_text() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY, payload TEXT)"#);
         rt.exec(&format!(
             r#"INSERT INTO "kv" (id, payload) VALUES (2, '{}'), (3, 'b'), (6, 'c'), (12, 'd')"#,

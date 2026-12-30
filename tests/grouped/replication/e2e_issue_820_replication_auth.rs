@@ -528,22 +528,8 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     })
     .await
     .expect("");
-    assert_eq!(
-        replica
-            .exec("SELECT id FROM replication_probe")
-            .result
-            .records
-            .len(),
-        1
-    );
-    assert_eq!(
-        replica
-            .exec("SELECT id FROM snapshot_payload")
-            .result
-            .records
-            .len(),
-        5
-    );
+    assert_eq!(replica.rows("SELECT id FROM replication_probe").len(), 1);
+    assert_eq!(replica.rows("SELECT id FROM snapshot_payload").len(), 5);
     assert!(replica
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('forbidden', 9)")
         .is_err());
@@ -554,15 +540,9 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let found = replica
-            .exec("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
-            .result
-            .records
+            .rows("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
             .len();
-        let total = replica
-            .exec("SELECT id FROM replication_probe")
-            .result
-            .records
-            .len();
+        let total = replica.rows("SELECT id FROM replication_probe").len();
         let acknowledged = primary
             .primary_replica_snapshots()
             .into_iter()

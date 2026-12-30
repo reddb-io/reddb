@@ -18,9 +18,10 @@ fn public(mut row: Row, spec: &Resource) -> Row {
 fn page_limit(rt: &RedDBRuntime, args: &Args) -> Result<usize> {
     let default = integer(rt, "rest.pagination.default_size", 25)?;
     let cap = integer(rt, "rest.pagination.max_size", 1000)?;
-    if default < 1 || default > cap || cap == i64::MAX {
-        return Err(config_error());
-    }
+    crate::bail_if!(
+        default < 1 || default > cap || cap == i64::MAX,
+        config_error()
+    );
     let limit = match args.get("limit") {
         None => default,
         Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
@@ -28,9 +29,7 @@ fn page_limit(rt: &RedDBRuntime, args: &Args) -> Result<usize> {
         }
         _ => return Err(bad()),
     };
-    if !(1..=cap).contains(&limit) {
-        return Err(bad());
-    }
+    crate::bail_if!(!(1..=cap).contains(&limit), bad());
     usize::try_from(limit).map_err(|_| bad())
 }
 
@@ -138,11 +137,11 @@ fn related(
 
 pub(super) fn target<'a>(catalog: &'a Catalog, rel: &Relation) -> Result<&'a Resource> {
     let dest = catalog.get(&rel.target).ok_or_else(config_error)?;
-    if !dest.fields.contains(&rel.foreign)
-        || (rel.via.is_some() && dest.key.as_ref() != Some(&rel.foreign))
-    {
-        return Err(config_error());
-    }
+    crate::bail_if!(
+        !dest.fields.contains(&rel.foreign)
+            || (rel.via.is_some() && dest.key.as_ref() != Some(&rel.foreign)),
+        config_error()
+    );
     Ok(dest)
 }
 
@@ -154,9 +153,7 @@ fn embed(
     rel: &Relation,
 ) -> Result<()> {
     let dest = target(catalog, rel)?;
-    if dest.time.is_some() {
-        return Err(bad());
-    }
+    crate::bail_if!(dest.time.is_some(), bad());
     let keys = rows
         .iter()
         .map(|r| field(r, &rel.local).cloned())
@@ -172,9 +169,7 @@ fn embed(
             std::slice::from_ref(foreign),
             BRIDGE_BUDGET + 1,
         )?;
-        if links.len() > BRIDGE_BUDGET {
-            return Err(embed_limit());
-        }
+        crate::bail_if!(links.len() > BRIDGE_BUDGET, embed_limit());
         let ids = links
             .iter()
             .map(|l| field(l, foreign).cloned())
@@ -215,9 +210,7 @@ fn embed(
             &dest.order(),
             limit + 1,
         )?;
-        if children.len() > limit {
-            return Err(embed_limit());
-        }
+        crate::bail_if!(children.len() > limit, embed_limit());
         for row in children {
             grouped
                 .entry(field(&row, &rel.foreign)?.to_string_compact())
@@ -230,9 +223,10 @@ fn embed(
             .get(&field(row, &rel.local)?.to_string_compact())
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if found.len() > BATCH || (rel.one && found.len() > 1) {
-            return Err(embed_limit());
-        }
+        crate::bail_if!(
+            found.len() > BATCH || (rel.one && found.len() > 1),
+            embed_limit()
+        );
         let val = if rel.one {
             found.first().cloned().unwrap_or(JsonValue::Null)
         } else {
@@ -345,9 +339,10 @@ pub(super) fn get(
                 .ok_or_else(bad)
         };
         let (from, to) = (bound("from_ns")?, bound("until_ns")?);
-        if from < 0 || to <= from || to - from > 86_400_000_000_000 {
-            return Err(invalid());
-        }
+        crate::bail_if!(
+            from < 0 || to <= from || to - from > 86_400_000_000_000,
+            invalid()
+        );
         filter.add(time, ">=", JsonValue::Integer(from));
         filter.add(time, "<", JsonValue::Integer(to));
     }
@@ -357,9 +352,7 @@ pub(super) fn get(
         {
             continue;
         }
-        if single || !spec.fields.contains(k) {
-            return Err(bad());
-        }
+        crate::bail_if!(single || !spec.fields.contains(k), bad());
         filter.add(
             k,
             "=",
@@ -369,13 +362,12 @@ pub(super) fn get(
     let mut includes = BTreeMap::new();
     for alias in opts.get("include").into_iter().flat_map(|s| s.split(',')) {
         let rel = spec.relations.get(alias).ok_or_else(bad)?;
-        if includes.insert(alias, rel).is_some() {
-            return Err(bad());
-        }
+        crate::bail_if!(includes.insert(alias, rel).is_some(), bad());
     }
-    if single && (opts.contains_key("cursor") || opts.contains_key("limit")) {
-        return Err(bad());
-    }
+    crate::bail_if!(
+        single && (opts.contains_key("cursor") || opts.contains_key("limit")),
+        bad()
+    );
     let limit = if single { 1 } else { page_limit(rt, opts)? };
     let order = spec.order();
     let codec = Bookmark::new(headers, path, opts)?;
@@ -417,9 +409,7 @@ pub(super) fn get(
     } else {
         None
     };
-    if single && rows.is_empty() {
-        return Err(missing());
-    }
+    crate::bail_if!(single && rows.is_empty(), missing());
     for row in &mut rows {
         row.retain(|k, _| spec.fields.contains(k))
     }

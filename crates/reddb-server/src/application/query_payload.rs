@@ -91,11 +91,11 @@ pub(crate) fn parse_hybrid_search_input(
 ) -> RedDBResult<SearchHybridInput> {
     let query = parse_optional_query(payload)?;
     let vector = optional_json_vector_field(payload, "vector")?;
-    if vector.is_none() && query.is_none() {
-        return Err(RedDBError::Query(format!(
-            "field 'query' or 'vector' is required for {search_kind}"
-        )));
-    }
+    crate::bail_if!(
+        vector.is_none() && query.is_none(),
+        Query,
+        "field 'query' or 'vector' is required for {search_kind}"
+    );
     let (entity_types, capabilities) = parse_search_filters(payload)?;
 
     Ok(SearchHybridInput {
@@ -117,9 +117,10 @@ pub(crate) fn parse_similar_search_input(
     collection: String,
     payload: &JsonValue,
 ) -> RedDBResult<SearchSimilarInput> {
-    if collection.trim().is_empty() {
-        return Err(RedDBError::Query("collection cannot be empty".into()));
-    }
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        RedDBError::query("collection cannot be empty")
+    );
 
     let text = payload
         .get("text")
@@ -151,9 +152,10 @@ pub(crate) fn parse_ivf_search_input(
     collection: String,
     payload: &JsonValue,
 ) -> RedDBResult<SearchIvfInput> {
-    if collection.trim().is_empty() {
-        return Err(RedDBError::Query("collection cannot be empty".into()));
-    }
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        RedDBError::query("collection cannot be empty")
+    );
     Ok(SearchIvfInput {
         collection,
         vector: json_vector_field(payload, "vector")?,
@@ -244,17 +246,19 @@ fn parse_string_array_or_scalar(
             let mut out = Vec::with_capacity(values.len());
             for value in values {
                 let Some(text) = value.as_str() else {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "field '{field}' must be a string or array of strings"
-                    )));
+                    );
                 };
                 out.extend(split_filter_values(text));
             }
             Ok((!out.is_empty()).then_some(out))
         }
-        Some(_) => Err(RedDBError::Query(format!(
+        Some(_) => Err(crate::err!(
+            Query,
             "field '{field}' must be a string, array of strings, or omitted"
-        ))),
+        )),
     }
 }
 
@@ -302,9 +306,7 @@ fn apply_entity_type_alias(
             entity_types.push("graph_edge".to_string());
             Ok(true)
         }
-        other => Err(RedDBError::Query(format!(
-            "invalid entity_types value '{other}'"
-        ))),
+        other => Err(crate::err!(Query, "invalid entity_types value '{other}'")),
     }
 }
 
@@ -351,9 +353,7 @@ fn normalize_capability_filter(value: &str, capabilities: &mut Vec<String>) -> R
             capabilities.push("graph_edge".to_string());
             Ok(true)
         }
-        other => Err(RedDBError::Query(format!(
-            "invalid capabilities value '{other}'"
-        ))),
+        other => Err(crate::err!(Query, "invalid capabilities value '{other}'")),
     }
 }
 
@@ -373,16 +373,13 @@ fn normalize_search_token(value: &str) -> String {
 
 fn parse_required_query(payload: &JsonValue) -> RedDBResult<String> {
     let Some(query) = payload.get("query").and_then(JsonValue::as_str) else {
-        return Err(RedDBError::Query(
-            "field 'query' must be a string".to_string(),
-        ));
+        return Err(RedDBError::query("field 'query' must be a string"));
     };
     let query = query.trim();
-    if query.is_empty() {
-        return Err(RedDBError::Query(
-            "field 'query' cannot be empty".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        query.is_empty(),
+        RedDBError::query("field 'query' cannot be empty")
+    );
     Ok(query.to_string())
 }
 
@@ -409,9 +406,10 @@ fn parse_search_mode(payload: &JsonValue) -> RedDBResult<SearchMode> {
         "hybrid" | "semantic" | "universal" => Ok(SearchMode::Hybrid),
         "multimodal" | "lookup" | "global" => Ok(SearchMode::Multimodal),
         "index" | "indexed" => Ok(SearchMode::Index),
-        other => Err(RedDBError::Query(format!(
+        other => Err(crate::err!(
+            Query,
             "invalid search mode '{other}'. expected auto, hybrid, multimodal, or index"
-        ))),
+        )),
     }
 }
 
@@ -435,9 +433,10 @@ fn parse_lookup_object(
 ) -> RedDBResult<Option<&crate::serde_json::Map<String, JsonValue>>> {
     match payload.get("lookup") {
         None | Some(JsonValue::Null) => Ok(None),
-        Some(value) => value.as_object().map(Some).ok_or_else(|| {
-            RedDBError::Query("field 'lookup' must be an object when present".into())
-        }),
+        Some(value) => value
+            .as_object()
+            .map(Some)
+            .ok_or_else(|| RedDBError::query("field 'lookup' must be an object when present")),
     }
 }
 
@@ -449,20 +448,14 @@ fn lookup_or_payload_string(
     let value = lookup
         .and_then(|item| item.get(field))
         .or_else(|| payload.get(field))
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be a string")))?;
+        .ok_or_else(|| crate::err!(Query, "field '{field}' must be a string"))?;
 
     let Some(value) = value.as_str() else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a string"
-        )));
+        crate::bail!(Query, "field '{field}' must be a string");
     };
 
     let value = value.trim();
-    if value.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
+    crate::bail_if!(value.is_empty(), Query, "field '{field}' cannot be empty");
     Ok(value.to_string())
 }
 
@@ -480,32 +473,30 @@ fn lookup_or_payload_bool(
         Some(value) => value
             .as_bool()
             .map(Some)
-            .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be a boolean"))),
+            .ok_or_else(|| crate::err!(Query, "field '{field}' must be a boolean")),
     }
 }
 
 fn parse_required_query_or_key(payload: &JsonValue) -> RedDBResult<String> {
     if let Some(query) = payload.get("query").and_then(JsonValue::as_str) {
         let query = query.trim();
-        if query.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'query' cannot be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            query.is_empty(),
+            RedDBError::query("field 'query' cannot be empty")
+        );
         return Ok(query.to_string());
     }
 
     if let Some(key) = payload.get("key").and_then(JsonValue::as_str) {
         let key = key.trim();
-        if key.is_empty() {
-            return Err(RedDBError::Query("field 'key' cannot be empty".into()));
-        }
+        crate::bail_if!(
+            key.is_empty(),
+            RedDBError::query("field 'key' cannot be empty")
+        );
         return Ok(key.to_string());
     }
 
-    Err(RedDBError::Query(
-        "field 'query' or 'key' must be a string".to_string(),
-    ))
+    Err(RedDBError::query("field 'query' or 'key' must be a string"))
 }
 
 fn parse_optional_query(payload: &JsonValue) -> RedDBResult<Option<String>> {
@@ -513,16 +504,13 @@ fn parse_optional_query(payload: &JsonValue) -> RedDBResult<Option<String>> {
         None | Some(JsonValue::Null) => Ok(None),
         Some(value) => {
             let Some(query) = value.as_str() else {
-                return Err(RedDBError::Query(
-                    "field 'query' must be a string".to_string(),
-                ));
+                return Err(RedDBError::query("field 'query' must be a string"));
             };
             let query = query.trim();
-            if query.is_empty() {
-                return Err(RedDBError::Query(
-                    "field 'query' cannot be empty".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                query.is_empty(),
+                RedDBError::query("field 'query' cannot be empty")
+            );
             Ok(Some(query.to_string()))
         }
     }
@@ -558,18 +546,15 @@ fn json_vector_field(payload: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> 
     let values = payload
         .get(field)
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
-    if values.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
+        .ok_or_else(|| crate::err!(Query, "field '{field}' must be an array"))?;
+    crate::bail_if!(values.is_empty(), Query, "field '{field}' cannot be empty");
     values
         .iter()
         .map(|value| {
-            value.as_f64().map(|value| value as f32).ok_or_else(|| {
-                RedDBError::Query(format!("field '{field}' must contain only numbers"))
-            })
+            value
+                .as_f64()
+                .map(|value| value as f32)
+                .ok_or_else(|| crate::err!(Query, "field '{field}' must contain only numbers"))
         })
         .collect()
 }
@@ -586,9 +571,7 @@ fn json_graph_pattern(payload: &JsonValue) -> RedDBResult<Option<RuntimeGraphPat
         return Ok(None);
     };
     let Some(graph) = graph.as_object() else {
-        return Err(RedDBError::Query(
-            "field 'graph' must be an object".to_string(),
-        ));
+        return Err(RedDBError::query("field 'graph' must be an object"));
     };
 
     Ok(Some(RuntimeGraphPattern {
@@ -637,26 +620,22 @@ fn json_filters(payload: &JsonValue) -> RedDBResult<Vec<RuntimeFilter>> {
         return Ok(Vec::new());
     };
     let Some(values) = values.as_array() else {
-        return Err(RedDBError::Query(
-            "field 'filters' must be an array".to_string(),
-        ));
+        return Err(RedDBError::query("field 'filters' must be an array"));
     };
 
     let mut filters = Vec::with_capacity(values.len());
     for value in values {
         let Some(object) = value.as_object() else {
-            return Err(RedDBError::Query(
-                "every filter must be an object".to_string(),
-            ));
+            return Err(RedDBError::query("every filter must be an object"));
         };
         let Some(field) = object.get("field").and_then(JsonValue::as_str) else {
-            return Err(RedDBError::Query(
-                "every filter must contain a string field named 'field'".to_string(),
+            return Err(RedDBError::query(
+                "every filter must contain a string field named 'field'",
             ));
         };
         let Some(op) = object.get("op").and_then(JsonValue::as_str) else {
-            return Err(RedDBError::Query(
-                "every filter must contain a string field named 'op'".to_string(),
+            return Err(RedDBError::query(
+                "every filter must contain a string field named 'op'",
             ));
         };
         let parsed_value = object.get("value").map(json_filter_value).transpose()?;
@@ -698,9 +677,8 @@ fn json_filter_value(value: &JsonValue) -> RedDBResult<RuntimeFilterValue> {
                     Box::new(json_filter_value(end)?),
                 )
             } else {
-                return Err(RedDBError::Query(
-                    "filter object values must be either scalars, arrays, or {start,end} ranges"
-                        .to_string(),
+                return Err(RedDBError::query(
+                    "filter object values must be either scalars, arrays, or {start,end} ranges",
                 ));
             }
         }

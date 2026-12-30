@@ -52,14 +52,15 @@ pub fn parse_read_metric_statement(sql: &str) -> Option<String> {
 }
 
 pub fn read_output_unsupported(path: &str) -> RedDBError {
-    RedDBError::Query(format!(
+    crate::err!(
+        Query,
         "metric output read for '{path}' is not yet implemented: \
          Analytics v0 persists derived metric descriptors only — the \
          execution engine that materializes KPI/SLI values from \
          source/query/window definitions has not shipped yet. The \
          descriptor itself remains readable via \
          red.analytics.metrics."
-    ))
+    )
 }
 
 use crate::auth::now_ms;
@@ -77,11 +78,11 @@ pub fn create(
     validate_derived(&derived)?;
 
     let mut entries = load(store)?;
-    if entries.iter().any(|entry| entry.path == path) {
-        return Err(RedDBError::Query(format!(
-            "metric descriptor '{path}' already exists"
-        )));
-    }
+    crate::bail_if!(
+        entries.iter().any(|entry| entry.path == path),
+        Query,
+        "metric descriptor '{path}' already exists"
+    );
 
     let descriptor = MetricDescriptor {
         path: path.to_string(),
@@ -110,25 +111,27 @@ pub fn update(
     attempted_path: Option<&str>,
 ) -> RedDBResult<MetricDescriptor> {
     if let Some(kind) = attempted_kind {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "metric descriptor field 'kind' cannot be changed (attempted '{kind}'): \
              changing the metric kind alters the mathematical meaning of \
              stored samples; drop and recreate the descriptor instead"
-        )));
+        );
     }
     if let Some(new_path) = attempted_path {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "metric descriptor field 'path' cannot be changed (attempted '{new_path}'): \
              the dotted path is the descriptor's identity; create a new \
              descriptor at the desired path instead"
-        )));
+        );
     }
 
     let mut entries = load(store)?;
     let idx = entries
         .iter()
         .position(|entry| entry.path == path)
-        .ok_or_else(|| RedDBError::Query(format!("metric descriptor '{path}' does not exist")))?;
+        .ok_or_else(|| crate::err!(Query, "metric descriptor '{path}' does not exist"))?;
 
     if let Some(role) = set_role {
         validate_role(role)?;
@@ -142,15 +145,10 @@ pub fn update(
 
 fn validate_path(path: &str) -> RedDBResult<()> {
     let segments: Vec<_> = path.split('.').collect();
-    if segments.len() < 2
+    crate::bail_if!(segments.len() < 2
         || segments
             .iter()
-            .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char))
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid metric descriptor path '{path}': expected a dotted path like infra.database.cpu.usage"
-        )));
-    }
+            .any(|segment| segment.is_empty() || !segment.chars().all(valid_path_char)), Query, "invalid metric descriptor path '{path}': expected a dotted path like infra.database.cpu.usage");
     Ok(())
 }
 
@@ -165,18 +163,17 @@ fn validate_kind(kind: &str) -> RedDBResult<()> {
     ) {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
-        "invalid metric descriptor kind '{kind}': expected counter, gauge, histogram, ratio, or derived"
-    )))
+    Err(crate::err!(Query, "invalid metric descriptor kind '{kind}': expected counter, gauge, histogram, ratio, or derived"))
 }
 
 fn validate_role(role: &str) -> RedDBResult<()> {
     if matches!(role, "metric" | "operational" | "kpi" | "sli") {
         return Ok(());
     }
-    Err(RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "invalid metric descriptor role '{role}': expected metric, operational, kpi, or sli"
-    )))
+    ))
 }
 
 fn validate_derived(derived: &DerivedSpec) -> RedDBResult<()> {
@@ -187,30 +184,27 @@ fn validate_derived(derived: &DerivedSpec) -> RedDBResult<()> {
         validate_identifier(field, "derived metric time_field")?;
     }
     if let Some(query) = &derived.query {
-        if query.trim().is_empty() {
-            return Err(RedDBError::Query(
-                "derived metric QUERY must not be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            query.trim().is_empty(),
+            RedDBError::query("derived metric QUERY must not be empty")
+        );
     }
-    if derived.window_ms == Some(0) {
-        return Err(RedDBError::Query(
-            "derived metric WINDOW must be greater than zero".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        derived.window_ms == Some(0),
+        RedDBError::query("derived metric WINDOW must be greater than zero")
+    );
     Ok(())
 }
 
 fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(RedDBError::Query(format!(
-            "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
-        )));
-    }
+    crate::bail_if!(
+        value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+        Query,
+        "invalid {label} '{value}': expected an alphanumeric/underscore identifier"
+    );
     Ok(())
 }
 

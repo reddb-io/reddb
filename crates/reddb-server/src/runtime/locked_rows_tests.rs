@@ -12,7 +12,7 @@ const ARRIVAL: Duration = Duration::from_millis(300);
 const LAST: i64 = 2_400;
 
 fn tables() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let rows: Vec<String> = (1..=LAST).map(|id| format!("({id}, {id}, 'a')")).collect();
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT)",
@@ -297,7 +297,7 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
 
 #[test]
 fn a_statement_that_runs_again_counts_once() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO heard",
         "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)",

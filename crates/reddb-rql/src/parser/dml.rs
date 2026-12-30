@@ -17,12 +17,13 @@ pub(crate) fn json_literal_depth_check(
     use reddb_types::utils::json::JsonValue;
     let mut stack: Vec<(&JsonValue, u32)> = vec![(value, 1)];
     while let Some((node, depth)) = stack.pop() {
-        if depth > JSON_LITERAL_MAX_DEPTH {
-            return Err(format!(
+        crate::bail_if!(
+            depth > JSON_LITERAL_MAX_DEPTH,
+            format!(
                 "JSON object literal exceeds JSON_LITERAL_MAX_DEPTH ({})",
                 JSON_LITERAL_MAX_DEPTH
-            ));
-        }
+            )
+        );
         match node {
             JsonValue::Object(entries) => {
                 for (_, v) in entries {
@@ -55,16 +56,17 @@ impl<'a> Parser<'a> {
             .map(std::mem::take)
             .unwrap_or_default();
         self.advance_to_name(Some(&mut table))?;
-        if matches!(self.peek(), Token::Metric) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            matches!(self.peek(), Token::Metric),
+            ParseError::new(
                 "INSERT INTO METRIC is not supported in Analytics v0 — \
                  write raw samples into an ordinary TABLE/DOCUMENT \
                  collection; the metric descriptor catalog is reached \
                  via CREATE METRIC and red.analytics.metrics \
                  (PRD #782 non-goal)",
                 self.position(),
-            ));
-        }
+            )
+        );
         let table = self.parse_collection_name()?;
         let entity_type = match self.peek().clone() {
             Token::Node => {
@@ -165,18 +167,17 @@ impl<'a> Parser<'a> {
             on_conflict.as_ref().map(|clause| &clause.action),
             Some(OnConflictAction::DoSelect)
         ) {
-            if returning.is_none() {
-                return Err(ParseError::new(
-                    "ON CONFLICT DO SELECT requires RETURNING",
-                    self.position(),
-                ));
-            }
-            if entity_type != InsertEntityType::Row || all_value_exprs.len() != 1 {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                returning.is_none(),
+                ParseError::new("ON CONFLICT DO SELECT requires RETURNING", self.position(),)
+            );
+            crate::bail_if!(
+                entity_type != InsertEntityType::Row || all_value_exprs.len() != 1,
+                ParseError::new(
                     "ON CONFLICT DO SELECT requires a single table row",
                     self.position(),
-                ));
-            }
+                )
+            );
         }
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
@@ -223,20 +224,22 @@ impl<'a> Parser<'a> {
         let action = if self.consume_ident_ci("NOTHING")? {
             OnConflictAction::DoNothing
         } else if self.consume(&Token::Select)? {
-            if target.as_ref().is_none_or(Vec::is_empty) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                target.as_ref().is_none_or(Vec::is_empty),
+                ParseError::new(
                     "ON CONFLICT DO SELECT requires a column target",
                     self.position(),
-                ));
-            }
+                )
+            );
             OnConflictAction::DoSelect
         } else {
-            if target.is_none() {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                target.is_none(),
+                ParseError::new(
                     "ON CONFLICT DO UPDATE requires a column target",
                     self.position(),
-                ));
-            }
+                )
+            );
             self.expect(Token::Update)?;
             self.expect(Token::Set)?;
             let mut assignments = Vec::new();
@@ -268,9 +271,10 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let columns = self.parse_ident_list()?;
         self.expect(Token::RParen)?;
-        if columns.iter().any(|column| is_legacy_ttl_column(column)) {
-            return Err(ParseError::document_insert_ttl_column(self.position()));
-        }
+        crate::bail_if!(
+            columns.iter().any(|column| is_legacy_ttl_column(column)),
+            ParseError::document_insert_ttl_column(self.position())
+        );
         Err(ParseError::document_insert_column_list(self.position()))
     }
 
@@ -518,23 +522,19 @@ impl<'a> Parser<'a> {
             None
         };
         let effective_limit = limit.is_some() || claim_limit.is_some();
-        if !order_by.is_empty() && !effective_limit {
-            return Err(ParseError::new(
-                "UPDATE ORDER BY requires LIMIT",
-                self.position(),
-            ));
-        }
-        if claim_limit.is_some() && order_by.is_empty() {
-            return Err(ParseError::new(
-                "UPDATE CLAIM requires ORDER BY",
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !order_by.is_empty() && !effective_limit,
+            ParseError::new("UPDATE ORDER BY requires LIMIT", self.position(),)
+        );
+        crate::bail_if!(
+            claim_limit.is_some() && order_by.is_empty(),
+            ParseError::new("UPDATE CLAIM requires ORDER BY", self.position(),)
+        );
         if !order_by.is_empty() && !update_order_by_mentions_rid(&order_by) {
             order_by.push(OrderByClause {
                 field: FieldRef::TableColumn {
                     table: String::new(),
-                    column: "rid".to_string(),
+                    column: "rid".into(),
                 },
                 expr: None,
                 ascending: true,
@@ -588,15 +588,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update_target(&mut self) -> Result<UpdateTarget, ParseError> {
-        if self.check(&Token::Kv) {
-            return Err(self.removed_update_marker_error("KV"));
-        }
-        if self.check(&Token::Rows) {
-            return Err(self.removed_update_marker_error("ROWS"));
-        }
-        if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("DOCUMENTS")) {
-            return Err(self.removed_update_marker_error("DOCUMENTS"));
-        }
+        crate::bail_if!(
+            self.check(&Token::Kv),
+            self.removed_update_marker_error("KV")
+        );
+        crate::bail_if!(
+            self.check(&Token::Rows),
+            self.removed_update_marker_error("ROWS")
+        );
+        crate::bail_if!(
+            matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("DOCUMENTS")),
+            self.removed_update_marker_error("DOCUMENTS")
+        );
         if self.consume_ident_ci("NODES")? {
             return Ok(UpdateTarget::Nodes);
         }
@@ -678,12 +681,13 @@ impl<'a> Parser<'a> {
         target_alias: Option<String>,
     ) -> Result<Option<SqlDmlSource>, ParseError> {
         if !self.consume(&keyword)? {
-            if target_alias.is_some() {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                target_alias.is_some(),
+                ParseError::new(
                     "a target alias requires FROM or USING in this mutation",
                     self.position(),
-                ));
-            }
+                )
+            );
             return Ok(None);
         }
         Ok(Some(SqlDmlSource {
@@ -734,12 +738,13 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let values = self.parse_dml_expr_list()?;
         self.expect(Token::RParen)?;
-        if columns.len() != values.len() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            columns.len() != values.len(),
+            ParseError::new(
                 "MERGE INSERT column and value counts differ",
                 self.position(),
-            ));
-        }
+            )
+        );
 
         Ok(UpdateQuery {
             table,
@@ -772,17 +777,19 @@ impl<'a> Parser<'a> {
         }
         let mut items = Vec::new();
         loop {
-            if returning_expr_start(self.peek()) {
-                return Err(returning_expr_not_supported(self.position()));
-            }
+            crate::bail_if!(
+                returning_expr_start(self.peek()),
+                returning_expr_not_supported(self.position())
+            );
             let mut col = self.expect_update_returning_column(keyword_names)?;
             if qualifier.is_some() && self.consume(&Token::Dot)? {
-                if qualifier != Some(col.as_str()) {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    qualifier != Some(col.as_str()),
+                    ParseError::new(
                         "RETURNING currently supports target columns only",
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 if self.consume(&Token::Star)? {
                     items.push(ReturningItem::All);
                     break;
@@ -790,20 +797,18 @@ impl<'a> Parser<'a> {
                 col = self.expect_update_returning_column(keyword_names)?;
             }
             items.push(ReturningItem::Column(col));
-            if returning_expr_tail(self.peek()) {
-                return Err(returning_expr_not_supported(self.position()));
-            }
+            crate::bail_if!(
+                returning_expr_tail(self.peek()),
+                returning_expr_not_supported(self.position())
+            );
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
-        if items.is_empty() {
-            return Err(ParseError::expected(
-                vec!["*", "column name"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            items.is_empty(),
+            ParseError::expected(vec!["*", "column name"], self.peek(), self.position(),)
+        );
         Ok(Some(items))
     }
 
@@ -836,13 +841,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_explain_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ASK")) {
-            return Err(ParseError::expected(
-                vec!["ASK"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ASK")),
+            ParseError::expected(vec!["ASK"], self.peek(), self.position(),)
+        );
         self.parse_ask_query_with_explain(true)
     }
 
@@ -915,24 +917,21 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("STREAM")? {
                 stream = true;
             } else if self.consume_ident_ci("CACHE")? {
-                if !matches!(cache, AskCacheClause::Default) {
-                    return Err(ParseError::new(
-                        "ASK cache clause specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !matches!(cache, AskCacheClause::Default),
+                    ParseError::new("ASK cache clause specified more than once", self.position(),)
+                );
                 let ttl = self.expect_ident_or_keyword()?;
-                if !ttl.eq_ignore_ascii_case("TTL") {
-                    return Err(ParseError::new("Expected TTL after CACHE", self.position()));
-                }
+                crate::bail_if!(
+                    !ttl.eq_ignore_ascii_case("TTL"),
+                    ParseError::new("Expected TTL after CACHE", self.position())
+                );
                 cache = AskCacheClause::CacheTtl(self.parse_string()?);
             } else if self.consume_ident_ci("NOCACHE")? {
-                if !matches!(cache, AskCacheClause::Default) {
-                    return Err(ParseError::new(
-                        "ASK cache clause specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !matches!(cache, AskCacheClause::Default),
+                    ParseError::new("ASK cache clause specified more than once", self.position(),)
+                );
                 cache = AskCacheClause::NoCache;
             } else if self.consume(&Token::As)? {
                 return Err(ParseError::new(
@@ -947,28 +946,22 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             } else if self.consume_ident_ci("PLAN")? {
-                if plan_only {
-                    return Err(ParseError::new(
-                        "ASK PLAN specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    plan_only,
+                    ParseError::new("ASK PLAN specified more than once", self.position(),)
+                );
                 plan_only = true;
             } else if self.consume_ident_ci("THREAD")? {
-                if thread.is_some() {
-                    return Err(ParseError::new(
-                        "ASK THREAD specified twice",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    thread.is_some(),
+                    ParseError::new("ASK THREAD specified twice", self.position(),)
+                );
                 thread = Some(self.parse_string()?);
             } else if self.consume_ident_ci("BUDGET")? {
-                if budget_microusd.is_some() {
-                    return Err(ParseError::new(
-                        "ASK BUDGET specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    budget_microusd.is_some(),
+                    ParseError::new("ASK BUDGET specified more than once", self.position(),)
+                );
                 let token = &self.current;
                 let amount = match token.token {
                     Token::Integer(_) | Token::Float(_) => self
@@ -986,50 +979,46 @@ impl<'a> Parser<'a> {
                 })?);
                 self.advance()?;
             } else if self.consume_ident_ci("EFFORT")? {
-                if effort.is_some() {
-                    return Err(ParseError::new(
-                        "ASK EFFORT specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    effort.is_some(),
+                    ParseError::new("ASK EFFORT specified more than once", self.position(),)
+                );
                 let position = self.position();
                 let level = match self.peek() {
                     Token::String(_) => self.parse_string()?,
                     _ => self.expect_ident()?,
                 };
                 effort = AskQuery::effort_steps(&level);
-                if effort.is_none() {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    effort.is_none(),
+                    ParseError::new(
                         "ASK EFFORT expects LOW, MEDIUM, HIGH, XHIGH or XXHIGH",
                         position,
-                    ));
-                }
+                    )
+                );
             } else if self.consume_ident_ci("STEPS")? {
-                if steps.is_some() {
-                    return Err(ParseError::new(
-                        "ASK STEPS specified more than once",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    steps.is_some(),
+                    ParseError::new("ASK STEPS specified more than once", self.position(),)
+                );
                 let n = self.parse_integer()?;
-                if n < 1 {
-                    return Err(ParseError::new(
-                        "ASK STEPS must be a positive integer",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    n < 1,
+                    ParseError::new("ASK STEPS must be a positive integer", self.position(),)
+                );
                 steps = Some(n as usize);
             } else {
                 break;
             }
         }
 
-        if steps.is_some() && effort.is_some() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            steps.is_some() && effort.is_some(),
+            ParseError::new(
                 "ASK STEPS and EFFORT are mutually exclusive",
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(QueryExpr::Ask(AskQuery {
             explain,
             question,
@@ -1203,13 +1192,10 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 self.expect(Token::LParen)?;
                 let store = self.expect_ident_or_keyword()?.to_ascii_lowercase();
-                if store != "vault" {
-                    return Err(ParseError::expected(
-                        vec!["vault"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    store != "vault",
+                    ParseError::expected(vec!["vault"], self.peek(), self.position(),)
+                );
                 self.expect(Token::Comma)?;
                 let (collection, key) =
                     self.parse_kv_key(reddb_types::catalog::CollectionModel::VAULT)?;
@@ -1386,12 +1372,10 @@ fn validate_update_order_by(
     position: crate::lexer::Position,
 ) -> Result<(), ParseError> {
     for clause in clauses {
-        if clause.expr.is_some() {
-            return Err(ParseError::new(
-                "UPDATE ORDER BY only supports top-level fields",
-                position,
-            ));
-        }
+        crate::bail_if!(
+            clause.expr.is_some(),
+            ParseError::new("UPDATE ORDER BY only supports top-level fields", position,)
+        );
         match &clause.field {
             FieldRef::TableColumn { table, column }
                 if table.is_empty() && !column.contains('.') => {}

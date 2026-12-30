@@ -142,11 +142,10 @@ impl RedDBRuntime {
         if ranges.is_empty() {
             return Ok(());
         }
-        if ranges.iter().any(|range| range.lo > range.hi) {
-            return Err(RedDBError::Query(
-                "integrity tombstone range is reversed".into(),
-            ));
-        }
+        crate::bail_if!(
+            ranges.iter().any(|range| range.lo > range.hi),
+            RedDBError::query("integrity tombstone range is reversed")
+        );
         self.ensure_integrity_tombstones_loaded()?;
         let mut guard = self.inner.integrity_tombstones.lock();
         guard.extend_from_slice(ranges);

@@ -253,8 +253,7 @@ impl Session {
     }
 
     fn insert_cursor(&mut self, cursor: Cursor) -> Result<u64, (&'static str, String)> {
-        if self.cursors.len() >= MAX_CURSORS_PER_SESSION {
-            return Err((
+        crate::bail_if!(self.cursors.len() >= MAX_CURSORS_PER_SESSION, (
                 error_code::CURSOR_LIMIT_EXCEEDED,
                 format!(
                     "session already holds {} cursors (max {}) — close some before opening new ones",
@@ -262,7 +261,6 @@ impl Session {
                     MAX_CURSORS_PER_SESSION
                 ),
             ));
-        }
         let id = self.next_cursor_id;
         self.next_cursor_id = self.next_cursor_id.saturating_add(1);
         let mut cursor = cursor;
@@ -484,26 +482,27 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
         let entry = stdio_method_catalog()
             .iter()
             .find(|entry| entry.method == method);
-        if !method.starts_with("auth.") && entry.is_none() {
-            return Err((
+        crate::bail_if!(
+            !method.starts_with("auth.") && entry.is_none(),
+            (
                 error_code::INVALID_REQUEST,
                 format!("unknown method: {method}"),
-            ));
-        }
+            )
+        );
         #[cfg(not(target_family = "wasm"))]
         if let Some(entry) = entry {
-            if crate::server::command_catalog()
-                .command(entry.command_id)
-                .is_none()
-            {
-                return Err((
+            crate::bail_if!(
+                crate::server::command_catalog()
+                    .command(entry.command_id)
+                    .is_none(),
+                (
                     error_code::INTERNAL_ERROR,
                     format!(
                         "stdio method {method} names missing catalog command {}",
                         entry.command_id
                     ),
-                ));
-            }
+                )
+            );
         }
 
         match backend {
@@ -682,12 +681,13 @@ fn dispatch_method(
                     "missing 'cursor_id' number".to_string(),
                 ))?;
             let existed = session.drop_cursor(cursor_id).is_some();
-            if !existed {
-                return Err((
+            crate::bail_if!(
+                !existed,
+                (
                     error_code::CURSOR_NOT_FOUND,
                     format!("cursor {cursor_id} not found"),
-                ));
-            }
+                )
+            );
             Ok(Value::Object(
                 [
                     ("cursor_id".to_string(), Value::Number(cursor_id as f64)),
@@ -1370,12 +1370,13 @@ fn dispatch_method_remote(
                 error_code::INVALID_PARAMS,
                 "missing 'payload' object".to_string(),
             ))?;
-            if payload.as_object().is_none() {
-                return Err((
+            crate::bail_if!(
+                payload.as_object().is_none(),
+                (
                     error_code::INVALID_PARAMS,
                     "'payload' must be a JSON object".to_string(),
-                ));
-            }
+                )
+            );
             let payload_json = payload.to_string_compact();
             let reply = tokio_rt
                 .block_on(async {
@@ -1397,12 +1398,13 @@ fn dispatch_method_remote(
             ))?;
             let mut encoded = Vec::with_capacity(payloads.len());
             for entry in payloads {
-                if entry.as_object().is_none() {
-                    return Err((
+                crate::bail_if!(
+                    entry.as_object().is_none(),
+                    (
                         error_code::INVALID_PARAMS,
                         "each payload must be a JSON object".to_string(),
-                    ));
-                }
+                    )
+                );
                 encoded.push(entry.to_string_compact());
             }
             let status = tokio_rt
@@ -1509,7 +1511,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn make_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]
@@ -2077,17 +2079,13 @@ mod tests {
         record.set("payload", SchemaValue::Json(b"{not json".to_vec()));
         result.push(record);
 
-        let json = query_result_to_json(&RuntimeQueryResult {
-            query: "SELECT payload FROM docs".to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
+        let json = query_result_to_json(&RuntimeQueryResult::select(
+            "SELECT payload FROM docs".to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "runtime-table",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        });
+        ));
 
         let payload = json
             .get("rows")
@@ -2123,17 +2121,13 @@ mod tests {
         );
         result.push(record);
 
-        let json = query_result_to_json(&RuntimeQueryResult {
-            query: "SELECT exact".to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
+        let json = query_result_to_json(&RuntimeQueryResult::select(
+            "SELECT exact".to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "runtime-table",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        });
+        ));
 
         let row = json
             .get("rows")
@@ -2288,17 +2282,13 @@ mod tests {
         );
         result.push(record);
 
-        let json = query_result_to_json(&RuntimeQueryResult {
-            query: "ASK 'why did deploy fail?'".to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        let json = query_result_to_json(&RuntimeQueryResult::select(
+            "ASK 'why did deploy fail?'".to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        });
+        ));
 
         assert_eq!(
             json.get("answer").and_then(Value::as_str),

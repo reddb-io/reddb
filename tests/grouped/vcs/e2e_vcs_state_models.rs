@@ -81,19 +81,13 @@ fn config_native_branches_merge_rollback_and_recovery() {
                 Value::text("agent")
             );
             commit(&rt);
-            assert_eq!(
-                rt.exec("HISTORY CONFIG items theme").result.records.len(),
-                3
-            );
+            assert_eq!(rt.rows("HISTORY CONFIG items theme").len(), 3);
             checkout(&rt, "main");
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "value"),
                 Value::text("base")
             );
-            assert_eq!(
-                rt.exec("HISTORY CONFIG items theme").result.records.len(),
-                2
-            );
+            assert_eq!(rt.rows("HISTORY CONFIG items theme").len(), 2);
             rt.exec("BEGIN");
             rt.exec("PUT CONFIG items theme = 'discard'");
             assert_eq!(

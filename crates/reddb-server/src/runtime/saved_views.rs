@@ -17,12 +17,12 @@ pub(super) struct SavedView {
 
 impl RedDBRuntime {
     pub(super) fn define_view(&self, view: &CreateViewQuery, sql: &str) -> RedDBResult<()> {
-        if !read(&view.name, sql).is_some_and(|saved| same_body(&saved.query, &view.query)) {
-            return Err(RedDBError::Query(format!(
-                "view {} differs from its CREATE VIEW statement",
-                view.name
-            )));
-        }
+        crate::bail_if!(
+            !read(&view.name, sql).is_some_and(|saved| same_body(&saved.query, &view.query)),
+            Query,
+            "view {} differs from its CREATE VIEW statement",
+            view.name
+        );
         let replaced = self.inner.views.read().get(&view.name).cloned();
         if replaced.is_some_and(|view| view.materialized) {
             self.forget_materialized_view(&view.name)?;
@@ -116,7 +116,7 @@ fn report(collection: &str, detail: String) {
 }
 
 fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, SavedView>> {
-    let unreadable = || RedDBError::Internal("the saved views are unreadable".into());
+    let unreadable = || RedDBError::internal("the saved views are unreadable");
     match store.try_get_storage_metadata(DEFINITIONS_KEY)? {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Text(views)) => ::serde_json::from_str(&views).map_err(|_| unreadable()),
@@ -134,8 +134,7 @@ pub(super) fn save(
         ViewChange::Defined(view) => views.insert(name.to_string(), view.clone()),
         ViewChange::Dropped => views.remove(name),
     };
-    let views =
-        ::serde_json::to_string(&views).map_err(|error| RedDBError::Internal(error.to_string()))?;
+    let views = ::serde_json::to_string(&views).map_err(RedDBError::internal)?;
     store.try_set_storage_metadata(DEFINITIONS_KEY, &crate::serde_json::Value::String(views))?;
     store.sync_control_metadata()?;
     Ok(())

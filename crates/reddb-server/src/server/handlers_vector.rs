@@ -50,9 +50,8 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     };
 
     let store = runtime.db().store();
-    let manager = match store.get_collection(&collection) {
-        Some(m) => m,
-        None => return json_response(404, err(&format!("collection '{}' not found", collection))),
+    let Some(manager) = store.get_collection(&collection) else {
+        return json_response(404, err(&format!("collection '{}' not found", collection)));
     };
 
     let schema = manager.column_schema();

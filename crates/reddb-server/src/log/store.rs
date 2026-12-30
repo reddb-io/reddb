@@ -245,9 +245,8 @@ impl LogCollection {
                 self.delete_before(cutoff_id)
             }
             LogRetention::MaxEntries(max) => {
-                let manager = match self.store.get_collection(&self.config.name) {
-                    Some(m) => m,
-                    None => return 0,
+                let Some(manager) = self.store.get_collection(&self.config.name) else {
+                    return 0;
                 };
 
                 let mut ids: Vec<(u64, EntityId)> = Vec::new();
@@ -279,9 +278,8 @@ impl LogCollection {
                 deleted
             }
             LogRetention::MaxBytes(max_bytes) => {
-                let manager = match self.store.get_collection(&self.config.name) {
-                    Some(m) => m,
-                    None => return 0,
+                let Some(manager) = self.store.get_collection(&self.config.name) else {
+                    return 0;
                 };
                 let mut entries: Vec<(u64, EntityId, u64)> = Vec::new();
                 manager.for_each_entity(|entity| {
@@ -329,9 +327,8 @@ impl LogCollection {
     }
 
     fn delete_before(&self, cutoff: LogId) -> u64 {
-        let manager = match self.store.get_collection(&self.config.name) {
-            Some(m) => m,
-            None => return 0,
+        let Some(manager) = self.store.get_collection(&self.config.name) else {
+            return 0;
         };
 
         let mut to_delete = Vec::new();

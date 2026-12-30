@@ -78,9 +78,8 @@ impl IntegratedIndexManager {
     ) -> Vec<VectorSearchResult> {
         let indices = self.hnsw_indices.read();
 
-        let info = match indices.get(collection) {
-            Some(i) => i,
-            None => return Vec::new(),
+        let Some(info) = indices.get(collection) else {
+            return Vec::new();
         };
 
         if query.len() != info.dimension {

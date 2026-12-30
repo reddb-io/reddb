@@ -28,7 +28,7 @@ fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
 
 #[test]
 fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let new_number = |x: &str| {
         run(&runtime, &format!("INSERT INTO t (x) VALUES ('{x}')"));
         let mut rows = rows(&runtime).into_iter();

@@ -1158,9 +1158,8 @@ impl QueueClient {
         let qr = rt
             .query(&format!("QUEUE LEN {queue}"))
             .map_err(|e| err("QUERY_ERROR", e))?;
-        let row = match qr.rows.first() {
-            Some(row) => row,
-            None => return Ok(0),
+        let Some(row) = qr.rows.first() else {
+            return Ok(0);
         };
         let value = row
             .iter()

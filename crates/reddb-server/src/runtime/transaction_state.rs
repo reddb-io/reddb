@@ -11,14 +11,11 @@ impl super::RedDBRuntime {
     }
 
     pub(crate) fn check_transaction_write(&self) -> crate::RedDBResult<()> {
-        if self
-            .transaction_characteristics()
-            .is_some_and(|(_, read_only)| read_only)
-        {
-            return Err(crate::RedDBError::ReadOnly(
-                "cannot execute a write in a read-only transaction".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.transaction_characteristics()
+                .is_some_and(|(_, read_only)| read_only),
+            crate::RedDBError::read_only("cannot execute a write in a read-only transaction")
+        );
         Ok(())
     }
 }

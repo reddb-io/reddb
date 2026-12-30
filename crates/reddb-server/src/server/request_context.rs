@@ -32,7 +32,7 @@ mod tests {
         if std::env::var_os("REDDB_COMMIT_CONTEXT_CHILD").is_none() {
             return;
         }
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
         let error = server
             .build_write_context(WriteKind::Dml, None, None)

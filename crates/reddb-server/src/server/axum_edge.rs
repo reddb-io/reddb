@@ -1492,7 +1492,7 @@ mod tests {
             }
         }
 
-        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap());
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::mem());
         let output = Output::default();
         let sink = output.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -1518,8 +1518,8 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Waker};
 
-        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
-            .with_http_execution_workers(1);
+        let server =
+            RedDBServer::new(crate::runtime::RedDBRuntime::mem()).with_http_execution_workers(1);
         let server = Arc::new(server);
         let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
         let (ready, started) = oneshot::channel();
@@ -1554,8 +1554,8 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Waker};
 
-        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
-            .with_http_execution_workers(1);
+        let server =
+            RedDBServer::new(crate::runtime::RedDBRuntime::mem()).with_http_execution_workers(1);
         let server = Arc::new(server);
         let peer = server.runtime.execution_admission();
         let busy = peer.acquire().await.unwrap();
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_pool_is_shared_by_clones_and_separate_from_health() {
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::runtime::RedDBRuntime::mem();
         let server = RedDBServer::new(runtime).with_http_execution_workers(1);
         let server = Arc::new(server);
         let peer = Arc::clone(&server);
@@ -1699,7 +1699,7 @@ mod tests {
                     require_auth: true,
                     ..crate::auth::AuthConfig::default()
                 }));
-                let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+                let runtime = crate::runtime::RedDBRuntime::mem();
                 let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
                 let mut request = axum::http::Request::builder()
                     .method("POST")
@@ -1737,7 +1737,7 @@ mod tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::runtime::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
@@ -1799,7 +1799,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_queued_past_deadline_releases_its_slot() {
         let server = Arc::new(
-            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            RedDBServer::new(crate::runtime::RedDBRuntime::mem())
                 .with_http_execution_workers(1)
                 .with_handler_timeout(Duration::from_millis(50)),
         );
@@ -1859,7 +1859,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_deadline_only_applies_to_admission() {
         let server = Arc::new(
-            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            RedDBServer::new(crate::runtime::RedDBRuntime::mem())
                 .with_http_execution_workers(1)
                 .with_handler_timeout(Duration::from_millis(100)),
         );
@@ -1888,9 +1888,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_controls_are_validated_before_streaming() {
-        let server = Arc::new(RedDBServer::new(
-            crate::runtime::RedDBRuntime::in_memory().unwrap(),
-        ));
+        let server = Arc::new(RedDBServer::new(crate::runtime::RedDBRuntime::mem()));
         for controls in [
             r#""thread":"expired""#,
             r#""effort":"auto""#,
@@ -1924,7 +1922,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn aborted_http_future_cancels_worker_and_marks_readiness_unready() {
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::runtime::RedDBRuntime::mem();
         let server = RedDBServer::new(runtime)
             .with_http_execution_workers(1)
             .with_handler_timeout(Duration::from_secs(30));
@@ -2146,9 +2144,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_query_wires_execution_admission_gate_admin_bypass_metrics_and_rollback() {
-        let server = Arc::new(RedDBServer::new(
-            crate::runtime::RedDBRuntime::in_memory().unwrap(),
-        ));
+        let server = Arc::new(RedDBServer::new(crate::runtime::RedDBRuntime::mem()));
         server.runtime.set_execution_admission_gate_disabled(false);
 
         let query_req = || {

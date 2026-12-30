@@ -66,7 +66,7 @@ pub fn serialize_ranges(ranges: &[TombstoneRange]) -> String {
 }
 
 pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
-    let invalid = || RedDBError::Query("invalid persisted stream integrity tombstones".into());
+    let invalid = || RedDBError::query("invalid persisted stream integrity tombstones");
     let value: crate::json::Value =
         crate::json::from_slice(json.as_bytes()).map_err(|_| invalid())?;
     let arr = value.as_array().ok_or_else(invalid)?;
@@ -84,9 +84,7 @@ pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
             .get("hi")
             .and_then(parse_range_bound)
             .ok_or_else(invalid)?;
-        if lo > hi {
-            return Err(invalid());
-        }
+        crate::bail_if!(lo > hi, invalid());
         out.push(TombstoneRange::new(table, lo, hi));
     }
     Ok(out)
@@ -104,8 +102,8 @@ pub fn load_ranges(store: &UnifiedStore) -> RedDBResult<Vec<TombstoneRange>> {
     match store.try_get_config(TOMBSTONE_KEY)? {
         None => Ok(Vec::new()),
         Some(Value::Text(json)) => parse_ranges(&json),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted stream integrity tombstones".into(),
+        Some(_) => Err(RedDBError::query(
+            "invalid persisted stream integrity tombstones",
         )),
     }
 }

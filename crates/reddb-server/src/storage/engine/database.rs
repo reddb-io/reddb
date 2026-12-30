@@ -195,9 +195,10 @@ impl Database {
     }
 
     fn check_open(&self) -> Result<(), DatabaseError> {
-        if *self.state_read()? == DbState::Closed {
-            return Err(DatabaseError::Closed);
-        }
+        crate::bail_if!(
+            *self.state_read()? == DbState::Closed,
+            DatabaseError::Closed
+        );
         Ok(())
     }
 
@@ -216,9 +217,7 @@ impl Database {
 
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, DatabaseError> {
         self.check_open()?;
-        if self.config.read_only {
-            return Err(DatabaseError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, DatabaseError::ReadOnly);
         self.pager
             .allocate_page(page_type)
             .map_err(|e| DatabaseError::Pager(e.to_string()))
@@ -233,9 +232,7 @@ impl Database {
 
     pub fn checkpoint(&self) -> Result<CheckpointResult, DatabaseError> {
         self.check_open()?;
-        if self.config.read_only {
-            return Err(DatabaseError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, DatabaseError::ReadOnly);
 
         let checkpointer = Checkpointer::new(self.config.checkpoint_mode);
         let result = checkpointer.checkpoint(&self.pager, &self.wal_path)?;

@@ -169,53 +169,49 @@ impl WriteGate {
             } else {
                 "a replica"
             };
-            return Err(RedDBError::ReadOnly(format!(
+            crate::bail!(
+                ReadOnly,
                 "instance is {reason} — {} rejected on public surface; run it on the primary",
                 kind.label()
-            )));
+            );
         }
-        if self.stopping.load(Ordering::Acquire)
-            && matches!(
-                kind,
-                WriteKind::Dml
-                    | WriteKind::Delete
-                    | WriteKind::Ddl
-                    | WriteKind::Drop
-                    | WriteKind::IndexBuild
-                    | WriteKind::History
-            )
-        {
-            return Err(RedDBError::ReadOnly(format!(
-                "server is stopping — {} rejected; try again after the restart",
-                kind.label()
-            )));
-        }
-        if matches!(self.lease_state(), LeaseGateState::NotHeld) {
-            return Err(RedDBError::ReadOnly(format!(
-                "writer lease not held — {} rejected (serverless fence)",
-                kind.label()
-            )));
-        }
+        crate::bail_if!(
+            self.stopping.load(Ordering::Acquire)
+                && matches!(
+                    kind,
+                    WriteKind::Dml
+                        | WriteKind::Delete
+                        | WriteKind::Ddl
+                        | WriteKind::Drop
+                        | WriteKind::IndexBuild
+                        | WriteKind::History
+                ),
+            ReadOnly,
+            "server is stopping — {} rejected; try again after the restart",
+            kind.label()
+        );
+        crate::bail_if!(
+            matches!(self.lease_state(), LeaseGateState::NotHeld),
+            ReadOnly,
+            "writer lease not held — {} rejected (serverless fence)",
+            kind.label()
+        );
         self.check_ownership(kind)?;
-        if self.read_only.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is configured read_only — {} rejected",
-                kind.label()
-            )));
-        }
-        if self.auto_paused.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is paused — WAL archive lag exceeded threshold — {} rejected",
-                kind.label()
-            )));
-        }
-        if matches!(self.flow.try_admit(), Admission::Throttled) {
-            return Err(RedDBError::ReadOnly(format!(
-                "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
+        crate::bail_if!(
+            self.read_only.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is configured read_only — {} rejected",
+            kind.label()
+        );
+        crate::bail_if!(
+            self.auto_paused.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is paused — WAL archive lag exceeded threshold — {} rejected",
+            kind.label()
+        );
+        crate::bail_if!(matches!(self.flow.try_admit(), Admission::Throttled), ReadOnly, "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
                 self.flow.soft_target_lsn(),
-                kind.label()
-            )));
-        }
+                kind.label());
         Ok(crate::application::WriteConsent {
             kind,
             _seal: crate::application::WriteConsentSeal::new(),
@@ -365,13 +361,11 @@ impl WriteGate {
                     range_identity: detail.range_identity.clone(),
                 }
                 .emit_global();
-                Err(RedDBError::ReadOnly(format!(
-                    "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
+                Err(crate::err!(ReadOnly, "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
                     detail.reason,
                     detail.current_epoch,
                     detail.range_identity,
-                    kind.label()
-                )))
+                    kind.label()))
             }
         }
     }
@@ -554,11 +548,11 @@ impl OwnershipAdmissionGate {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         self.catalog
             .apply_update(current.transfer_to(new_owner, [self.node.clone()]))
-            .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+            .map_err(RedDBError::catalog)?;
         self.current_term = SupervisorTerm::new(new_term);
         Ok(())
     }
@@ -567,7 +561,7 @@ impl OwnershipAdmissionGate {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         let next_range = if current.owner() == &self_owner {
             current.clone()
@@ -583,7 +577,7 @@ impl OwnershipAdmissionGate {
             let updated = current.transfer_to(self_owner.clone(), replicas);
             self.catalog
                 .apply_update(updated.clone())
-                .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+                .map_err(RedDBError::catalog)?;
             updated
         };
         let next_term = SupervisorTerm::new(new_term);
@@ -632,7 +626,7 @@ impl OwnershipAdmissionGate {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         if current.replicas().contains(&mirror) {
             return Ok(());
@@ -645,7 +639,7 @@ impl OwnershipAdmissionGate {
         self.catalog
             .apply_update(current.update_replicas(replicas))
             .map(|_| ())
-            .map_err(|err| RedDBError::Catalog(err.to_string()))
+            .map_err(RedDBError::catalog)
     }
 
     fn cooperative_handoff_to(
@@ -658,7 +652,7 @@ impl OwnershipAdmissionGate {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         let promotion = current
             .promote_hot_mirror(
@@ -677,7 +671,7 @@ impl OwnershipAdmissionGate {
         };
         self.catalog
             .apply_update(promotion.promoted().clone())
-            .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+            .map_err(RedDBError::catalog)?;
         self.current_term = SupervisorTerm::new(new_term);
         Ok(outcome)
     }
@@ -709,7 +703,7 @@ impl OwnershipFenceDetail {
     fn from_reject(reject: &DurableWriteReject) -> Self {
         match reject {
             DurableWriteReject::NoRange { collection } => Self {
-                reason: "no_range".to_string(),
+                reason: "no_range".into(),
                 current_epoch: 0,
                 range_identity: collection.to_string(),
             },
@@ -719,7 +713,7 @@ impl OwnershipFenceDetail {
                 current_epoch,
                 ..
             } => Self {
-                reason: "stale_ownership".to_string(),
+                reason: "stale_ownership".into(),
                 current_epoch: current_epoch.value(),
                 range_identity: format!("{collection}/{range_id}"),
             },
@@ -729,7 +723,7 @@ impl OwnershipFenceDetail {
                 epoch,
                 ..
             } => Self {
-                reason: "not_owner".to_string(),
+                reason: "not_owner".into(),
                 current_epoch: epoch.value(),
                 range_identity: format!("{collection}/{range_id}"),
             },
@@ -757,8 +751,7 @@ fn fence_reason_label(reason: &crate::cluster::FenceReason) -> &'static str {
 }
 
 fn node_identity(subject: &str) -> RedDBResult<NodeIdentity> {
-    NodeIdentity::from_certificate_subject(subject)
-        .map_err(|err| RedDBError::InvalidConfig(err.to_string()))
+    NodeIdentity::from_certificate_subject(subject).map_err(RedDBError::invalid_config)
 }
 
 #[cfg(test)]

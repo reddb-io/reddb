@@ -203,12 +203,10 @@ impl<'a> Parser<'a> {
                         rhs: Expr::lit(Value::Boolean(true)),
                     });
                 }
-                if self.check(&Token::RParen) {
-                    return Err(ParseError::new(
-                        "IN requires at least one value",
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    self.check(&Token::RParen),
+                    ParseError::new("IN requires at least one value", self.position(),)
+                );
                 let values = self.parse_filter_expr_list()?;
                 self.expect(Token::RParen)?;
                 let typed_not = negated && values.iter().any(|value| !matches!(value, Expr::Literal { value, .. } if !matches!(value, Value::Null)));
@@ -250,13 +248,10 @@ impl<'a> Parser<'a> {
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
         if self.consume(&Token::Like)? {
-            if matches!(self.peek(), Token::Integer(_) | Token::Float(_)) {
-                return Err(ParseError::expected(
-                    vec!["string"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                matches!(self.peek(), Token::Integer(_) | Token::Float(_)),
+                ParseError::expected(vec!["string"], self.peek(), self.position(),)
+            );
             let predicate = self.parse_like_predicate("LIKE", lhs, negated)?;
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }

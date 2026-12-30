@@ -102,12 +102,12 @@ pub(super) fn record_selector(frame: &NativeEntityRecordFrame<'_>) -> u8 {
 fn block_parts<'a>(
     frame: &NativeEntityRecordFrame<'a>,
 ) -> Result<(Option<TimeHeader<'a>>, &'a [u8]), StoreError> {
-    if !frame.metadata.is_empty()
-        || frame.reference_names.len() > SEALED_SERIES_VOCABULARY_MAX
-        || usize::from(record_selector(frame)) >= MAX_SAMPLES
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        !frame.metadata.is_empty()
+            || frame.reference_names.len() > SEALED_SERIES_VOCABULARY_MAX
+            || usize::from(record_selector(frame)) >= MAX_SAMPLES,
+        invalid()
+    );
     let payload = &frame.reference_names[SEALED_SERIES_MAGIC.len()..];
     if frame.entity[0] & TIMED_SELECTOR == 0 {
         return Ok((None, payload));
@@ -125,9 +125,7 @@ fn block_parts<'a>(
     };
     let min_ns = u64::from_le_bytes(header[1..9].try_into().expect("minimum timestamp"));
     let max_ns = u64::from_le_bytes(header[9..17].try_into().expect("maximum timestamp"));
-    if min_ns > max_ns {
-        return Err(invalid());
-    }
+    crate::bail_if!(min_ns > max_ns, invalid());
     Ok((
         Some(TimeHeader {
             column,
@@ -169,9 +167,7 @@ pub(super) fn decompress(
 fn admit_stream(compressed: &[u8], budget: &mut DecodeBudget) -> Result<(), StoreError> {
     let size =
         vector_value_codec::decoded_length(ValueFlag::Lz4, compressed).map_err(|_| invalid())?;
-    if size > MAX_DECODED_BYTES {
-        return Err(invalid());
-    }
+    crate::bail_if!(size > MAX_DECODED_BYTES, invalid());
     budget.charge(size).map_err(decode_error)
 }
 

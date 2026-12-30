@@ -40,11 +40,10 @@ impl AskThreads {
         scope: &EffectiveScope,
         question: &str,
     ) -> RedDBResult<History> {
-        if question.len() > MAX_QUESTION_BYTES {
-            return Err(RedDBError::Query(
-                "ASK thread question exceeds 4096 bytes".into(),
-            ));
-        }
+        crate::bail_if!(
+            question.len() > MAX_QUESTION_BYTES,
+            RedDBError::query("ASK thread question exceeds 4096 bytes")
+        );
         let owner = Owner {
             principal: scope.auth_principal.clone(),
             identity: scope.identity.clone(),
@@ -64,8 +63,8 @@ impl AskThreads {
         {
             return Ok(entries.get(token).unwrap().clone());
         }
-        Err(RedDBError::Query(
-            "ASK conversation unavailable for this session; start a new conversation".into(),
+        Err(RedDBError::query(
+            "ASK conversation unavailable for this session; start a new conversation",
         ))
     }
 

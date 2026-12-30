@@ -1376,17 +1376,13 @@ mod descriptor_tests {
             vec![StorageValue::Integer(1)],
         ));
 
-        let runtime_result = RuntimeQueryResult {
-            query: "SELECT x FROM t".to_string(),
-            mode: QueryMode::Sql,
-            statement: "select",
-            engine: "test",
-            result: unified,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        };
+        let runtime_result = RuntimeQueryResult::select(
+            "SELECT x FROM t".to_string(),
+            QueryMode::Sql,
+            "select",
+            "test",
+            unified,
+        );
 
         let json = runtime_query_json(&runtime_result, &None, &None);
         let obj = json.as_object().unwrap();
@@ -1529,15 +1525,15 @@ mod descriptor_tests {
         unified.stats.exec_time_us = 123;
 
         let runtime_result = RuntimeQueryResult {
-            query: "SELECT z_text, a_num, m_float, b_null FROM items".to_string(),
+            query: "SELECT z_text, a_num, m_float, b_null FROM items".into(),
             mode: QueryMode::Sql,
             statement: "select",
             engine: "unified",
             result: unified,
             affected_rows: 2,
             statement_type: "update",
-            bookmark: Some("lsn:42".to_string()),
-            notice: Some("ok".to_string()),
+            bookmark: Some("lsn:42".into()),
+            notice: Some("ok".into()),
         };
 
         let entity_types = Some(vec!["table".to_string()]);
@@ -1626,18 +1622,18 @@ mod descriptor_tests {
 
         let mut trace = QueryRangeTrace::new();
         trace.record(RangeTouch {
-            collection: "orders".to_string(),
-            logical_partition_id: Some("eu:3600".to_string()),
+            collection: "orders".into(),
+            logical_partition_id: Some("eu:3600".into()),
             range_id: u64::MAX,
-            owner_id: "eu-1".to_string(),
+            owner_id: "eu-1".into(),
             ownership_epoch: 5,
             kind: RangeTouchKind::PrunedScan,
         });
         trace.record(RangeTouch {
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             logical_partition_id: None,
             range_id: 7,
-            owner_id: "us-1".to_string(),
+            owner_id: "us-1".into(),
             ownership_epoch: 2,
             kind: RangeTouchKind::ScatterRead,
         });
@@ -1652,10 +1648,10 @@ mod descriptor_tests {
             },
         );
         let omitted = vec![OmittedPartition {
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             range_id: 99,
-            region: "eu-west".to_string(),
-            reason: "region_unreachable".to_string(),
+            region: "eu-west".into(),
+            reason: "region_unreachable".into(),
         }];
         let freshness = build_scatter_report(true, 17, regions, omitted).expect("");
 

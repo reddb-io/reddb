@@ -21,9 +21,7 @@ fn for_each_index_row(
         }
         let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
         if required_bytes > read_bytes_max {
-            failure = Some(RedDBError::InvalidOperation(format!(
-                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-            )));
+            failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
             return false;
         }
         if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
@@ -311,7 +309,7 @@ impl RedDBRuntime {
         store
             .insert_auto(RUNTIME_INDEX_REGISTRY_COLLECTION, entity)
             .map(|_| ())
-            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "{err:?}"))?;
         Ok(())
     }
 
@@ -350,7 +348,7 @@ impl RedDBRuntime {
         store
             .insert_auto(RUNTIME_INDEX_REGISTRY_COLLECTION, entity)
             .map(|_| ())
-            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "{err:?}"))?;
         self.unregister_index_storage(collection, name);
         Ok(())
     }
@@ -416,11 +414,9 @@ impl RedDBRuntime {
         }
         let reservation = reservation.ok_or_else(|| {
             let accounting = self.memory_accounting();
-            RedDBError::InvalidOperation(format!(
-                "index probe workspace exceeds the shared memory budget: requested {scratch} bytes, used {}, budget {}",
+            crate::err!(InvalidOperation, "index probe workspace exceeds the shared memory budget: requested {scratch} bytes, used {}, budget {}",
                 accounting.total_used_bytes(),
-                accounting.budget().resolved_bytes
-            ))
+                accounting.budget().resolved_bytes)
         })?;
         Ok((reservation, read_bytes_max))
     }
@@ -461,10 +457,8 @@ impl RedDBRuntime {
             }
             if read_bytes_max == read_bytes_min {
                 let accounting = self.memory_accounting();
-                return Err(RedDBError::InvalidOperation(format!(
-                    "index workspace exceeds the shared memory budget: requested {scratch} bytes (overlay {overlay_bytes}), used {}, budget {}",
-                    accounting.total_used_bytes(), accounting.budget().resolved_bytes
-                )));
+                crate::bail!(InvalidOperation, "index workspace exceeds the shared memory budget: requested {scratch} bytes (overlay {overlay_bytes}), used {}, budget {}",
+                    accounting.total_used_bytes(), accounting.budget().resolved_bytes);
             }
             read_bytes_max = (read_bytes_max / 2).max(read_bytes_min);
         }
@@ -477,9 +471,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<usize> {
         use super::index_store::cron::CronIndex;
         let [column] = query.columns.as_slice() else {
-            return Err(RedDBError::Query(
-                "USING CRON requires exactly one column".into(),
-            ));
+            return Err(RedDBError::query("USING CRON requires exactly one column"));
         };
         let typed_column = self
             .db()
@@ -492,11 +484,10 @@ impl RedDBRuntime {
                                 == Some(reddb_types::DataType::Cron)
                     })
             });
-        if query.unique || !typed_column {
-            return Err(RedDBError::Query(
-                "USING CRON requires a non-unique index on a declared CRON column".into(),
-            ));
-        }
+        crate::bail_if!(
+            query.unique || !typed_column,
+            RedDBError::query("USING CRON requires a non-unique index on a declared CRON column")
+        );
         let (_scratch, read_bytes_max) = self.reserve_index_scan(manager)?;
         let columns = std::collections::HashSet::from([column.clone()]);
         let mut growth = 0u64;
@@ -658,8 +649,8 @@ impl RedDBRuntime {
         let mut failure = None;
         manager.try_for_each_entity(read_bytes_max, |entity| {
             if crate::storage::unified::memory_size::entity_bytes(entity) > read_bytes_max {
-                failure = Some(RedDBError::InvalidOperation(
-                    "index descriptor exceeds the reserved restoration workspace".into(),
+                failure = Some(RedDBError::invalid_op(
+                    "index descriptor exceeds the reserved restoration workspace",
                 ));
                 return false;
             }
@@ -671,9 +662,8 @@ impl RedDBRuntime {
                         .map(|column| column.len().saturating_add(64))
                         .fold(0usize, usize::saturating_add);
                     if expanded > read_bytes_max {
-                        failure = Some(RedDBError::InvalidOperation(
-                            "index descriptor columns exceed the reserved restoration workspace"
-                                .into(),
+                        failure = Some(RedDBError::invalid_op(
+                            "index descriptor columns exceed the reserved restoration workspace",
                         ));
                         return false;
                     }
@@ -709,8 +699,8 @@ impl RedDBRuntime {
             let after = descriptor_bytes(&key, &descriptor);
             retained_bytes = retained_bytes.saturating_sub(before).saturating_add(after);
             if retained_bytes > read_bytes_max {
-                failure = Some(RedDBError::InvalidOperation(
-                    "index descriptor registry exceeds the reserved restoration workspace".into(),
+                failure = Some(RedDBError::invalid_op(
+                    "index descriptor registry exceeds the reserved restoration workspace",
                 ));
                 return false;
             }
@@ -766,7 +756,7 @@ mod tests {
     #[test]
     fn runtime_index_registry_uses_canonical_control_collection_name() {
         assert_eq!(RUNTIME_INDEX_REGISTRY_COLLECTION, "red.index.registry");
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE registry_name_probe (id INTEGER)");
         runtime.exec("CREATE INDEX registry_name_idx ON registry_name_probe (id)");
         let collections = runtime.db().store().list_collections();

@@ -51,9 +51,10 @@ pub fn apply_with_host<H: WindowHost>(
         else {
             continue;
         };
-        if !window_projection_depth_allowed(projection) {
-            return Err(host.query_error("window projection exceeds nesting limit".into()));
-        }
+        crate::bail_if!(
+            !window_projection_depth_allowed(projection),
+            host.query_error("window projection exceeds nesting limit".into())
+        );
         let label = projection_name(projection);
         let sensitive = records
             .iter()
@@ -391,15 +392,12 @@ fn frame_bounds<H: WindowHost>(
     has_order: bool,
 ) -> Result<(usize, usize), H::Error> {
     let last = partition_indices.len() - 1;
-    let frame = match frame {
-        None => {
-            return if has_order {
-                Ok((0, range_current_row_end(pos, partition_indices, order_keys)))
-            } else {
-                Ok((0, last))
-            };
-        }
-        Some(f) => f,
+    let Some(frame) = frame else {
+        return if has_order {
+            Ok((0, range_current_row_end(pos, partition_indices, order_keys)))
+        } else {
+            Ok((0, last))
+        };
     };
 
     let end_bound = frame.end.clone().unwrap_or(WindowFrameBound::CurrentRow);

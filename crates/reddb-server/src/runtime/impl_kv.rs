@@ -103,19 +103,11 @@ pub(crate) fn is_red_config_name(collection: &str) -> bool {
 }
 
 pub(crate) fn retired_config_alias_error() -> RedDBError {
-    RedDBError::Query(
-        "collection name `red_config` is reserved (retired); configuration lives in red.config, read and written through SHOW CONFIG / SET CONFIG or the /config API"
-            .to_string(),
-    )
+    RedDBError::query("collection name `red_config` is reserved (retired); configuration lives in red.config, read and written through SHOW CONFIG / SET CONFIG or the /config API")
 }
 
 pub(crate) fn reject_red_config_kv(collection: &str) -> RedDBResult<()> {
-    if is_red_config_name(collection) {
-        return Err(RedDBError::Query(
-            "permission denied: red.config is not a KV collection; use SET CONFIG, SHOW CONFIG or the /config API"
-                .to_string(),
-        ));
-    }
+    crate::bail_if!(is_red_config_name(collection), RedDBError::query("permission denied: red.config is not a KV collection; use SET CONFIG, SHOW CONFIG or the /config API"));
     Ok(())
 }
 
@@ -724,10 +716,10 @@ impl<'a> KvAtomicOps<'a> {
         }
         manager
             .update(entity.clone())
-            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "{err:?}"))?;
         store
             .persist_entities_to_pager(collection, std::slice::from_ref(&entity))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         store.context_index().remove_entity(id);
         Ok(())
     }
@@ -745,10 +737,10 @@ impl<'a> KvAtomicOps<'a> {
         entity.set_xmin(xid);
         manager
             .update(entity.clone())
-            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "{err:?}"))?;
         store
             .persist_entities_to_pager(collection, std::slice::from_ref(&entity))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 
@@ -804,11 +796,10 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
         reject_red_config_kv(collection)?;
-        if model == crate::catalog::CollectionModel::VAULT {
-            return Err(RedDBError::InvalidOperation(
-                "VAULT INCR is not supported for sealed secrets".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            model == crate::catalog::CollectionModel::VAULT,
+            RedDBError::invalid_op("VAULT INCR is not supported for sealed secrets")
+        );
         super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
@@ -871,7 +862,7 @@ impl<'a> KvAtomicOps<'a> {
         self.ensure_kv_collection(collection)?;
         self.check_key_write(model, collection, key, true)?;
         let existing = self.runtime.get_kv(collection, key)?;
-        let overflow = || RedDBError::Internal(format!("INCR overflow in '{collection}'"));
+        let overflow = || crate::err!(Internal, "INCR overflow in '{collection}'");
         let current: i64 = match existing.as_ref() {
             None => 0,
             Some((reddb_types::Value::Integer(n), _)) => *n,
@@ -879,10 +870,11 @@ impl<'a> KvAtomicOps<'a> {
                 reddb_types::types::f64_to_i64(*f).ok_or_else(overflow)?
             }
             Some((other, _)) => {
-                return Err(RedDBError::Internal(format!(
+                crate::bail!(
+                    Internal,
                     "INCR on non-integer value of type {}",
                     other.data_type()
-                )));
+                );
             }
         };
 
@@ -1087,7 +1079,7 @@ impl<'a> KvAtomicOps<'a> {
             .begin_indexed_mutation(collection);
         if !store
             .publish_keyed_chain(collection, key, entities, metadata_opt, previous)
-            .map_err(|e| RedDBError::Internal(format!("{e:?}")))?
+            .map_err(|e| crate::err!(Internal, "{e:?}"))?
         {
             return Ok(None);
         }
@@ -1136,11 +1128,10 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
     ) -> RedDBResult<(bool, Option<reddb_types::Value>)> {
         reject_red_config_kv(collection)?;
-        if model == crate::catalog::CollectionModel::VAULT {
-            return Err(RedDBError::InvalidOperation(
-                "VAULT CAS is not supported for sealed secrets".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            model == crate::catalog::CollectionModel::VAULT,
+            RedDBError::invalid_op("VAULT CAS is not supported for sealed secrets")
+        );
         super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         let new_value = self.runtime.resolve_crypto_sentinel(new_value)?;
         self.runtime.checkpoint_before_statement_for(
@@ -1391,7 +1382,7 @@ impl<'a> KvAtomicOps<'a> {
             }
             let Some(entity) = store
                 .try_get(collection, id, usize::MAX)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
+                .map_err(RedDBError::internal)?
             else {
                 continue;
             };
@@ -1506,19 +1497,19 @@ impl<'a> KvAtomicOps<'a> {
         if store.get_collection(collection).is_some() {
             return self.ensure_declared_model(model, collection);
         }
-        if model != crate::catalog::CollectionModel::KV {
-            return Err(RedDBError::NotFound(format!(
-                "{} collection '{collection}' does not exist",
-                keyed_model_name(model)
-            )));
-        }
+        crate::bail_if!(
+            model != crate::catalog::CollectionModel::KV,
+            NotFound,
+            "{} collection '{collection}' does not exist",
+            keyed_model_name(model)
+        );
         let auto_create = self.runtime.config_bool("kv.default_collection", true);
-        if !auto_create {
-            return Err(RedDBError::NotFound(format!(
-                "kv collection '{collection}' does not exist and auto-create is disabled \
+        crate::bail_if!(
+            !auto_create,
+            NotFound,
+            "kv collection '{collection}' does not exist and auto-create is disabled \
                  (kv.default_collection = false)"
-            )));
-        }
+        );
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         let _creating = store.vault_publication_lock.lock();
@@ -1531,7 +1522,7 @@ impl<'a> KvAtomicOps<'a> {
             .db
             .snapshot()
             .save_collection_contract(kv_collection_contract(collection))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 
@@ -2046,7 +2037,7 @@ impl<'a> KvAtomicOps<'a> {
             .map(|entry| entry.version)
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or_else(|| RedDBError::Query("vault version overflow".into()))?;
+            .ok_or_else(|| RedDBError::query("vault version overflow"))?;
         let stored_value = if tombstone {
             reddb_types::Value::Null
         } else {
@@ -2093,11 +2084,10 @@ impl<'a> KvAtomicOps<'a> {
     }
 
     fn purge_vault_versions(&self, collection: &str, key: &str) -> RedDBResult<usize> {
-        if self.runtime.vcs_is_versioned(collection)? {
-            return Err(RedDBError::InvalidOperation(
-                "cannot purge vault versions retained by VCS".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.runtime.vcs_is_versioned(collection)?,
+            RedDBError::invalid_op("cannot purge vault versions retained by VCS")
+        );
         self.runtime.reject_vault_transaction()?;
         let lock_key = format!("vault/{}/{}", self.tenant.as_deref().unwrap_or(""), key);
         let lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
@@ -2118,10 +2108,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut purged = deleted.len();
         if collection == "red.vault" && self.tenant.is_none() && show_secrets_allows_key(key) {
             if let Some(auth) = self.runtime.inner.auth_store.read().clone() {
-                if auth
-                    .vault_kv_try_delete(key)
-                    .map_err(|err| RedDBError::Query(err.to_string()))?
-                {
+                if auth.vault_kv_try_delete(key).map_err(RedDBError::query)? {
                     purged += 1;
                 }
             }
@@ -2149,11 +2136,10 @@ impl RedDBRuntime {
             .snapshot()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
-        if contract.declared_model != CollectionModel::VAULT {
-            return Err(RedDBError::Query(
-                "native vault export requires a vault collection".into(),
-            ));
-        }
+        crate::bail_if!(
+            contract.declared_model != CollectionModel::VAULT,
+            RedDBError::query("native vault export requires a vault collection")
+        );
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
@@ -2183,54 +2169,53 @@ impl RedDBRuntime {
         let vault_store = self.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
         let store = self.inner.db.snapshot().store();
-        if collection.is_empty() || (collection.starts_with("red.") && collection != "red.vault") {
-            return Err(RedDBError::Query("invalid vault import collection".into()));
-        }
+        crate::bail_if!(
+            collection.is_empty() || (collection.starts_with("red.") && collection != "red.vault"),
+            RedDBError::query("invalid vault import collection")
+        );
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
-            if contract.declared_model != CollectionModel::VAULT {
-                return Err(RedDBError::Query(
-                    "cannot restore vault records into another collection model".into(),
-                ));
-            }
+            crate::bail_if!(
+                contract.declared_model != CollectionModel::VAULT,
+                RedDBError::query("cannot restore vault records into another collection model")
+            );
         }
-        if store
-            .get_collection(collection)
-            .is_some_and(|manager| manager.count() != 0)
-        {
-            return Err(RedDBError::Query(
-                "vault restore requires an empty collection".into(),
-            ));
-        }
-        let auth = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("vault restore requires imported vault keys".into())
-        })?;
-        if !auth.is_vault_backed() || auth.vault_secret_key().is_none() {
-            return Err(RedDBError::Query(
-                "vault restore requires imported vault keys".into(),
-            ));
-        }
-        if format_version > store.format_version() {
-            return Err(RedDBError::Query(
-                "vault dump uses a newer storage format".into(),
-            ));
-        }
+        crate::bail_if!(
+            store
+                .get_collection(collection)
+                .is_some_and(|manager| manager.count() != 0),
+            RedDBError::query("vault restore requires an empty collection")
+        );
+        let auth = self
+            .inner
+            .auth_store
+            .read()
+            .clone()
+            .ok_or_else(|| RedDBError::query("vault restore requires imported vault keys"))?;
+        crate::bail_if!(
+            !auth.is_vault_backed() || auth.vault_secret_key().is_none(),
+            RedDBError::query("vault restore requires imported vault keys")
+        );
+        crate::bail_if!(
+            format_version > store.format_version(),
+            RedDBError::query("vault dump uses a newer storage format")
+        );
         let mut decoded = Vec::with_capacity(records.len());
         for record in records {
             let bytes = hex::decode(record)
-                .map_err(|_| RedDBError::Query("invalid native vault dump record".into()))?;
+                .map_err(|_| RedDBError::query("invalid native vault dump record"))?;
             let (mut entity, metadata) =
                 crate::storage::UnifiedStore::deserialize_vault_entity_record(
                     &bytes,
                     format_version,
                 )
-                .map_err(|error| RedDBError::Query(error.to_string()))?;
+                .map_err(RedDBError::query)?;
             let crate::storage::EntityData::Row(row) = &entity.data else {
-                return Err(RedDBError::Query("vault dump requires rows".into()));
+                return Err(RedDBError::query("vault dump requires rows"));
             };
             let Some(version) =
                 super::keyed_spine::row_version(entity.id, row, entity.sequence_id as i64)
             else {
-                return Err(RedDBError::Query("invalid vault version record".into()));
+                return Err(RedDBError::query("invalid vault version record"));
             };
             if !version.tombstone {
                 let tenant = row
@@ -2253,7 +2238,7 @@ impl RedDBRuntime {
         if store.get_collection(collection).is_none() {
             store
                 .create_collection(collection)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         let mut contract = kv_collection_contract(collection);
         contract.declared_model = CollectionModel::VAULT;
@@ -2261,21 +2246,21 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .save_collection_contract(contract)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.inner
             .db
             .snapshot()
             .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let count = decoded.len();
         for (entity, metadata) in decoded {
             let id = store
                 .insert(collection, entity)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if let Some(metadata) = metadata {
                 store
                     .set_metadata(collection, id, metadata)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
         self.invalidate_result_cache();
@@ -2283,16 +2268,10 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn reject_vault_transaction(&self) -> RedDBResult<()> {
-        if self
+        crate::bail_if!(self
             .inner
             .transaction_state
-            .in_transaction(current_connection_id())
-        {
-            return Err(RedDBError::Query(
-                "vault administration cannot run inside a transaction; execute after COMMIT or ROLLBACK"
-                    .into(),
-            ));
-        }
+            .in_transaction(current_connection_id()), RedDBError::query("vault administration cannot run inside a transaction; execute after COMMIT or ROLLBACK"));
         Ok(())
     }
 
@@ -2304,34 +2283,33 @@ impl RedDBRuntime {
         if store.get_collection("red.vault").is_none() {
             store
                 .create_collection("red.vault")
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             let mut contract = kv_collection_contract("red.vault");
             contract.declared_model = CollectionModel::VAULT;
             self.inner
                 .db
                 .snapshot()
                 .save_collection_contract(contract)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.inner
                 .db
                 .snapshot()
                 .persist_metadata()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
 
     fn provision_default_vault_key(&self) -> RedDBResult<()> {
         let auth = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("secret storage requires an enabled, unsealed vault".into())
+            RedDBError::query("secret storage requires an enabled, unsealed vault")
         })?;
-        if !auth.is_vault_backed() {
-            return Err(RedDBError::Query(
-                "secret storage requires an enabled, unsealed vault".into(),
-            ));
-        }
+        crate::bail_if!(
+            !auth.is_vault_backed(),
+            RedDBError::query("secret storage requires an enabled, unsealed vault")
+        );
         auth.ensure_vault_secret_key_result()
-            .map_err(|err| RedDBError::Query(err.to_string()))?;
+            .map_err(RedDBError::query)?;
         Ok(())
     }
 
@@ -2364,7 +2342,7 @@ impl RedDBRuntime {
         let (collection, key) = path.split_once('/').unwrap_or(("red.vault", path));
         let (collection, key, owner_tenant) = if collection == "platform" {
             let (collection, key) = key.split_once('.').ok_or_else(|| {
-                RedDBError::Query("platform secret expects platform.<vault>.<path>".into())
+                RedDBError::query("platform secret expects platform.<vault>.<path>")
             })?;
             (
                 if collection == "default" {
@@ -2558,19 +2536,18 @@ impl RedDBRuntime {
 
     fn vault_encryption_key(&self, collection: &str) -> RedDBResult<[u8; 32]> {
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("vault sealed_unavailable: no key provider is configured".into())
+            RedDBError::query("vault sealed_unavailable: no key provider is configured")
         })?;
-        if !auth_store.is_vault_backed() {
-            return Err(RedDBError::Query(
-                "vault sealed_unavailable: key provider is sealed".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            !auth_store.is_vault_backed(),
+            RedDBError::query("vault sealed_unavailable: key provider is sealed")
+        );
 
         if let Some(hex_key) = auth_store.vault_kv_get(&vault_master_key_ref(collection)) {
             return decode_vault_key(&hex_key);
         }
         auth_store.vault_secret_key().ok_or_else(|| {
-            RedDBError::Query("vault sealed_unavailable: cluster vault key is missing".into())
+            RedDBError::query("vault sealed_unavailable: cluster vault key is missing")
         })
     }
 
@@ -2589,15 +2566,14 @@ impl RedDBRuntime {
         tenant: Option<&str>,
     ) -> RedDBResult<Value> {
         let reddb_types::Value::Secret(payload) = sealed else {
-            return Err(RedDBError::Query(
-                "vault unseal failed: stored value is not sealed".to_string(),
+            return Err(RedDBError::query(
+                "vault unseal failed: stored value is not sealed",
             ));
         };
-        if payload.len() < 12 {
-            return Err(RedDBError::Query(
-                "vault unseal failed: sealed payload is truncated".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            payload.len() < 12,
+            RedDBError::query("vault unseal failed: sealed payload is truncated")
+        );
         let engine_limit =
             usize::try_from(self.memory_accounting().budget().resolved_bytes).unwrap_or(usize::MAX);
         let limit_bytes = self
@@ -2616,9 +2592,7 @@ impl RedDBRuntime {
         };
         let cipher_bytes = payload.len().saturating_mul(2);
         let crypto_bytes = cipher_bytes.saturating_add(payload.len());
-        if crypto_bytes > limit_bytes {
-            return Err(limit_error(crypto_bytes));
-        }
+        crate::bail_if!(crypto_bytes > limit_bytes, limit_error(crypto_bytes));
         let key = self.vault_encryption_key(collection)?;
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&payload[..12]);
@@ -2630,7 +2604,7 @@ impl RedDBRuntime {
                 aad.as_bytes(),
                 &payload[12..],
             )
-            .map_err(|_| RedDBError::Query("vault unseal failed: decryption failed".into()))?,
+            .map_err(|_| RedDBError::query("vault unseal failed: decryption failed"))?,
         );
         let (value, consumed) =
             reddb_types::Value::from_bytes_with_limit(&plaintext, limit_bytes - cipher_bytes)
@@ -2638,15 +2612,14 @@ impl RedDBRuntime {
                     reddb_types::ValueError::ReadLimitExceeded { required_bytes, .. } => {
                         limit_error(required_bytes.saturating_add(cipher_bytes))
                     }
-                    other => RedDBError::Query(format!(
-                        "vault unseal failed: bad plaintext value: {other}"
-                    )),
+                    other => {
+                        crate::err!(Query, "vault unseal failed: bad plaintext value: {other}")
+                    }
                 })?;
-        if consumed != plaintext.len() {
-            return Err(RedDBError::Query(
-                "vault unseal failed: trailing plaintext bytes".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            consumed != plaintext.len(),
+            RedDBError::query("vault unseal failed: trailing plaintext bytes")
+        );
         Ok(value)
     }
 
@@ -2707,9 +2680,10 @@ impl RedDBRuntime {
             return Ok(());
         };
         let Some((principal, role)) = current_auth_identity() else {
-            if super::execution_context::anonymous_request_active() {
-                return Err("a request without a login cannot use the vault; log in first".into());
-            }
+            crate::bail_if!(
+                super::execution_context::anonymous_request_active(),
+                "a request without a login cannot use the vault; log in first".into()
+            );
             if !auth_store.iam_authorization_enabled() {
                 return Ok(());
             }
@@ -3013,10 +2987,7 @@ impl RedDBRuntime {
                 None,
                 Vec::new(),
             )?;
-            return Err(RedDBError::NotFound(format!(
-                "vault secret '{}.{}' not found",
-                collection, key
-            )));
+            crate::bail!(NotFound, "vault secret '{}.{}' not found", collection, key);
         };
         if entry.tombstone {
             let reason = "deleted";
@@ -3037,10 +3008,7 @@ impl RedDBRuntime {
                 Some(&entry),
                 Vec::new(),
             )?;
-            return Err(RedDBError::NotFound(format!(
-                "vault secret '{}.{}' is deleted",
-                collection, key
-            )));
+            crate::bail!(NotFound, "vault secret '{}.{}' is deleted", collection, key);
         }
         match self.unseal_vault_value(collection, &entry.value) {
             Ok(value) => {
@@ -3098,42 +3066,33 @@ struct TypedKvCollectionHandle {
 impl RedDBRuntime {
     fn validate_typed_kv_collection(&self, collection: &str) -> RedDBResult<()> {
         let trimmed = collection.trim();
-        if trimmed.is_empty() || trimmed != collection {
-            return Err(RedDBError::InvalidOperation(
-                "KV collection name must be non-empty without surrounding whitespace".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            trimmed.is_empty() || trimmed != collection,
+            RedDBError::invalid_op(
+                "KV collection name must be non-empty without surrounding whitespace"
+            )
+        );
         reject_red_config_kv(collection)?;
         let lower = collection.to_ascii_lowercase();
-        if lower == "red"
+        crate::bail_if!(lower == "red"
             || lower.starts_with("red.")
             || lower.starts_with("red_vault")
             || lower.starts_with("information_schema.")
-            || lower.starts_with("pg_")
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "collection '{collection}' is reserved or system-scoped and excluded from typed KV operations"
-            )));
-        }
-        if self.inner.views.read().contains_key(collection)
-            || self.inner.foreign_tables.is_foreign_table(collection)
-        {
-            return Err(RedDBError::InvalidOperation(format!(
-                "collection '{collection}' is not a KV collection"
-            )));
-        }
+            || lower.starts_with("pg_"), InvalidOperation, "collection '{collection}' is reserved or system-scoped and excluded from typed KV operations");
+        crate::bail_if!(
+            self.inner.views.read().contains_key(collection)
+                || self.inner.foreign_tables.is_foreign_table(collection),
+            InvalidOperation,
+            "collection '{collection}' is not a KV collection"
+        );
         if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(collection) {
-            if contract.declared_model == CollectionModel::VAULT {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "vault collection '{collection}' is excluded from typed KV operations; use VAULT commands"
-                )));
-            }
-            if contract.declared_model != CollectionModel::KV {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "collection '{collection}' is declared as '{}' and does not allow 'kv' operations",
-                    keyed_model_name(contract.declared_model)
-                )));
-            }
+            crate::bail_if!(contract.declared_model == CollectionModel::VAULT, InvalidOperation, "vault collection '{collection}' is excluded from typed KV operations; use VAULT commands");
+            crate::bail_if!(
+                contract.declared_model != CollectionModel::KV,
+                InvalidOperation,
+                "collection '{collection}' is declared as '{}' and does not allow 'kv' operations",
+                keyed_model_name(contract.declared_model)
+            );
         }
         Ok(())
     }
@@ -3202,16 +3161,14 @@ impl RedDBRuntime {
         token: Option<&(dyn std::any::Any + Send + Sync)>,
         key: &str,
     ) -> RedDBResult<Option<Value>> {
-        if key.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "KV key must not be empty".to_string(),
-            ));
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            key.is_empty(),
+            RedDBError::invalid_op("KV key must not be empty")
+        );
+        crate::bail_if!(
+            crate::runtime::query_budget::request_cancelled(),
+            RedDBError::quota("duration:query_cancelled:request_deadline")
+        );
         let cached = token
             .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
             .filter(|h| {
@@ -3272,16 +3229,14 @@ impl RedDBRuntime {
         ttl_ms: Option<u64>,
         if_not_exists: bool,
     ) -> RedDBResult<bool> {
-        if key.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "KV key must not be empty".to_string(),
-            ));
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            key.is_empty(),
+            RedDBError::invalid_op("KV key must not be empty")
+        );
+        crate::bail_if!(
+            crate::runtime::query_budget::request_cancelled(),
+            RedDBError::quota("duration:query_cancelled:request_deadline")
+        );
         let cached_ok = token
             .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
             .is_some_and(|h| {
@@ -3333,16 +3288,14 @@ impl RedDBRuntime {
         token: Option<&(dyn std::any::Any + Send + Sync)>,
         key: &str,
     ) -> RedDBResult<bool> {
-        if key.is_empty() {
-            return Err(RedDBError::InvalidOperation(
-                "KV key must not be empty".to_string(),
-            ));
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            key.is_empty(),
+            RedDBError::invalid_op("KV key must not be empty")
+        );
+        crate::bail_if!(
+            crate::runtime::query_budget::request_cancelled(),
+            RedDBError::quota("duration:query_cancelled:request_deadline")
+        );
         let cached_ok = token
             .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
             .is_some_and(|h| {
@@ -3444,25 +3397,23 @@ impl RedDBRuntime {
                 record.set("tags", kv_tags_value(tags));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: if *model == crate::catalog::CollectionModel::VAULT {
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    if *model == crate::catalog::CollectionModel::VAULT {
                         "vault_put"
                     } else {
                         "kv_put"
                     },
-                    engine: if *model == crate::catalog::CollectionModel::VAULT {
+                    if *model == crate::catalog::CollectionModel::VAULT {
                         "vault"
                     } else {
                         "kv"
                     },
                     result,
-                    affected_rows: 1,
-                    statement_type: if created { "insert" } else { "update" },
-                    bookmark: None,
-                    notice: None,
-                })
+                    1,
+                    if created { "insert" } else { "update" },
+                ))
             }
             KvCommand::InvalidateTags { collection, tags } => {
                 let invalidated = ops.invalidate_tags(collection, tags)?;
@@ -3480,17 +3431,15 @@ impl RedDBRuntime {
                 record.set("tags", kv_tags_value(tags));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_invalidate_tags",
-                    engine: "kv",
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_invalidate_tags",
+                    "kv",
                     result,
-                    affected_rows: invalidated as u64,
-                    statement_type: "delete",
-                    bookmark: None,
-                    notice: None,
-                })
+                    invalidated as u64,
+                    "delete",
+                ))
             }
 
             KvCommand::Rotate {
@@ -3556,12 +3505,12 @@ impl RedDBRuntime {
                 as_json,
             } => {
                 if *model == crate::catalog::CollectionModel::VAULT {
-                    if *as_json {
-                        return Err(RedDBError::Query(
+                    crate::bail_if!(
+                        *as_json,
+                        RedDBError::query(
                             "LIST VAULT AS JSON is not supported; vault list only exposes metadata"
-                                .to_string(),
-                        ));
-                    }
+                        )
+                    );
                     let mut entries = ops.latest_vault_entries(collection, prefix.as_deref())?;
                     entries.sort_by(|left, right| left.key.cmp(&right.key));
                     let mut result = UnifiedResult::with_columns(vec![
@@ -3617,17 +3566,13 @@ impl RedDBRuntime {
                     {
                         push_vault_metadata_record(&mut result, collection, &entry.key, &entry);
                     }
-                    Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: reddb_rql::modes::QueryMode::Sql,
-                        statement: "vault_list",
-                        engine: "vault",
+                    Ok(RuntimeQueryResult::select(
+                        raw_query.to_string(),
+                        reddb_rql::modes::QueryMode::Sql,
+                        "vault_list",
+                        "vault",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    })
+                    ))
                 } else {
                     let mut result = UnifiedResult::with_columns(vec![
                         "rid".into(),
@@ -3696,17 +3641,13 @@ impl RedDBRuntime {
                             );
                             result.push(record);
                         }
-                        Ok(RuntimeQueryResult {
-                            query: raw_query.to_string(),
-                            mode: reddb_rql::modes::QueryMode::Sql,
-                            statement: "kv_list",
-                            engine: "kv",
+                        Ok(RuntimeQueryResult::select(
+                            raw_query.to_string(),
+                            reddb_rql::modes::QueryMode::Sql,
+                            "kv_list",
+                            "kv",
                             result,
-                            affected_rows: 0,
-                            statement_type: "select",
-                            bookmark: None,
-                            notice: None,
-                        })
+                        ))
                     }
                 }
             }
@@ -3741,17 +3682,13 @@ impl RedDBRuntime {
                     latest.as_ref(),
                     Vec::new(),
                 )?;
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "vault_history",
-                    engine: "vault",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "vault_history",
+                    "vault",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
 
             KvCommand::Purge { collection, key } => {
@@ -3812,17 +3749,15 @@ impl RedDBRuntime {
                 record.set("key", Value::text(key.clone()));
                 record.set("purged", Value::Integer(purged as i64));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "vault_purge",
-                    engine: "vault",
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "vault_purge",
+                    "vault",
                     result,
-                    affected_rows: purged as u64,
-                    statement_type: "delete",
-                    bookmark: None,
-                    notice: None,
-                })
+                    purged as u64,
+                    "delete",
+                ))
             }
 
             KvCommand::Get {
@@ -3860,17 +3795,13 @@ impl RedDBRuntime {
                         entry.as_ref(),
                         Vec::new(),
                     )?;
-                    return Ok(RuntimeQueryResult {
-                        query: raw_query.to_string(),
-                        mode: reddb_rql::modes::QueryMode::Sql,
-                        statement: "vault_get",
-                        engine: "vault",
+                    return Ok(RuntimeQueryResult::select(
+                        raw_query.to_string(),
+                        reddb_rql::modes::QueryMode::Sql,
+                        "vault_get",
+                        "vault",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
 
                 let entry =
@@ -3919,17 +3850,13 @@ impl RedDBRuntime {
                 record.set("tags", kv_tags_value(&tags));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_get",
-                    engine: "kv",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_get",
+                    "kv",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             KvCommand::Watch {
                 model,
@@ -3975,17 +3902,15 @@ impl RedDBRuntime {
                 record.set("streaming", Value::Boolean(true));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_watch",
-                    engine: keyed_model_name(*model),
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_watch",
+                    keyed_model_name(*model),
                     result,
-                    affected_rows: 0,
-                    statement_type: "stream",
-                    bookmark: None,
-                    notice: None,
-                })
+                    0,
+                    "stream",
+                ))
             }
 
             KvCommand::Reveal {
@@ -4045,10 +3970,7 @@ impl RedDBRuntime {
                         None,
                         Vec::new(),
                     )?;
-                    return Err(RedDBError::NotFound(format!(
-                        "vault secret '{}.{}' not found",
-                        collection, key
-                    )));
+                    crate::bail!(NotFound, "vault secret '{}.{}' not found", collection, key);
                 };
                 if entry.tombstone {
                     let reason = "deleted";
@@ -4069,10 +3991,7 @@ impl RedDBRuntime {
                         Some(&entry),
                         Vec::new(),
                     )?;
-                    return Err(RedDBError::NotFound(format!(
-                        "vault secret '{}.{}' is deleted",
-                        collection, key
-                    )));
+                    crate::bail!(NotFound, "vault secret '{}.{}' is deleted", collection, key);
                 }
                 match self.unseal_vault_value(collection, &entry.value) {
                     Ok(value) => {
@@ -4103,17 +4022,13 @@ impl RedDBRuntime {
                         record.set("key", Value::text(key.clone()));
                         record.set("value", value);
                         result.push(record);
-                        Ok(RuntimeQueryResult {
-                            query: raw_query.to_string(),
-                            mode: reddb_rql::modes::QueryMode::Sql,
-                            statement: "vault_reveal",
-                            engine: "vault",
+                        Ok(RuntimeQueryResult::select(
+                            raw_query.to_string(),
+                            reddb_rql::modes::QueryMode::Sql,
+                            "vault_reveal",
+                            "vault",
                             result,
-                            affected_rows: 0,
-                            statement_type: "select",
-                            bookmark: None,
-                            notice: None,
-                        })
+                        ))
                     }
                     Err(err) => {
                         let reason = err.to_string();
@@ -4162,17 +4077,15 @@ impl RedDBRuntime {
                 record.set("value", Value::Integer(new_value));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_incr",
-                    engine: "kv",
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_incr",
+                    "kv",
                     result,
-                    affected_rows: 1,
-                    statement_type: "update",
-                    bookmark: None,
-                    notice: None,
-                })
+                    1,
+                    "update",
+                ))
             }
 
             KvCommand::Cas {
@@ -4206,17 +4119,15 @@ impl RedDBRuntime {
                 record.set("current", current.unwrap_or(reddb_types::Value::Null));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_cas",
-                    engine: "kv",
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_cas",
+                    "kv",
                     result,
-                    affected_rows: if ok { 1 } else { 0 },
-                    statement_type: "update",
-                    bookmark: None,
-                    notice: None,
-                })
+                    if ok { 1 } else { 0 },
+                    "update",
+                ))
             }
 
             KvCommand::Delete {
@@ -4278,17 +4189,15 @@ impl RedDBRuntime {
                 record.set("deleted", Value::Boolean(deleted));
                 result.push(record);
 
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "kv_delete",
-                    engine: "kv",
+                Ok(RuntimeQueryResult::new(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "kv_delete",
+                    "kv",
                     result,
-                    affected_rows: if deleted { 1 } else { 0 },
-                    statement_type: "delete",
-                    bookmark: None,
-                    notice: None,
-                })
+                    if deleted { 1 } else { 0 },
+                    "delete",
+                ))
             }
         }
     }
@@ -4336,19 +4245,18 @@ impl RedDBRuntime {
     }
 
     fn check_kv_invalidate_policy(&self, collection: &str) -> RedDBResult<()> {
-        let auth_store = match self.inner.auth_store.read().clone() {
-            Some(store) => store,
-            None => return Ok(()),
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return Ok(());
         };
         let (username, role) = match crate::runtime::impl_core::current_auth_identity() {
             Some(identity) => identity,
             None => return Ok(()),
         };
-        if role < crate::auth::Role::Write {
-            return Err(RedDBError::Query(format!(
-                "principal=`{username}` role=`{role:?}` cannot invalidate KV tags"
-            )));
-        }
+        crate::bail_if!(
+            role < crate::auth::Role::Write,
+            Query,
+            "principal=`{username}` role=`{role:?}` cannot invalidate KV tags"
+        );
         if !auth_store.iam_authorization_enabled() {
             return Ok(());
         }
@@ -4370,9 +4278,7 @@ impl RedDBRuntime {
         ) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "principal=`{username}` action=`kv:invalidate` resource=`kv:{collection}` denied by IAM policy"
-            )))
+            Err(crate::err!(Query, "principal=`{username}` action=`kv:invalidate` resource=`kv:{collection}` denied by IAM policy"))
         }
     }
 }
@@ -4659,10 +4565,10 @@ fn vault_tags_value(metadata: &Metadata) -> Value {
 
 fn decode_vault_key(hex_key: &str) -> RedDBResult<[u8; 32]> {
     let bytes = hex::decode(hex_key)
-        .map_err(|_| RedDBError::Query("vault sealed_unavailable: bad key material".into()))?;
-    let key: [u8; 32] = bytes.try_into().map_err(|_| {
-        RedDBError::Query("vault sealed_unavailable: bad key material length".into())
-    })?;
+        .map_err(|_| RedDBError::query("vault sealed_unavailable: bad key material"))?;
+    let key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| RedDBError::query("vault sealed_unavailable: bad key material length"))?;
     Ok(key)
 }
 
@@ -4852,7 +4758,7 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]
@@ -5515,9 +5421,7 @@ mod tests {
         let miss = r.exec("INVALIDATE TAGS [org:99] FROM sessions");
         assert_eq!(miss.affected_rows, 0);
         assert!(matches!(
-            r.exec("KV GET sessions.blob")
-                .result
-                .records[0]
+            r.rows("KV GET sessions.blob")[0]
                 .get("value"),
             Some(reddb_types::Value::Text(value)) if &**value == "payload"
         ));
@@ -5525,7 +5429,7 @@ mod tests {
         let hit = r.exec("INVALIDATE TAGS [user:42] FROM sessions");
         assert_eq!(hit.affected_rows, 1);
         assert!(matches!(
-            r.exec("KV GET sessions.blob").result.records[0].get("value"),
+            r.rows("KV GET sessions.blob")[0].get("value"),
             Some(reddb_types::Value::Null)
         ));
     }
@@ -6632,7 +6536,7 @@ mod tests {
     fn b67_kv_expire_1s_anchors_exact_ms_and_never_expires_early() {
         use super::current_unix_ms_u64;
 
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE KV exact_ttl");
 
@@ -6669,11 +6573,8 @@ mod tests {
             runtime.get_kv("exact_ttl", "k1").expect("").map(|(v, _)| v),
             Some(Value::text("live_val"))
         );
-        assert_eq!(runtime.exec("KV LIST exact_ttl").result.records.len(), 1);
-        let sql_rows = runtime
-            .exec("SELECT key, value FROM exact_ttl")
-            .result
-            .records;
+        assert_eq!(runtime.rows("KV LIST exact_ttl").len(), 1);
+        let sql_rows = runtime.rows("SELECT key, value FROM exact_ttl");
         assert_eq!(sql_rows.len(), 1);
         assert_eq!(sql_rows[0].get("key"), Some(&Value::text("k1")));
     }
@@ -6715,21 +6616,15 @@ mod tests {
                 Some(Value::text("keep"))
             );
 
-            let list_all = rt.exec("KV LIST bench_kv PREFIX ttl_").result.records;
+            let list_all = rt.rows("KV LIST bench_kv PREFIX ttl_");
             assert_eq!(list_all.len(), 1);
             assert_eq!(list_all[0].get("key"), Some(&Value::text("ttl_z")));
 
-            let list_limit1 = rt
-                .exec("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
-                .result
-                .records;
+            let list_limit1 = rt.rows("KV LIST bench_kv PREFIX ttl_ LIMIT 1");
             assert_eq!(list_limit1.len(), 1);
             assert_eq!(list_limit1[0].get("key"), Some(&Value::text("ttl_z")));
 
-            let list_json = rt
-                .exec("KV LIST bench_kv PREFIX ttl_ AS JSON")
-                .result
-                .records;
+            let list_json = rt.rows("KV LIST bench_kv PREFIX ttl_ AS JSON");
             assert_eq!(list_json.len(), 1);
             let json_val = list_json[0]
                 .get("json")
@@ -6740,10 +6635,7 @@ mod tests {
             assert_eq!(obj.len(), 1);
             assert_eq!(obj.get("z").and_then(|v| v.as_str()), Some("keep"));
 
-            let sql_rows = rt
-                .exec("SELECT key, value FROM bench_kv ORDER BY key")
-                .result
-                .records;
+            let sql_rows = rt.rows("SELECT key, value FROM bench_kv ORDER BY key");
             assert_eq!(sql_rows.len(), 1);
             assert_eq!(sql_rows[0].get("key"), Some(&Value::text("ttl_z")));
             assert_eq!(sql_rows[0].get("value"), Some(&Value::text("keep")));
@@ -6772,10 +6664,7 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("reborn"))
         );
-        let list_after_reborn = runtime
-            .exec("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
-            .result
-            .records;
+        let list_after_reborn = runtime.rows("KV LIST bench_kv PREFIX ttl_ LIMIT 1");
         assert_eq!(list_after_reborn.len(), 1);
         assert_eq!(
             list_after_reborn[0].get("key"),
@@ -6791,7 +6680,7 @@ mod tests {
     fn b67_kv_legacy_relative_ttl_and_explicit_renewal_preserved() {
         use super::{kv_stored_ttl_ms, Metadata, MetadataValue};
 
-        let mut runtime = RedDBRuntime::in_memory().expect("");
+        let mut runtime = RedDBRuntime::mem();
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE KV renew_kv");
         runtime.exec("KV PUT renew_kv.ctr = 1 EXPIRE 2s");
@@ -6829,10 +6718,7 @@ mod tests {
             .set_metadata("renew_kv", legacy_id, legacy_meta)
             .expect("");
         assert_eq!(runtime.get_kv("renew_kv", "legacy").expect(""), None);
-        let listed = runtime
-            .exec("KV LIST renew_kv PREFIX legacy")
-            .result
-            .records;
+        let listed = runtime.rows("KV LIST renew_kv PREFIX legacy");
         assert!(listed.is_empty());
     }
 
@@ -6913,13 +6799,7 @@ mod tests {
             rt.exec("INSERT INTO tx_control (id) VALUES (101)");
             rt.exec("KV PUT scratch.new_key = 'temp' TAGS ['temp_tag']");
             rt.exec("KV PUT scratch.old_key = 'changed' EXPIRE 3600 s TAGS ['mut_tag']");
-            assert_eq!(
-                rt.exec("SELECT id FROM tx_control WHERE id = 101")
-                    .result
-                    .records
-                    .len(),
-                1
-            );
+            assert_eq!(rt.rows("SELECT id FROM tx_control WHERE id = 101").len(), 1);
             assert_eq!(
                 b83_kv_get_value(&rt, "scratch", "new_key"),
                 Value::text("temp")
@@ -6936,13 +6816,7 @@ mod tests {
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_in_tx);
 
             rt.exec("ROLLBACK");
-            assert_eq!(
-                rt.exec("SELECT id FROM tx_control WHERE id = 101")
-                    .result
-                    .records
-                    .len(),
-                0
-            );
+            assert_eq!(rt.rows("SELECT id FROM tx_control WHERE id = 101").len(), 0);
             assert_eq!(b83_kv_get_value(&rt, "scratch", "new_key"), Value::Null);
             assert_eq!(
                 b83_kv_get_value(&rt, "scratch", "old_key"),
@@ -6965,9 +6839,7 @@ mod tests {
         let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened
-                .exec("SELECT id FROM tx_control WHERE id = 101")
-                .result
-                .records
+                .rows("SELECT id FROM tx_control WHERE id = 101")
                 .len(),
             0
         );
@@ -7212,9 +7084,7 @@ mod tests {
         let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened
-                .exec("SELECT id FROM tx_control WHERE id = 101")
-                .result
-                .records
+                .rows("SELECT id FROM tx_control WHERE id = 101")
                 .len(),
             1
         );
@@ -7237,7 +7107,7 @@ mod tests {
     fn b83_concurrent_reader_isolation_during_uncommitted_kv_txn() {
         use std::sync::{Arc, Barrier};
 
-        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = Arc::new(RedDBRuntime::mem());
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE KV scratch");
         rt.exec("KV PUT scratch.old_key = 'before'");

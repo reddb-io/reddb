@@ -62,11 +62,10 @@ impl D1Backend {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let code = output.status.code().unwrap_or(-1);
 
-            if code == 22 {
-                return Err(BackendError::Auth(format!(
-                    "d1 HTTP error (exit {code}): {stderr}"
-                )));
-            }
+            crate::bail_if!(
+                code == 22,
+                BackendError::Auth(format!("d1 HTTP error (exit {code}): {stderr}"))
+            );
 
             return Err(BackendError::Transport(format!(
                 "d1 query failed (exit {code}): {stderr}"
@@ -100,23 +99,17 @@ impl D1Backend {
 
     fn extract_first_value(response: &str, field: &str) -> Result<Option<String>, BackendError> {
         let results_key = "\"results\"";
-        let results_start = match response.find(results_key) {
-            Some(pos) => pos,
-            None => {
-                return Err(BackendError::Internal(
-                    "d1 response missing \"results\" field".into(),
-                ))
-            }
+        let Some(results_start) = response.find(results_key) else {
+            return Err(BackendError::Internal(
+                "d1 response missing \"results\" field".into(),
+            ));
         };
 
         let after_results = &response[results_start + results_key.len()..];
-        let arr_start = match after_results.find('[') {
-            Some(pos) => pos,
-            None => {
-                return Err(BackendError::Internal(
-                    "d1 response: malformed results array".into(),
-                ))
-            }
+        let Some(arr_start) = after_results.find('[') else {
+            return Err(BackendError::Internal(
+                "d1 response: malformed results array".into(),
+            ));
         };
 
         let arr_content = &after_results[arr_start + 1..].trim_start();
@@ -124,9 +117,8 @@ impl D1Backend {
             return Ok(None);
         }
         let field_key = format!("\"{}\"", field);
-        let field_start = match arr_content.find(&field_key) {
-            Some(pos) => pos,
-            None => return Ok(None),
+        let Some(field_start) = arr_content.find(&field_key) else {
+            return Ok(None);
         };
 
         let after_field = &arr_content[field_start + field_key.len()..];

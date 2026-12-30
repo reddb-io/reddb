@@ -36,18 +36,10 @@ pub(crate) fn secret_sql_value_to_string(value: &Value) -> RedDBResult<String> {
         Value::UnsignedInteger(n) => Ok(n.to_string()),
         Value::Float(n) => Ok(n.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
-        Value::Null => Err(RedDBError::Query(
-            "SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes"
-                .to_string(),
-        )),
-        Value::Password(_) | Value::Secret(_) => Err(RedDBError::Query(
-            "SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns"
-                .to_string(),
-        )),
-        _ => Err(RedDBError::Query(format!(
-            "SET SECRET does not support value type {:?} yet",
-            value.data_type()
-        ))),
+        Value::Null => Err(RedDBError::query("SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes")),
+        Value::Password(_) | Value::Secret(_) => Err(RedDBError::query("SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns")),
+        _ => Err(crate::err!(Query, "SET SECRET does not support value type {:?} yet",
+            value.data_type())),
     }
 }
 
@@ -58,20 +50,15 @@ pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serd
             value => test(value),
         }
     }
-    if any(value, |v| {
-        matches!(v, Value::Password(_) | Value::Secret(_))
-    }) {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        any(value, |v| {
+            matches!(v, Value::Password(_) | Value::Secret(_))
+        }),
+        RedDBError::query(
             "SET CONFIG can't store PASSWORD() or SECRET(); use SET SECRET for a secret"
-                .to_string(),
-        ));
-    }
-    if any(value, |v| matches!(v, Value::Json(_) | Value::Blob(_))) {
-        return Err(RedDBError::Query(
-            "SET CONFIG can't store an object or binary data; set each key on its own, or write the object as text in quotes"
-                .to_string(),
-        ));
-    }
+        )
+    );
+    crate::bail_if!(any(value, |v| matches!(v, Value::Json(_) | Value::Blob(_))), RedDBError::query("SET CONFIG can't store an object or binary data; set each key on its own, or write the object as text in quotes"));
     Ok(match value {
         Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
         Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
@@ -87,7 +74,7 @@ mod tests {
 
     #[test]
     fn set_config_refuses_values_that_it_would_lose() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG app.token = 'first'");
         for value in [
             "SECRET('five')",
@@ -179,9 +166,7 @@ mod tests {
         .expect("");
         let shown = |runtime: &RedDBRuntime| -> Vec<Value> {
             runtime
-                .exec("SHOW CONFIG probe.string")
-                .result
-                .records
+                .rows("SHOW CONFIG probe.string")
                 .iter()
                 .filter_map(|record| record.get("value").cloned())
                 .collect()
@@ -234,7 +219,7 @@ mod tests {
 
     #[test]
     fn fresh_boot_never_persists_a_redundant_red_config_prefix() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let manager = runtime.db().store().get_collection("red.config").expect("");
         let mut invalid = Vec::new();
         manager.for_each_entity(|entity| {
@@ -252,7 +237,7 @@ mod tests {
 
     #[test]
     fn sql_config_surfaces_reject_redundant_red_prefixes() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for query in ["SET CONFIG red.auth.enabled = true", "SHOW CONFIG red.auth"] {
             let error = match runtime.execute_query(query) {
                 Ok(_) => panic!("{query}"),
@@ -341,21 +326,22 @@ impl RedDBRuntime {
         value: Option<String>,
     ) -> RedDBResult<()> {
         self.reject_vault_transaction()?;
-        if super::execution_context::current_tenant().is_some() {
-            return Err(RedDBError::Query(
-                "system provider credentials are platform-scoped".into(),
-            ));
-        }
-        let auth =
-            self.inner.auth_store.read().clone().ok_or_else(|| {
-                RedDBError::Query("secret storage requires an enabled vault".into())
-            })?;
+        crate::bail_if!(
+            super::execution_context::current_tenant().is_some(),
+            RedDBError::query("system provider credentials are platform-scoped")
+        );
+        let auth = self
+            .inner
+            .auth_store
+            .read()
+            .clone()
+            .ok_or_else(|| RedDBError::query("secret storage requires an enabled vault"))?;
         self.check_secret_write_privilege(&auth, key)?;
         match value {
             Some(value) => auth.vault_kv_try_set(key.into(), value),
             None => auth.vault_kv_try_delete(key).map(|_| ()),
         }
-        .map_err(|err| RedDBError::Query(err.to_string()))?;
+        .map_err(RedDBError::query)?;
         self.invalidate_result_cache();
         Ok(())
     }
@@ -370,11 +356,11 @@ impl RedDBRuntime {
 
     pub fn vault_kv_try_set(&self, key: String, value: String) -> RedDBResult<()> {
         let store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("secret storage requires an enabled, unsealed vault".into())
+            RedDBError::query("secret storage requires an enabled, unsealed vault")
         })?;
         store
             .vault_kv_try_set(key, value)
-            .map_err(|err| RedDBError::Query(err.to_string()))
+            .map_err(RedDBError::query)
     }
 
     pub(crate) fn secret_aes_key(&self) -> Option<[u8; 32]> {

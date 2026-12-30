@@ -108,7 +108,7 @@ mod tests {
     }
 
     fn hours() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         run(
             &runtime,
             "CREATE HYPERTABLE t TIME_COLUMN ts CHUNK_INTERVAL '1h'",

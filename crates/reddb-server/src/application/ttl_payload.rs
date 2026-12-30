@@ -27,11 +27,10 @@ pub(crate) fn parse_collection_default_ttl_ms(payload: &JsonValue) -> RedDBResul
     let ttl = payload.get("ttl");
     let ttl_ms = payload.get("ttl_ms");
 
-    if ttl.is_some() && ttl_ms.is_some() {
-        return Err(RedDBError::Query(
-            "collection TTL accepts either 'ttl' or 'ttl_ms', not both".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        ttl.is_some() && ttl_ms.is_some(),
+        RedDBError::query("collection TTL accepts either 'ttl' or 'ttl_ms', not both")
+    );
 
     if let Some(value) = ttl {
         return parse_duration_field_ms("ttl", value, 1_000).map(Some);
@@ -99,28 +98,26 @@ pub(crate) fn parse_lifetime_orders(
         let kind = ttl_field_kind(field);
         match kind {
             TtlFieldKind::Duration if seen_duration => {
-                return Err(RedDBError::Query(
-                    "TTL duration cannot be defined multiple times in the same payload".to_string(),
+                return Err(RedDBError::query(
+                    "TTL duration cannot be defined multiple times in the same payload",
                 ))
             }
             TtlFieldKind::ExpiresAt if seen_expires_at => {
-                return Err(RedDBError::Query(
-                    "TTL expiration cannot be defined multiple times in the same payload"
-                        .to_string(),
+                return Err(RedDBError::query(
+                    "TTL expiration cannot be defined multiple times in the same payload",
                 ))
             }
             TtlFieldKind::Duration => seen_duration = true,
             TtlFieldKind::ExpiresAt => seen_expires_at = true,
         }
 
-        if metadata
-            .map(|metadata| metadata_contains_conflicting_ttl(metadata, kind))
-            .unwrap_or(false)
-        {
-            return Err(RedDBError::Query(format!(
-                "ttl field '{field}' cannot be defined both at the top level and inside metadata"
-            )));
-        }
+        crate::bail_if!(
+            metadata
+                .map(|metadata| metadata_contains_conflicting_ttl(metadata, kind))
+                .unwrap_or(false),
+            Query,
+            "ttl field '{field}' cannot be defined both at the top level and inside metadata"
+        );
 
         out.push(parse_ttl_metadata_entry(field, value)?);
     }
@@ -181,9 +178,10 @@ fn rewrite_ttl_patch_operation(
         PatchEntityOperationType::Set | PatchEntityOperationType::Replace
     ) {
         let value = operation.value.as_ref().ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "patch operation for ttl field '{field}' requires a value"
-            ))
+            )
         })?;
         operation.value = Some(parse_ttl_json_value(field, value)?);
     }
@@ -237,22 +235,20 @@ fn parse_duration_field_ms(
         }
         JsonValue::Number(value) => parse_duration_number_ms(field, *value, default_unit_ms),
         JsonValue::String(value) => parse_duration_text_ms(field, value, default_unit_ms),
-        JsonValue::Null => Err(RedDBError::Query(format!(
+        JsonValue::Null => Err(crate::err!(
+            Query,
             "field '{field}' cannot be null in this context"
-        ))),
-        _ => Err(RedDBError::Query(format!(
+        )),
+        _ => Err(crate::err!(
+            Query,
             "field '{field}' expects a numeric value or duration string"
-        ))),
+        )),
     }
 }
 
 fn parse_duration_text_ms(field: &str, value: &str, default_unit_ms: u64) -> RedDBResult<u64> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be empty"
-        )));
-    }
+    crate::bail_if!(trimmed.is_empty(), Query, "field '{field}' cannot be empty");
 
     let split_at = trimmed
         .find(|ch: char| ch.is_ascii_alphabetic())
@@ -262,9 +258,10 @@ fn parse_duration_text_ms(field: &str, value: &str, default_unit_ms: u64) -> Red
     let unit_part = unit_part.trim();
 
     let numeric = number_part.parse::<f64>().map_err(|_| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "field '{field}' expects a numeric value or duration string"
-        ))
+        )
     })?;
     let multiplier_ms = if unit_part.is_empty() {
         default_unit_ms as f64
@@ -280,28 +277,24 @@ fn parse_duration_number_ms(field: &str, value: f64, default_unit_ms: u64) -> Re
 }
 
 fn resolve_duration_ms(field: &str, value: f64, multiplier_ms: f64) -> RedDBResult<u64> {
-    if !value.is_finite() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a finite number"
-        )));
-    }
-    if value < 0.0 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be non-negative"
-        )));
-    }
+    crate::bail_if!(
+        !value.is_finite(),
+        Query,
+        "field '{field}' must be a finite number"
+    );
+    crate::bail_if!(value < 0.0, Query, "field '{field}' must be non-negative");
 
     let ttl_ms = value * multiplier_ms;
-    if ttl_ms > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' value is too large"
-        )));
-    }
-    if ttl_ms.fract().abs() >= f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must resolve to a whole number of milliseconds"
-        )));
-    }
+    crate::bail_if!(
+        ttl_ms > u64::MAX as f64,
+        Query,
+        "field '{field}' value is too large"
+    );
+    crate::bail_if!(
+        ttl_ms.fract().abs() >= f64::EPSILON,
+        Query,
+        "field '{field}' must resolve to a whole number of milliseconds"
+    );
 
     Ok(ttl_ms as u64)
 }
@@ -312,42 +305,41 @@ fn parse_epoch_ms(field: &str, value: &JsonValue) -> RedDBResult<u64> {
         JsonValue::Number(value) => parse_epoch_ms_number(field, *value),
         JsonValue::String(value) => {
             let numeric = value.trim().parse::<f64>().map_err(|_| {
-                RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "field '{field}' expects an epoch timestamp in milliseconds"
-                ))
+                )
             })?;
             parse_epoch_ms_number(field, numeric)
         }
-        JsonValue::Null => Err(RedDBError::Query(format!(
+        JsonValue::Null => Err(crate::err!(
+            Query,
             "field '{field}' cannot be null in this context"
-        ))),
-        _ => Err(RedDBError::Query(format!(
+        )),
+        _ => Err(crate::err!(
+            Query,
             "field '{field}' expects an epoch timestamp in milliseconds"
-        ))),
+        )),
     }
 }
 
 fn parse_epoch_ms_number(field: &str, value: f64) -> RedDBResult<u64> {
-    if !value.is_finite() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a finite number"
-        )));
-    }
-    if value.fract().abs() >= f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value < 0.0 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be non-negative"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' value is too large"
-        )));
-    }
+    crate::bail_if!(
+        !value.is_finite(),
+        Query,
+        "field '{field}' must be a finite number"
+    );
+    crate::bail_if!(
+        value.fract().abs() >= f64::EPSILON,
+        Query,
+        "field '{field}' must be an integer"
+    );
+    crate::bail_if!(value < 0.0, Query, "field '{field}' must be non-negative");
+    crate::bail_if!(
+        value > u64::MAX as f64,
+        Query,
+        "field '{field}' value is too large"
+    );
     Ok(value as u64)
 }
 
@@ -358,9 +350,7 @@ fn ttl_unit_multiplier_ms(field: &str, unit: &str) -> RedDBResult<f64> {
         "m" | "min" | "mins" | "minute" | "minutes" => Ok(60_000.0),
         "h" | "hr" | "hrs" | "hour" | "hours" => Ok(3_600_000.0),
         "d" | "day" | "days" => Ok(86_400_000.0),
-        other => Err(RedDBError::Query(format!(
-            "field '{field}' uses unsupported TTL unit '{other}'; supported units: ms, s, m, h, d (e.g. \"30m\")"
-        ))),
+        other => Err(crate::err!(Query, "field '{field}' uses unsupported TTL unit '{other}'; supported units: ms, s, m, h, d (e.g. \"30m\")")),
     }
 }
 

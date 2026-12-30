@@ -238,13 +238,10 @@ impl<'a> Parser<'a> {
                 || sql_operator.is_some()
             {
                 infix_chain += 1;
-                if infix_chain > max_infix_chain {
-                    return Err(ParseError::token_limit(
-                        "max_tokens",
-                        self.max_tokens,
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    infix_chain > max_infix_chain,
+                    ParseError::token_limit("max_tokens", self.max_tokens, self.position(),)
+                );
                 let start = self.span_start_of(&left);
                 self.advance()?;
                 left = if is_cast {
@@ -275,12 +272,10 @@ impl<'a> Parser<'a> {
                         };
                         let tail_start = self.position();
                         let tail = self.parse_field_ref_tail()?;
-                        if tail.contains(['[', ']']) {
-                            return Err(ParseError::new(
+                        crate::bail_if!(tail.contains(['[', ']']), ParseError::new(
                                 "literal brackets in indexed document field names are not supported",
                                 tail_start,
                             ));
-                        }
                         Expr::Column {
                             field: FieldRef::TableColumn {
                                 table,
@@ -297,12 +292,10 @@ impl<'a> Parser<'a> {
                     }
                 } else if is_time_zone {
                     self.advance()?;
-                    if !self.consume_ident_ci("ZONE")? {
-                        return Err(ParseError::new(
-                            "expected ZONE after AT TIME",
-                            self.position(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        !self.consume_ident_ci("ZONE")?,
+                        ParseError::new("expected ZONE after AT TIME", self.position(),)
+                    );
                     let name = if sql_local_timestamp_result(&left)
                         || matches!(
                             left,
@@ -324,12 +317,10 @@ impl<'a> Parser<'a> {
                     }
                 } else if is_collation {
                     let name = self.parse_collation_name()?;
-                    if name != "C" {
-                        return Err(ParseError::new(
-                            format!("unsupported collation {name:?}"),
-                            self.position(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        name != "C",
+                        ParseError::new(format!("unsupported collation {name:?}"), self.position(),)
+                    );
                     Expr::FunctionCall {
                         name: "__COLLATE_C".into(),
                         args: vec![left],
@@ -364,13 +355,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             infix_chain += 1;
-            if infix_chain > max_infix_chain {
-                return Err(ParseError::token_limit(
-                    "max_tokens",
-                    self.max_tokens,
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                infix_chain > max_infix_chain,
+                ParseError::token_limit("max_tokens", self.max_tokens, self.position(),)
+            );
             if op.is_distinctness_comparison() {
                 left = self.parse_is_predicate(left)?;
                 continue;
@@ -547,18 +535,20 @@ impl<'a> Parser<'a> {
 
         if self.consume(&Token::Dollar)? {
             if let Token::Integer(n) = *self.peek() {
-                if n < 1 {
-                    return Err(ParseError::new(
+                crate::bail_if!(
+                    n < 1,
+                    ParseError::new(
                         "placeholder index must be >= 1".to_string(),
                         self.position(),
-                    ));
-                }
-                if self.placeholder_mode == PlaceholderMode::Question {
-                    return Err(ParseError::new(
+                    )
+                );
+                crate::bail_if!(
+                    self.placeholder_mode == PlaceholderMode::Question,
+                    ParseError::new(
                         "cannot mix `?` and `$N` placeholders in one statement".to_string(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 self.placeholder_mode = PlaceholderMode::Dollar;
                 self.advance()?;
                 return Ok(Expr::Parameter {
@@ -723,13 +713,13 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
-        if function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER)
-            || function_name
-                .to_ascii_uppercase()
-                .starts_with("__ARRAY_AGG_")
-        {
-            return Err(ParseError::new("invalid SQL function name", start));
-        }
+        crate::bail_if!(
+            function_name.eq_ignore_ascii_case(crate::sql_lowering::AGGREGATE_FILTER)
+                || function_name
+                    .to_ascii_uppercase()
+                    .starts_with("__ARRAY_AGG_"),
+            ParseError::new("invalid SQL function name", start)
+        );
         let mut call = self.parse_function_call_expr_with_name_inner(start, function_name)?;
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FILTER")) {
             let Expr::FunctionCall { name, args, span } = &mut call else {
@@ -738,31 +728,27 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             };
-            if !super::table::is_aggregate_function(&name.to_ascii_uppercase()) {
-                return Err(ParseError::new(
-                    "FILTER requires an aggregate function",
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !super::table::is_aggregate_function(&name.to_ascii_uppercase()),
+                ParseError::new("FILTER requires an aggregate function", self.position(),)
+            );
             let filter_start = self.position();
             self.advance()?;
             self.expect(Token::LParen)?;
             self.expect(Token::Where)?;
             let predicate = self.parse_expr_prec(0)?;
             self.expect(Token::RParen)?;
-            if super::table::contains_nested_aggregate(&predicate) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                super::table::contains_nested_aggregate(&predicate),
+                ParseError::new(
                     "aggregate functions are not allowed in FILTER",
                     filter_start,
-                ));
-            }
-            if matches!(&predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_)))
-            {
-                return Err(ParseError::new(
-                    "FILTER requires a boolean expression",
-                    filter_start,
-                ));
-            }
+                )
+            );
+            crate::bail_if!(
+                matches!(&predicate, Expr::Literal { value, .. } if !matches!(value, Value::Boolean(_) | Value::Null | Value::Secret(_))),
+                ParseError::new("FILTER requires a boolean expression", filter_start,)
+            );
             if self.check(&Token::Over) {
                 return Err(ParseError::new(
                     "FILTER on window functions is not supported",
@@ -777,21 +763,19 @@ impl<'a> Parser<'a> {
             });
         }
         if matches!(self.peek(), Token::Over) {
-            if matches!(&call, Expr::FunctionCall { name, args, .. }
-                if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1)
-            {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                matches!(&call, Expr::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1),
+                ParseError::new(
                     "aggregate DISTINCT and ORDER BY are not supported with OVER",
                     self.position(),
-                ));
-            }
+                )
+            );
             return self.lift_to_window_call(start, call);
         }
         if let Expr::FunctionCall { name, args, .. } = &call {
             if let Some(refusal) = crate::known_functions::refusal(name, args.len()) {
-                if !self.stored {
-                    return Err(ParseError::function_call(refusal, start));
-                }
+                crate::bail_if!(!self.stored, ParseError::function_call(refusal, start));
                 self.refused_call.get_or_insert(refusal);
             }
         }
@@ -923,15 +907,15 @@ impl<'a> Parser<'a> {
                         field: order.field,
                         span: Span::synthetic(),
                     });
-                    if distinct
-                        && crate::sql_lowering::render_expr_label(&key)
-                            != crate::sql_lowering::render_expr_label(&args[0])
-                    {
-                        return Err(ParseError::new(
+                    crate::bail_if!(
+                        distinct
+                            && crate::sql_lowering::render_expr_label(&key)
+                                != crate::sql_lowering::render_expr_label(&args[0]),
+                        ParseError::new(
                             "ORDER BY expressions must appear in the DISTINCT aggregate arguments",
                             self.position(),
-                        ));
-                    }
+                        )
+                    );
                     args.push(Expr::FunctionCall {
                         name: crate::sql_lowering::array_agg_order_marker(
                             order.ascending,
@@ -971,7 +955,7 @@ impl<'a> Parser<'a> {
                 args: vec![Expr::Column {
                     field: FieldRef::TableColumn {
                         table: String::new(),
-                        column: "*".to_string(),
+                        column: "*".into(),
                     },
                     span: Span::synthetic(),
                 }],
@@ -1009,14 +993,14 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
         let end = self.position();
-        if reddb_types::conditional::ConditionalFunction::from_name(&function_name)
-            .is_some_and(|function| !function.accepts_arity(args.len()))
-        {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            reddb_types::conditional::ConditionalFunction::from_name(&function_name)
+                .is_some_and(|function| !function.accepts_arity(args.len())),
+            ParseError::new(
                 format!("invalid number of arguments to {function_name}"),
                 end,
-            ));
-        }
+            )
+        );
         Ok(Expr::FunctionCall {
             name: function_name,
             args,
@@ -1228,8 +1212,9 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        if !is_window_eligible_function(&name) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !is_window_eligible_function(&name),
+            ParseError::new(
                 format!(
                     "function `{}` cannot be used with an OVER clause; \
                      expected a window function (LAG, LEAD, ROW_NUMBER, \
@@ -1237,8 +1222,8 @@ impl<'a> Parser<'a> {
                     name.to_uppercase()
                 ),
                 self.position(),
-            ));
-        }
+            )
+        );
         let window = self.parse_over_clause()?;
         let end = self.position();
         Ok(Expr::WindowFunctionCall {
@@ -1395,32 +1380,35 @@ impl<'a> Parser<'a> {
                     }
                 }
             };
-            if !self.consume_ident_ci("THEN")? {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !self.consume_ident_ci("THEN")?,
+                ParseError::new(
                     "expected THEN after CASE WHEN condition".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             let then_val = self.parse_expr_prec(0)?;
             branches.push((cond, then_val));
         }
-        if branches.is_empty() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            branches.is_empty(),
+            ParseError::new(
                 "CASE must have at least one WHEN branch".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let else_ = if self.consume_ident_ci("ELSE")? {
             Some(Box::new(self.parse_expr_prec(0)?))
         } else {
             None
         };
-        if !self.consume_ident_ci("END")? {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.consume_ident_ci("END")?,
+            ParseError::new(
                 "expected END to close CASE expression".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let end = self.position();
         Ok(Expr::Case {
             branches,
@@ -1533,12 +1521,13 @@ impl<'a> Parser<'a> {
 
         if matches!(self.peek(), Token::Not) {
             self.advance()?;
-            if !matches!(self.peek(), Token::Between | Token::In) {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                !matches!(self.peek(), Token::Between | Token::In),
+                ParseError::new(
                     "expected BETWEEN or IN after postfix NOT".to_string(),
                     self.position(),
-                ));
-            }
+                )
+            );
             return self.parse_between_or_in_postfix(left, start, true);
         }
 
@@ -1696,12 +1685,13 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        if negated {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            negated,
+            ParseError::new(
                 "internal: NOT consumed without BETWEEN/IN follow".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok((left, false))
     }
 

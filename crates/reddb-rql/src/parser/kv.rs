@@ -13,13 +13,10 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(ParseError::expected(
-                vec!["VAULT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("VAULT")?,
+            ParseError::expected(vec!["VAULT"], self.peek(), self.position(),)
+        );
         self.parse_keyed_command_body(CollectionModel::VAULT)
     }
 
@@ -45,13 +42,14 @@ impl<'a> Parser<'a> {
                 if name.eq_ignore_ascii_case("REVEAL") || name.eq_ignore_ascii_case("UNSEAL") =>
             {
                 self.advance()?;
-                if model != CollectionModel::VAULT {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    model != CollectionModel::VAULT,
+                    ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let (collection, key) = self.parse_kv_key(model)?;
                 let version = self.parse_optional_vault_version()?;
                 Ok(QueryExpr::KvCommand(KvCommand::Reveal {
@@ -62,48 +60,52 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("ROTATE") => {
                 self.advance()?;
-                if model != CollectionModel::VAULT {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    model != CollectionModel::VAULT,
+                    ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 self.parse_vault_rotate_body()
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HISTORY") => {
                 self.advance()?;
-                if model != CollectionModel::VAULT {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    model != CollectionModel::VAULT,
+                    ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let (collection, key) = self.parse_kv_key(model)?;
                 Ok(QueryExpr::KvCommand(KvCommand::History { collection, key }))
             }
             Token::Purge => {
                 self.advance()?;
-                if model != CollectionModel::VAULT {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    model != CollectionModel::VAULT,
+                    ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let (collection, key) = self.parse_kv_key(model)?;
                 Ok(QueryExpr::KvCommand(KvCommand::Purge { collection, key }))
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("PURGE") => {
                 self.advance()?;
-                if model != CollectionModel::VAULT {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    model != CollectionModel::VAULT,
+                    ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
                 let (collection, key) = self.parse_kv_key(model)?;
                 Ok(QueryExpr::KvCommand(KvCommand::Purge { collection, key }))
             }
@@ -179,13 +181,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_vault_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(ParseError::expected(
-                vec!["VAULT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("VAULT")?,
+            ParseError::expected(vec!["VAULT"], self.peek(), self.position(),)
+        );
         self.parse_keyed_list(CollectionModel::VAULT)
     }
 
@@ -195,31 +194,22 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_vault_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(ParseError::expected(
-                vec!["VAULT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("VAULT")?,
+            ParseError::expected(vec!["VAULT"], self.peek(), self.position(),)
+        );
         self.parse_kv_watch(CollectionModel::VAULT)
     }
 
     pub fn parse_unseal_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("REVEAL")? && !self.consume_ident_ci("UNSEAL")? {
-            return Err(ParseError::expected(
-                vec!["REVEAL"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(ParseError::expected(
-                vec!["VAULT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("REVEAL")? && !self.consume_ident_ci("UNSEAL")?,
+            ParseError::expected(vec!["REVEAL"], self.peek(), self.position(),)
+        );
+        crate::bail_if!(
+            !self.consume_ident_ci("VAULT")?,
+            ParseError::expected(vec!["VAULT"], self.peek(), self.position(),)
+        );
         let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
         let version = self.parse_optional_vault_version()?;
         Ok(QueryExpr::KvCommand(KvCommand::Reveal {
@@ -236,13 +226,10 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident_or_keyword()?.to_ascii_uppercase()
         };
-        if !self.consume_ident_ci("VAULT")? {
-            return Err(ParseError::expected(
-                vec!["VAULT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("VAULT")?,
+            ParseError::expected(vec!["VAULT"], self.peek(), self.position(),)
+        );
         match operation.as_str() {
             "ROTATE" => self.parse_vault_rotate_body(),
             "HISTORY" => {
@@ -295,13 +282,10 @@ impl<'a> Parser<'a> {
 
     fn parse_kv_put(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-        if !self.consume(&Token::Eq)? {
-            return Err(ParseError::expected(
-                vec!["="],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Eq)?,
+            ParseError::expected(vec!["="], self.peek(), self.position(),)
+        );
 
         let value = self.parse_value()?;
 
@@ -317,20 +301,14 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("TAGS")? {
                 tags = self.parse_kv_tag_list()?;
             } else if self.consume(&Token::If)? {
-                if !self.consume(&Token::Not)? && !self.consume_ident_ci("NOT")? {
-                    return Err(ParseError::expected(
-                        vec!["NOT"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume(&Token::Exists)? && !self.consume_ident_ci("EXISTS")? {
-                    return Err(ParseError::expected(
-                        vec!["EXISTS"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Not)? && !self.consume_ident_ci("NOT")?,
+                    ParseError::expected(vec!["NOT"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume(&Token::Exists)? && !self.consume_ident_ci("EXISTS")?,
+                    ParseError::expected(vec!["EXISTS"], self.peek(), self.position(),)
+                );
                 if_not_exists = true;
             } else {
                 break;
@@ -351,21 +329,15 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_kv_invalidate_tags_after_invalidate(
         &mut self,
     ) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("TAGS")? {
-            return Err(ParseError::expected(
-                vec!["TAGS"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("TAGS")?,
+            ParseError::expected(vec!["TAGS"], self.peek(), self.position(),)
+        );
         let tags = self.parse_kv_tag_list()?;
-        if !self.consume(&Token::From)? && !self.consume_ident_ci("FROM")? {
-            return Err(ParseError::expected(
-                vec!["FROM"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::From)? && !self.consume_ident_ci("FROM")?,
+            ParseError::expected(vec!["FROM"], self.peek(), self.position(),)
+        );
         let collection = self.parse_keyed_collection_name()?;
         Ok(QueryExpr::KvCommand(KvCommand::InvalidateTags {
             collection,
@@ -460,13 +432,10 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Offset)? || self.consume_ident_ci("OFFSET")? {
                 offset = self.parse_float()?.round().max(0.0) as usize;
             } else if self.consume(&Token::As)? || self.consume(&Token::Format)? {
-                if !self.consume(&Token::Json)? {
-                    return Err(ParseError::expected(
-                        vec!["JSON"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Json)?,
+                    ParseError::expected(vec!["JSON"], self.peek(), self.position(),)
+                );
                 as_json = true;
             } else {
                 break;
@@ -511,13 +480,10 @@ impl<'a> Parser<'a> {
         };
 
         let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
-            if !self.consume_ident_ci("LSN")? {
-                return Err(ParseError::expected(
-                    vec!["LSN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("LSN")?,
+                ParseError::expected(vec!["LSN"], self.peek(), self.position(),)
+            );
             Some(self.parse_float()?.round() as u64)
         } else {
             None
@@ -627,26 +593,20 @@ impl<'a> Parser<'a> {
 
     fn parse_kv_cas(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-        if !self.consume_ident_ci("EXPECT")? {
-            return Err(ParseError::expected(
-                vec!["EXPECT"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("EXPECT")?,
+            ParseError::expected(vec!["EXPECT"], self.peek(), self.position(),)
+        );
         let expected = if matches!(self.peek(), Token::Null) {
             self.advance()?;
             None
         } else {
             Some(self.parse_value()?)
         };
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(ParseError::expected(
-                vec!["SET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")?,
+            ParseError::expected(vec!["SET"], self.peek(), self.position(),)
+        );
         let new_value = self.parse_value()?;
         let mut ttl_ms: Option<u64> = None;
         if self.consume_ident_ci("EXPIRE")? {

@@ -11,7 +11,7 @@ const LOGICAL_LEN_50_GIB: u64 = 50 * 1024 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn allocated_bytes(path: &std::path::Path) -> u64 {
-    std::fs::metadata(path).expect("database metadata").blocks() * 512
+    std::fs::metadata(path).expect("").blocks() * 512
 }
 
 #[cfg(windows)]
@@ -25,7 +25,7 @@ fn allocated_bytes(path: &std::path::Path) -> u64 {
     let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
     assert!(
         low != INVALID_FILE_SIZE || unsafe { GetLastError() } == 0,
-        "cannot query allocated bytes: {}",
+        "{}",
         std::io::Error::last_os_error()
     );
     (u64::from(high) << 32) | u64::from(low)
@@ -52,12 +52,7 @@ fn make_sparse(file: &std::fs::File) {
             std::ptr::null_mut(),
         )
     };
-    assert_ne!(
-        success,
-        0,
-        "cannot create sparse fixture: {}",
-        std::io::Error::last_os_error()
-    );
+    assert_ne!(success, 0, "{}", std::io::Error::last_os_error());
 }
 
 #[cfg(target_os = "linux")]
@@ -79,12 +74,7 @@ fn process_read_bytes() -> u64 {
     };
     let mut counters = IO_COUNTERS::default();
     let success = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) };
-    assert_ne!(
-        success,
-        0,
-        "cannot read process I/O: {}",
-        std::io::Error::last_os_error()
-    );
+    assert_ne!(success, 0, "{}", std::io::Error::last_os_error());
     counters.ReadTransferCount
 }
 
@@ -95,13 +85,9 @@ fn options(path: &std::path::Path) -> RedDBOptions {
 }
 
 fn count_rows(runtime: &RedDBRuntime) -> String {
-    runtime
-        .execute_query("SELECT COUNT(*) AS n FROM startup_rows")
-        .expect("count persisted rows")
-        .result
-        .records[0]
+    runtime.rows("SELECT COUNT(*) AS n FROM startup_rows")[0]
         .get("n")
-        .expect("count column")
+        .expect("")
         .display_string()
 }
 
@@ -114,39 +100,37 @@ fn disk_resident_startup_io_is_independent_of_sparse_logical_size() {
 
 #[test]
 fn resident_paged_startup_io_is_independent_of_sparse_logical_size() {
-    let directory = tempfile::tempdir().expect("startup I/O fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("startup.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("paged profile");
+        .expect("");
     compare_sparse_startup(&path, options, "resident");
 }
 
 fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile: &str) {
-    let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-    seed.execute_query("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-        .expect("create startup table");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("");
+    seed.exec("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)");
     for id in 0..64 {
-        seed.execute_query_with_params(
+        seed.exec_params(
             "INSERT INTO startup_rows (id, payload) VALUES ($1, $2)",
             &[Value::Integer(id), Value::text("payload".repeat(512))],
-        )
-        .expect("insert startup row");
+        );
     }
-    seed.flush().expect("checkpoint startup fixture");
+    seed.flush().expect("");
     drop(seed);
-    let prepared = RedDBRuntime::with_options(options.clone()).expect("prepare cold reopen");
+    let prepared = RedDBRuntime::with_options(options.clone()).expect("");
     assert_eq!(count_rows(&prepared), "64");
-    prepared.flush().expect("publish prepared roots");
+    prepared.flush().expect("");
     drop(prepared);
     let compact_path = path.with_file_name("compact.rdb");
-    std::fs::copy(path, &compact_path).expect("copy prepared generation");
+    std::fs::copy(path, &compact_path).expect("");
     let mut compact_options = options.clone();
     compact_options.data_path = Some(compact_path.clone());
     measure_fresh_process(&compact_path, profile, "compact");
     let (small, small_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
-        let runtime = RedDBRuntime::with_options(compact_options).expect("open compact file");
+        let runtime = RedDBRuntime::with_options(compact_options).expect("");
         let ready = start.elapsed();
         assert_eq!(count_rows(&runtime), "64");
         eprintln!(
@@ -161,26 +145,24 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .expect("open sparse fixture");
+        .expect("");
     make_sparse(&file);
-    file.set_len(LOGICAL_LEN_50_GIB)
-        .expect("extend sparse logical length");
+    file.set_len(LOGICAL_LEN_50_GIB).expect("");
     drop(file);
-    let sparse_metadata = std::fs::metadata(&path).expect("sparse database metadata");
+    let sparse_metadata = std::fs::metadata(&path).expect("");
     let allocated_bytes_after = allocated_bytes(&path);
     assert_eq!(sparse_metadata.len(), LOGICAL_LEN_50_GIB);
     let allocation_margin = if cfg!(windows) { 64 * 1024 } else { 4096 };
     assert!(
         allocated_bytes_after <= allocated_bytes_before.saturating_add(allocation_margin),
-        "50 GiB logical fixture allocated {} additional bytes",
+        "{}",
         allocated_bytes_after.saturating_sub(allocated_bytes_before)
     );
     measure_fresh_process(path, profile, "sparse-50gib");
 
     let (large, large_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
-        let runtime =
-            RedDBRuntime::with_options(options.clone()).expect("open 50 GiB logical file");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         let ready = start.elapsed();
         assert_eq!(count_rows(&runtime), "64");
         eprintln!(
@@ -190,31 +172,19 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         runtime
     });
     eprintln!("startup sparse fixture: logical={} allocated_before={} allocated_after={} compact_read={} sparse_read={}", sparse_metadata.len(), allocated_bytes_before, allocated_bytes_after, small_read_bytes, large_read_bytes);
-    let read_byte_margin = 8_u64.saturating_mul(
-        u64::try_from(crate::storage::engine::PAGE_SIZE).expect("page size fits u64"),
-    );
-    assert!(
-        large_read_bytes <= small_read_bytes.saturating_add(read_byte_margin),
-        "startup and first-query data-file reads grew from {} to {} bytes",
-        small_read_bytes,
-        large_read_bytes
-    );
-    large
-        .execute_query("INSERT INTO startup_rows (id, payload) VALUES (100, 'tail-proof')")
-        .expect("write after sparse reopen");
-    large.flush().expect("checkpoint after sparse reopen");
+    let read_byte_margin =
+        8_u64.saturating_mul(u64::try_from(crate::storage::engine::PAGE_SIZE).expect(""));
+    assert!(large_read_bytes <= small_read_bytes.saturating_add(read_byte_margin));
+    large.exec("INSERT INTO startup_rows (id, payload) VALUES (100, 'tail-proof')");
+    large.flush().expect("");
     drop(large);
-    let reopened = RedDBRuntime::with_options(options).expect("reopen after sparse write");
+    let reopened = RedDBRuntime::with_options(options).expect("");
     assert_eq!(count_rows(&reopened), "65");
-    let row = reopened
-        .execute_query("SELECT payload FROM startup_rows WHERE id = 100")
-        .unwrap();
+    let row = reopened.exec("SELECT payload FROM startup_rows WHERE id = 100");
     assert!(
         matches!(row.result.records[0].get("payload"), Some(Value::Text(text)) if text.as_ref() == "tail-proof")
     );
-    let original = reopened
-        .execute_query("SELECT payload FROM startup_rows WHERE id = 0")
-        .unwrap();
+    let original = reopened.exec("SELECT payload FROM startup_rows WHERE id = 0");
     let expected = "payload".repeat(512);
     assert!(
         matches!(original.result.records[0].get("payload"), Some(Value::Text(text)) if text.as_ref() == expected.as_str())
@@ -231,17 +201,13 @@ fn measure_fresh_process(path: &std::path::Path, profile: &str, size: &str) {
         .env("REDDB_TEST_PAGED_STARTUP_PATH", path)
         .env("REDDB_TEST_PAGED_STARTUP_PROFILE", profile)
         .output()
-        .expect("run startup child");
+        .expect("");
     eprintln!(
         "fresh process profile={profile} size={size}\n{}{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(
-        result.status.success(),
-        "startup child failed: {}",
-        result.status
-    );
+    assert!(result.status.success());
 }
 
 #[test]

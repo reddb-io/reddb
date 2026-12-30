@@ -19,9 +19,7 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
     let select = format!("SELECT seq FROM events WHERE {predicate} ORDER BY seq");
     let selected = |runtime: &RedDBRuntime| -> Vec<Value> {
         runtime
-            .exec(&select)
-            .result
-            .records
+            .rows(&select)
             .iter()
             .map(|row| row.get("seq").expect("").clone())
             .collect()
@@ -118,9 +116,7 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
 }
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
-    rt.exec(query)
-        .result
-        .records
+    rt.rows(query)
         .iter()
         .filter_map(|record| match record.get("op") {
             Some(Value::Text(op)) => Some(op.to_string()),

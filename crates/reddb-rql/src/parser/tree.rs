@@ -175,13 +175,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_tree_required_max_children(&mut self) -> Result<usize, ParseError> {
-        if !(self.consume_ident_ci("MAX_CHILDREN")? || self.consume_ident_ci("MAXCHILDREN")?) {
-            return Err(ParseError::expected(
-                vec!["MAX_CHILDREN"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !(self.consume_ident_ci("MAX_CHILDREN")? || self.consume_ident_ci("MAXCHILDREN")?),
+            ParseError::expected(vec!["MAX_CHILDREN"], self.peek(), self.position(),)
+        );
         self.parse_tree_positive_usize()
     }
 
@@ -207,12 +204,10 @@ impl<'a> Parser<'a> {
 
     fn parse_tree_positive_usize(&mut self) -> Result<usize, ParseError> {
         let value = self.parse_integer()?;
-        if value <= 0 {
-            return Err(ParseError::new(
-                "expected a positive integer".to_string(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            value <= 0,
+            ParseError::new("expected a positive integer".to_string(), self.position(),)
+        );
         Ok(value as usize)
     }
 

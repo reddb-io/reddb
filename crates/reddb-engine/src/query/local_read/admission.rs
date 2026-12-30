@@ -17,7 +17,7 @@ pub(super) fn query(sql: &str) -> Result<TableQuery, LocalReadError> {
 }
 
 pub(crate) fn table(query: TableQuery) -> Result<TableQuery, LocalReadError> {
-    if query.select_items.is_empty()
+    crate::bail_if!(query.select_items.is_empty()
         || crate::query::runtime::is_universal_entity_source(&query.table)
         || query.table.starts_with('_')
         || query.table.starts_with("red.")
@@ -32,10 +32,7 @@ pub(crate) fn table(query: TableQuery) -> Result<TableQuery, LocalReadError> {
         || query.as_of.is_some()
         || query.sessionize.is_some()
         || query.distinct
-        || (query.filter.is_some() && query.where_expr.is_none())
-    {
-        return Err(Unsupported("local SELECT supports a named table, scalar projections, WHERE, ORDER BY and literal LIMIT/OFFSET"));
-    }
+        || (query.filter.is_some() && query.where_expr.is_none()), Unsupported("local SELECT supports a named table, scalar projections, WHERE, ORDER BY and literal LIMIT/OFFSET"));
     crate::query::planning::aggregation::validate_aggregate_planning_depth(&query)
         .map_err(|message| LocalReadError::Query(message.into()))?;
     Ok(query)
@@ -61,11 +58,10 @@ pub(crate) fn expressions(
         )
         .collect();
     for order in &query.order_by {
-        if matches!(order.expr, Some(Expr::Literal { .. })) {
-            return Err(Unsupported(
-                "ordinal or literal ORDER BY is not yet supported by local SELECT",
-            ));
-        }
+        crate::bail_if!(
+            matches!(order.expr, Some(Expr::Literal { .. })),
+            Unsupported("ordinal or literal ORDER BY is not yet supported by local SELECT",)
+        );
         if order.expr.is_none() {
             field(&order.field, query, columns)?;
         }
@@ -101,39 +97,38 @@ pub(crate) fn expressions(
                 pending.extend([target.as_ref(), low.as_ref(), high.as_ref()]);
             }
             Expr::FunctionCall { name, args, .. } => {
-                if !matches!(
-                    name.to_ascii_uppercase().as_str(),
-                    "UPPER"
-                        | "LOWER"
-                        | "LENGTH"
-                        | "CHAR_LENGTH"
-                        | "CHARACTER_LENGTH"
-                        | "OCTET_LENGTH"
-                        | "TRIM"
-                        | "LTRIM"
-                        | "RTRIM"
-                        | "CONCAT"
-                        | "COALESCE"
-                        | "ABS"
-                        | "CRON"
-                        | "CRON_NEXT"
-                        | "CRON_OVERLAPS"
-                        | "TEMPERATURE"
-                        | "TEMPERATURE_UNIT"
-                        | "TEMPERATURE_VALUE"
-                        | "JSON_PARSE"
-                        | "JSON_EXTRACT"
-                        | "JSON_EXTRACT_TEXT"
-                        | "CONTAINS"
-                ) || !FUNCTION_CATALOG.iter().any(|entry| {
-                    entry.name.eq_ignore_ascii_case(name)
-                        && (entry.variadic && !args.is_empty()
-                            || entry.arg_types.len() == args.len())
-                }) {
-                    return Err(Unsupported(
-                        "function is not supported by local table SELECT",
-                    ));
-                }
+                crate::bail_if!(
+                    !matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "UPPER"
+                            | "LOWER"
+                            | "LENGTH"
+                            | "CHAR_LENGTH"
+                            | "CHARACTER_LENGTH"
+                            | "OCTET_LENGTH"
+                            | "TRIM"
+                            | "LTRIM"
+                            | "RTRIM"
+                            | "CONCAT"
+                            | "COALESCE"
+                            | "ABS"
+                            | "CRON"
+                            | "CRON_NEXT"
+                            | "CRON_OVERLAPS"
+                            | "TEMPERATURE"
+                            | "TEMPERATURE_UNIT"
+                            | "TEMPERATURE_VALUE"
+                            | "JSON_PARSE"
+                            | "JSON_EXTRACT"
+                            | "JSON_EXTRACT_TEXT"
+                            | "CONTAINS"
+                    ) || !FUNCTION_CATALOG.iter().any(|entry| {
+                        entry.name.eq_ignore_ascii_case(name)
+                            && (entry.variadic && !args.is_empty()
+                                || entry.arg_types.len() == args.len())
+                    }),
+                    Unsupported("function is not supported by local table SELECT",)
+                );
                 pending.extend(args);
             }
             Expr::Parameter { .. } | Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => {
@@ -174,15 +169,15 @@ fn field(
     let Some(column) = columns.iter().find(|column| column.name == root) else {
         return Err(LocalReadError::Query(format!("unknown column {qualified}")));
     };
-    if matches!(column.data_type, DataType::Secret | DataType::Password) {
-        return Err(Unsupported(
+    crate::bail_if!(
+        matches!(column.data_type, DataType::Secret | DataType::Password),
+        Unsupported(
             "secret columns are redacted by SELECT * and cannot be used in local expressions",
-        ));
-    }
-    if root.starts_with('_') {
-        return Err(Unsupported(
-            "internal columns are not exposed by local SELECT",
-        ));
-    }
+        )
+    );
+    crate::bail_if!(
+        root.starts_with('_'),
+        Unsupported("internal columns are not exposed by local SELECT",)
+    );
     Ok(())
 }

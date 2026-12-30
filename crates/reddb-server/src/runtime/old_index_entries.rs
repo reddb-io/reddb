@@ -122,32 +122,29 @@ impl RedDBRuntime {
             return;
         }
         let weak = Arc::downgrade(&self.inner);
-        self.background_tasks
-            .as_ref()
-            .expect("foreground runtime")
-            .spawn(
-                std::thread::Builder::new().name("reddb-old-indexes".into()),
-                move |stopped| {
-                    let mut wait = std::time::Duration::from_millis(1);
-                    loop {
-                        std::thread::park_timeout(wait);
-                        if stopped.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let Some(inner) = weak.upgrade() else { return };
-                        let started = std::time::Instant::now();
-                        let runtime = RedDBRuntime {
-                            inner,
-                            background_tasks: None,
-                        };
-                        wait = match check.step(&runtime) {
-                            Progress::Finished => return,
-                            Progress::More => started.elapsed(),
-                            Progress::SaveRuns => std::time::Duration::from_secs(1),
-                        };
+        self.background_tasks.as_ref().expect("").spawn(
+            std::thread::Builder::new().name("reddb-old-indexes".into()),
+            move |stopped| {
+                let mut wait = std::time::Duration::from_millis(1);
+                loop {
+                    std::thread::park_timeout(wait);
+                    if stopped.load(Ordering::Acquire) {
+                        return;
                     }
-                },
-            );
+                    let Some(inner) = weak.upgrade() else { return };
+                    let started = std::time::Instant::now();
+                    let runtime = RedDBRuntime {
+                        inner,
+                        background_tasks: None,
+                    };
+                    wait = match check.step(&runtime) {
+                        Progress::Finished => return,
+                        Progress::More => started.elapsed(),
+                        Progress::SaveRuns => std::time::Duration::from_secs(1),
+                    };
+                }
+            },
+        );
     }
 
     fn count_as_complete(&self, index: &Arc<RuntimeBtreeIndex>, old: &OldEntries) -> bool {

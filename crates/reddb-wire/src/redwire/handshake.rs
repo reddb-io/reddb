@@ -67,12 +67,11 @@ impl Hello {
             .get("read_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if versions.is_empty() {
-            return Err("Hello: versions[] is empty".into());
-        }
-        if auth_methods.is_empty() {
-            return Err("Hello: auth_methods[] is empty".into());
-        }
+        crate::bail_if!(versions.is_empty(), "Hello: versions[] is empty".into());
+        crate::bail_if!(
+            auth_methods.is_empty(),
+            "Hello: auth_methods[] is empty".into()
+        );
         Ok(Self {
             versions,
             auth_methods,
@@ -529,11 +528,10 @@ pub fn parse_scram_client_final(payload: &[u8]) -> Result<(String, Vec<u8>, Stri
     let proof_b64 = proof_b64.ok_or_else(|| "missing p=<proof>".to_string())?;
     let proof = base64_std_decode(&proof_b64)
         .ok_or_else(|| "client proof is not valid base64".to_string())?;
-    if channel_binding != "biws" {
-        return Err(format!(
-            "channel binding must be 'biws' (n,,), got '{channel_binding}'"
-        ));
-    }
+    crate::bail_if!(
+        channel_binding != "biws",
+        format!("channel binding must be 'biws' (n,,), got '{channel_binding}'")
+    );
     let no_proof = format!("c={channel_binding},r={nonce}");
     Ok((nonce, proof, no_proof))
 }
@@ -675,12 +673,12 @@ mod tests {
         let topology = Topology {
             epoch: 7,
             primary: Endpoint {
-                addr: "127.0.0.1:5050".to_string(),
-                region: "local".to_string(),
+                addr: "127.0.0.1:5050".into(),
+                region: "local".into(),
             },
             replicas: vec![ReplicaInfo {
-                addr: "127.0.0.1:5051".to_string(),
-                region: "local".to_string(),
+                addr: "127.0.0.1:5051".into(),
+                region: "local".into(),
                 healthy: true,
                 lag_ms: 3,
                 last_applied_lsn: 9,

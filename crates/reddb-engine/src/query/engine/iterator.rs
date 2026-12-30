@@ -6,9 +6,7 @@ use std::fmt::Debug;
 #[inline]
 fn check_shared_cancel(token: &Option<CancelToken>) -> Result<(), IterError> {
     if let Some(token) = token {
-        if token.is_cancelled() {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(token.is_cancelled(), IterError::Cancelled);
     }
     Ok(())
 }
@@ -107,9 +105,7 @@ impl QueryIterBase {
 
 impl BindingIterator for QueryIterBase {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
         check_shared_cancel(&self.cancel)?;
 
         if self.index < self.bindings.len() {
@@ -178,9 +174,7 @@ impl QueryIterFilter {
 
 impl BindingIterator for QueryIterFilter {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
 
         loop {
             check_shared_cancel(&self.cancel)?;
@@ -259,9 +253,7 @@ impl QueryIterJoin {
 
 impl BindingIterator for QueryIterJoin {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
 
         loop {
             check_shared_cancel(&self.cancel)?;
@@ -328,9 +320,7 @@ impl QueryIterUnion {
 
 impl BindingIterator for QueryIterUnion {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
 
         while self.current_index < self.iterators.len() {
             match self.iterators[self.current_index].next_binding()? {
@@ -375,9 +365,7 @@ impl QueryIterProject {
 
 impl BindingIterator for QueryIterProject {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
         match self.upstream.next_binding()? {
             Some(binding) => Ok(Some(binding.project(&self.project_vars))),
             None => Ok(None),
@@ -427,9 +415,7 @@ impl QueryIterSlice {
 
 impl BindingIterator for QueryIterSlice {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
         if let Some(limit) = self.limit {
             if self.returned >= limit {
                 return Ok(None);
@@ -538,9 +524,7 @@ impl QueryIterSort {
 
 impl BindingIterator for QueryIterSort {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
 
         self.materialize()?;
 
@@ -628,9 +612,7 @@ impl QueryIterDistinct {
 
 impl BindingIterator for QueryIterDistinct {
     fn next_binding(&mut self) -> IterResult {
-        if self.cancelled {
-            return Err(IterError::Cancelled);
-        }
+        crate::bail_if!(self.cancelled, IterError::Cancelled);
 
         loop {
             match self.upstream.next_binding()? {

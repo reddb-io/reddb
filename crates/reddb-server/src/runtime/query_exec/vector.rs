@@ -108,9 +108,7 @@ pub(crate) fn execute_runtime_canonical_vector_node(
             Ok(records)
         }
         other => {
-            return Err(RedDBError::Query(format!(
-                "unsupported canonical vector operator {other}"
-            )))
+            crate::bail!(Query, "unsupported canonical vector operator {other}")
         }
     };
     let records = records?;
@@ -132,10 +130,11 @@ pub(crate) fn execute_runtime_canonical_vector_child(
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let child = node.children.first().ok_or_else(|| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "canonical vector operator {} is missing its child plan",
             node.operator
-        ))
+        )
     })?;
     execute_runtime_canonical_vector_node(runtime, child, query, stats)
 }
@@ -193,12 +192,8 @@ pub(crate) fn runtime_vector_matches(
         };
         if !state.wait_until_ready(std::time::Duration::from_millis(wait_ms)) {
             state.ensure_populated(&db.store(), &query.collection)?;
-            if !state.is_ready() {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
-                    query.collection
-                )));
-            }
+            crate::bail_if!(!state.is_ready(), InvalidOperation, "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
+                    query.collection);
         }
         const RERANK_OVERFETCH: usize = 32;
         let k = query.k.max(1);
@@ -922,14 +917,14 @@ fn validate_vector_query_shape(db: &RedDB, query: &VectorQuery, vector: &[f32]) 
         .collection_contract(&query.collection)
         .and_then(|contract| contract.vector_dimension)
     {
-        if expected != vector.len() {
-            return Err(RedDBError::Query(format!(
-                "vector dimension mismatch for collection '{}': expected {}, got {}",
-                query.collection,
-                expected,
-                vector.len()
-            )));
-        }
+        crate::bail_if!(
+            expected != vector.len(),
+            Query,
+            "vector dimension mismatch for collection '{}': expected {}, got {}",
+            query.collection,
+            expected,
+            vector.len()
+        );
     }
     Ok(())
 }
@@ -1438,7 +1433,7 @@ mod b144_vector_topk_tests {
         use crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH;
 
         let _lock = vector_sq8_override_lock();
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         insert_rows(&rt);
         for filter in ["", "WHERE bucket = 7", "WHERE bucket < 50 AND tag != 't3'"] {
             for limit in [1, 10, 64, 300] {
@@ -1695,7 +1690,7 @@ mod b234_vector_cache_snapshot_tests {
             }
             RedDBRuntime::with_options(options).expect("")
         } else {
-            let rt = RedDBRuntime::in_memory().expect("");
+            let rt = RedDBRuntime::mem();
             seed(&rt);
             rt
         };
@@ -1891,7 +1886,7 @@ mod b234_vector_cache_snapshot_tests {
             return false;
         };
         rt.patch_entity(PatchEntityInput {
-            collection: "v".to_string(),
+            collection: "v".into(),
             id,
             payload: crate::json::Value::Null,
             operations: vec![PatchEntityOperation {

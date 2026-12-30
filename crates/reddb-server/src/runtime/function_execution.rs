@@ -68,9 +68,7 @@ impl RedDBRuntime {
                         arguments: Vec::new(),
                     }));
                     if let Err(cause) = self.check_query_privilege(&command) {
-                        if name.is_some() {
-                            return Err(error(cause));
-                        }
+                        crate::bail_if!(name.is_some(), error(cause));
                         continue;
                     }
                     let mut record = UnifiedRecord::default();
@@ -84,9 +82,10 @@ impl RedDBRuntime {
                     record.set("ddl", Value::text(function.source.as_str()));
                     result.records.push(record);
                 }
-                if name.is_some() && result.records.is_empty() {
-                    return Err(error("function does not exist"));
-                }
+                crate::bail_if!(
+                    name.is_some() && result.records.is_empty(),
+                    error("function does not exist")
+                );
                 let mut response = RuntimeQueryResult::ok_message(
                     source.to_string(),
                     "functions",
@@ -109,13 +108,10 @@ impl RedDBRuntime {
 
     fn check_function_ddl_context(&self) -> RedDBResult<()> {
         self.check_write(super::write_gate::WriteKind::Ddl)?;
-        if self
+        crate::bail_if!(self
             .inner
             .transaction_state
-            .in_transaction(current_connection_id())
-        {
-            return Err(error("function DDL requires autocommit; transactional catalog changes are not yet supported"));
-        }
+            .in_transaction(current_connection_id()), error("function DDL requires autocommit; transactional catalog changes are not yet supported"));
         Ok(())
     }
 
@@ -125,13 +121,14 @@ impl RedDBRuntime {
         function: &CompiledFunction,
         arguments: &[Expr],
     ) -> RedDBResult<RuntimeQueryResult> {
-        if arguments.len() != function.definition.parameters.len() {
-            return Err(error(format!(
+        crate::bail_if!(
+            arguments.len() != function.definition.parameters.len(),
+            error(format!(
                 "expected {} arguments, got {}",
                 function.definition.parameters.len(),
                 arguments.len()
-            )));
-        }
+            ))
+        );
         let budget = super::function_budget::Scope::enter(
             self.config_u64("functions.execution.work_max", 1_000_000)
                 .min(1_000_000),
@@ -240,9 +237,10 @@ impl RedDBRuntime {
             let result = self.execute_prepared_query(source, bound)?;
             super::function_budget::charge(0)?;
             super::function_budget::charge(result.affected_rows)?;
-            if result.result.records.len() > RETURN_ROWS_MAX {
-                return Err(error("statement result exceeds 10000 rows"));
-            }
+            crate::bail_if!(
+                result.result.records.len() > RETURN_ROWS_MAX,
+                error("statement result exceeds 10000 rows")
+            );
             affected_rows = affected_rows.saturating_add(result.affected_rows);
             last = Some(result);
         }
@@ -251,11 +249,10 @@ impl RedDBRuntime {
         let mut output = UnifiedResult::empty();
         match &function.definition.returns {
             FunctionReturn::Scalar(sql_type) => {
-                if result.result.records.len() != 1 || result.result.columns.len() != 1 {
-                    return Err(error(
-                        "scalar return requires exactly one row and one column",
-                    ));
-                }
+                crate::bail_if!(
+                    result.result.records.len() != 1 || result.result.columns.len() != 1,
+                    error("scalar return requires exactly one row and one column",)
+                );
                 let value = result.result.records[0]
                     .get(&result.result.columns[0])
                     .ok_or_else(|| error("missing scalar result"))?

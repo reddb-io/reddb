@@ -239,9 +239,10 @@ fn parse_argv(args: &[String]) -> Result<ParsedArgs, String> {
                 return Err(format!("red_client: unknown flag {other}"));
             }
             _ => {
-                if uri.is_some() {
-                    return Err(format!("red_client: unexpected positional argument: {a}"));
-                }
+                crate::bail_if!(
+                    uri.is_some(),
+                    format!("red_client: unexpected positional argument: {a}")
+                );
                 uri = Some(a.clone());
                 i += 1;
             }
@@ -294,12 +295,8 @@ enum ResolvedTarget {
 }
 
 fn resolve_target(uri: &str) -> Result<ResolvedTarget, EndpointError> {
-    if is_embedded_connection_uri(uri) {
-        return Err(EndpointError::Embedded);
-    }
-    if uri.contains("?proto=pg") {
-        return Err(EndpointError::PgUnsupported);
-    }
+    crate::bail_if!(is_embedded_connection_uri(uri), EndpointError::Embedded);
+    crate::bail_if!(uri.contains("?proto=pg"), EndpointError::PgUnsupported);
     let target = parse(uri).map_err(|e| match e.kind {
         ParseErrorKind::Empty
         | ParseErrorKind::InvalidUri

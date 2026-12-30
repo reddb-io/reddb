@@ -202,17 +202,17 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
-    if !(8..=65536).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "startup length {len} out of range"
-        )));
-    }
+    crate::bail_if!(
+        !(8..=65536).contains(&len),
+        PgWireError::Protocol(format!("startup length {len} out of range"))
+    );
     let body_len = (len as usize) - 4;
     let mut body = vec![0u8; body_len];
     stream.read_exact(&mut body).await?;
-    if body_len < 4 {
-        return Err(PgWireError::Protocol("startup payload too short".into()));
-    }
+    crate::bail_if!(
+        body_len < 4,
+        PgWireError::Protocol("startup payload too short".into())
+    );
     let version = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
 
     match version {
@@ -226,17 +226,17 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
                     break;
                 }
                 let key = read_cstring(&body, &mut pos)?;
-                if pos >= body_len {
-                    return Err(PgWireError::Protocol(
-                        "startup parameter missing value".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    pos >= body_len,
+                    PgWireError::Protocol("startup parameter missing value".into(),)
+                );
                 let value = read_cstring(&body, &mut pos)?;
                 params.push((key, value));
             }
-            if pos + 1 != body_len {
-                return Err(PgWireError::Protocol("invalid startup terminator".into()));
-            }
+            crate::bail_if!(
+                pos + 1 != body_len,
+                PgWireError::Protocol("invalid startup terminator".into())
+            );
             Ok(FrontendMessage::Startup(StartupParams { version, params }))
         }
         PG_CANCEL_REQUEST if (12..=264).contains(&body_len) => Ok(FrontendMessage::CancelRequest {
@@ -268,11 +268,10 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
     let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
-    if !(4..=max_frame_len).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "frame length {len} out of bounds"
-        )));
-    }
+    crate::bail_if!(
+        !(4..=max_frame_len).contains(&len),
+        PgWireError::Protocol(format!("frame length {len} out of bounds"))
+    );
     let payload_len = (len as usize) - 4;
     if tag == b'd' {
         let mut payload = vec![0u8; payload_len];
@@ -308,11 +307,10 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
         b'E' => FrontendMessage::Execute(parse_execute_message(payload)?),
         b'C' => FrontendMessage::Close(parse_close_message(payload)?),
         b'c' => {
-            if !payload.is_empty() {
-                return Err(PgWireError::Protocol(
-                    "CopyDone message must have an empty payload".into(),
-                ));
-            }
+            crate::bail_if!(
+                !payload.is_empty(),
+                PgWireError::Protocol("CopyDone message must have an empty payload".into(),)
+            );
             FrontendMessage::CopyDone
         }
         b'f' => {
@@ -356,11 +354,10 @@ pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     let tag = hdr[0];
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
-    if !(4..=max_frame_len).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "frame length {len} out of bounds"
-        )));
-    }
+    crate::bail_if!(
+        !(4..=max_frame_len).contains(&len),
+        PgWireError::Protocol(format!("frame length {len} out of bounds"))
+    );
     let payload_len = (len as usize) - 4;
     if tag == b'd' {
         let start = dst.len();
@@ -381,11 +378,10 @@ pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     };
     Ok(match tag {
         b'c' => {
-            if !payload.is_empty() {
-                return Err(PgWireError::Protocol(
-                    "CopyDone message must have an empty payload".into(),
-                ));
-            }
+            crate::bail_if!(
+                !payload.is_empty(),
+                PgWireError::Protocol("CopyDone message must have an empty payload".into(),)
+            );
             CopyFrameKind::CopyDone
         }
         b'f' => {
@@ -649,9 +645,10 @@ fn read_cstring(buf: &[u8], pos: &mut usize) -> Result<String, PgWireError> {
     while *pos < buf.len() && buf[*pos] != 0 {
         *pos += 1;
     }
-    if *pos >= buf.len() {
-        return Err(PgWireError::Protocol("cstring missing terminator".into()));
-    }
+    crate::bail_if!(
+        *pos >= buf.len(),
+        PgWireError::Protocol("cstring missing terminator".into())
+    );
     let s = std::str::from_utf8(&buf[start..*pos])
         .map_err(|e| PgWireError::Protocol(format!("invalid utf8: {e}")))?
         .to_string();
@@ -664,11 +661,10 @@ fn parse_parse_message(payload: &[u8]) -> Result<ParseMessage, PgWireError> {
     let statement = read_cstring(payload, &mut pos)?;
     let query = read_cstring(payload, &mut pos)?;
     let nparams = read_i16(payload, &mut pos, "Parse parameter count")?;
-    if nparams < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Parse parameter count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nparams < 0,
+        PgWireError::Protocol("negative Parse parameter count".into(),)
+    );
     let mut param_type_oids = Vec::with_capacity(nparams as usize);
     for _ in 0..nparams {
         param_type_oids.push(read_u32(payload, &mut pos, "Parse parameter type OID")?);
@@ -687,20 +683,20 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
     let statement = read_cstring(payload, &mut pos)?;
 
     let nformats = read_i16(payload, &mut pos, "Bind format count")?;
-    if nformats < 0 {
-        return Err(PgWireError::Protocol("negative Bind format count".into()));
-    }
+    crate::bail_if!(
+        nformats < 0,
+        PgWireError::Protocol("negative Bind format count".into())
+    );
     let mut param_format_codes = Vec::with_capacity(nformats as usize);
     for _ in 0..nformats {
         param_format_codes.push(read_i16(payload, &mut pos, "Bind format code")?);
     }
 
     let nparams = read_i16(payload, &mut pos, "Bind parameter count")?;
-    if nparams < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Bind parameter count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nparams < 0,
+        PgWireError::Protocol("negative Bind parameter count".into(),)
+    );
     let mut params = Vec::with_capacity(nparams as usize);
     for _ in 0..nparams {
         let len = read_i32(payload, &mut pos, "Bind parameter length")?;
@@ -718,11 +714,10 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
     }
 
     let nresult_formats = read_i16(payload, &mut pos, "Bind result format count")?;
-    if nresult_formats < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Bind result format count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nresult_formats < 0,
+        PgWireError::Protocol("negative Bind result format count".into(),)
+    );
     let mut result_format_codes = Vec::with_capacity(nresult_formats as usize);
     for _ in 0..nresult_formats {
         result_format_codes.push(read_i16(payload, &mut pos, "Bind result format code")?);
@@ -803,9 +798,10 @@ fn read_bytes<'a>(
     let end = pos
         .checked_add(len)
         .ok_or_else(|| PgWireError::Protocol(format!("{field} length overflow")))?;
-    if end > payload.len() {
-        return Err(PgWireError::Protocol(format!("{field} truncated")));
-    }
+    crate::bail_if!(
+        end > payload.len(),
+        PgWireError::Protocol(format!("{field} truncated"))
+    );
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -944,7 +940,7 @@ mod tests {
         write_frame(
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
-                name: "id".to_string(),
+                name: "id".into(),
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,
@@ -999,9 +995,9 @@ mod tests {
         write_frame(
             &mut out,
             &BackendMessage::ErrorResponse {
-                severity: "ERROR".to_string(),
-                code: "42000".to_string(),
-                message: "smuggled\0M\x00injection".to_string(),
+                severity: "ERROR".into(),
+                code: "42000".into(),
+                message: "smuggled\0M\x00injection".into(),
             },
         )
         .await
@@ -1018,7 +1014,7 @@ mod tests {
         write_frame(
             &mut out,
             &BackendMessage::NoticeResponse {
-                message: "evil\0field".to_string(),
+                message: "evil\0field".into(),
             },
         )
         .await
@@ -1049,7 +1045,7 @@ mod tests {
         write_frame(
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
-                name: "evil\0col".to_string(),
+                name: "evil\0col".into(),
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,

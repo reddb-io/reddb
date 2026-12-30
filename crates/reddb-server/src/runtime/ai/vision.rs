@@ -173,22 +173,21 @@ pub fn analyze_local(
 
 pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
     let reference = reference.trim();
-    if reference.is_empty() {
-        return Err(RedDBError::Query(
-            "vision image reference is empty".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        reference.is_empty(),
+        RedDBError::query("vision image reference is empty")
+    );
     if reference.starts_with("http://") || reference.starts_with("https://") {
         crate::ai::validate_custom_provider_url(reference)?;
         return fetch_http_image(reference);
     }
 
-    if !local_files_allowed() {
-        return Err(RedDBError::Query(format!(
-            "vision image reference '{reference}' names a local file; local image \
+    crate::bail_if!(
+        !local_files_allowed(),
+        Query,
+        "vision image reference '{reference}' names a local file; local image \
              paths are disabled unless {LOCAL_FILES_ENV}=1"
-        )));
-    }
+    );
 
     if let Some(rest) = reference.strip_prefix("file://") {
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -219,16 +218,16 @@ fn read_local_image(path: &str) -> RedDBResult<Vec<u8>> {
     use std::io::Read;
     let limit = max_image_bytes();
     let file = std::fs::File::open(path)
-        .map_err(|err| RedDBError::Internal(format!("read image '{path}': {err}")))?;
+        .map_err(|err| crate::err!(Internal, "read image '{path}': {err}"))?;
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| RedDBError::Internal(format!("read image '{path}': {err}")))?;
-    if bytes.len() as u64 > limit {
-        return Err(RedDBError::Query(format!(
-            "image '{path}' exceeds the {limit}-byte vision limit"
-        )));
-    }
+        .map_err(|err| crate::err!(Internal, "read image '{path}': {err}"))?;
+    crate::bail_if!(
+        bytes.len() as u64 > limit,
+        Query,
+        "image '{path}' exceeds the {limit}-byte vision limit"
+    );
     Ok(bytes)
 }
 
@@ -245,15 +244,15 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
 
     let mut resp = agent.get(url).call().map_err(|err| {
         let err = err.to_string().replace(url, "the address");
-        RedDBError::Internal(format!("HTTP GET image from '{server}': {err}"))
+        crate::err!(Internal, "HTTP GET image from '{server}': {err}")
     })?;
 
     let status = resp.status().as_u16();
-    if status != 200 {
-        return Err(RedDBError::Internal(format!(
-            "HTTP GET image from '{server}': status {status}"
-        )));
-    }
+    crate::bail_if!(
+        status != 200,
+        Internal,
+        "HTTP GET image from '{server}': status {status}"
+    );
 
     let limit = max_image_bytes();
     let bytes = resp
@@ -261,12 +260,12 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .with_config()
         .limit(limit + 1)
         .read_to_vec()
-        .map_err(|err| RedDBError::Internal(format!("read image body from '{server}': {err}")))?;
-    if bytes.len() as u64 > limit {
-        return Err(RedDBError::Query(format!(
-            "image from '{server}' exceeds the {limit}-byte vision limit"
-        )));
-    }
+        .map_err(|err| crate::err!(Internal, "read image body from '{server}': {err}"))?;
+    crate::bail_if!(
+        bytes.len() as u64 > limit,
+        Query,
+        "image from '{server}' exceeds the {limit}-byte vision limit"
+    );
     Ok(bytes)
 }
 
@@ -301,7 +300,7 @@ mod tests {
     #[test]
     fn deterministic_fake_is_pure() {
         let req = VisionRequest {
-            model: "fake-vision".to_string(),
+            model: "fake-vision".into(),
             image_bytes: b"some image bytes".to_vec(),
             want_detections: true,
             want_embedding: true,
@@ -316,7 +315,7 @@ mod tests {
     #[test]
     fn detections_and_embedding_are_gated_by_request() {
         let base = VisionRequest {
-            model: "m".to_string(),
+            model: "m".into(),
             image_bytes: b"img".to_vec(),
             ..Default::default()
         };

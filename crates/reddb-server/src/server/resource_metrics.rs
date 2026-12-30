@@ -2752,7 +2752,7 @@ mod tests {
 
     #[test]
     fn render_resource_metrics_emits_hardware_envelope_and_autotune_series() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let mut out = String::new();
         render_resource_metrics(&mut out, &runtime);
         assert!(out.contains("reddb_resource_memory_budget_bytes "));
@@ -3369,7 +3369,7 @@ mod tests {
         const BASE: u64 = 1_797_721_200_000_000_000;
         const MIN: u64 = 60_000_000_000;
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)");
         for m in 0u64..3 {

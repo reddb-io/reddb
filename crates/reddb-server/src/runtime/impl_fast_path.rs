@@ -1450,17 +1450,16 @@ fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Op
     let borrowed =
         reddb_types::document_body_codec::decode_borrowed_value_at_offset(rdoc_bytes, val_off)
             .map_err(|_| ())?;
-    if matches!(
-        borrowed,
-        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-    ) {
-        return Err(());
-    }
+    crate::bail_if!(
+        matches!(
+            borrowed,
+            reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+        ),
+        ()
+    );
     if rest.is_empty() {
         let owned = borrowed.to_owned_value(rdoc_bytes).map_err(|_| ())?;
-        if matches!(owned, Value::Secret(_)) {
-            return Err(());
-        }
+        crate::bail_if!(matches!(owned, Value::Secret(_)), ());
         Ok(Some(owned))
     } else {
         resolve_fast_doc_nested_borrowed(borrowed, rdoc_bytes, rest)
@@ -1506,9 +1505,7 @@ fn resolve_fast_doc_nested_borrowed(
         }
         other => {
             let owned = other.to_owned_value(body).map_err(|_| ())?;
-            if matches!(owned, Value::Secret(_)) {
-                return Err(());
-            }
+            crate::bail_if!(matches!(owned, Value::Secret(_)), ());
             match resolve_runtime_document_path_from_value(&owned, tail) {
                 Some(Value::Secret(_)) => Err(()),
                 other => Ok(other),
@@ -1536,9 +1533,7 @@ fn borrowed_doc_value_eq(
         (BorrowedDocValue::Null, _) => Ok(false),
         _ => {
             let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
-            if matches!(owned, Value::Secret(_)) {
-                return Err(());
-            }
+            crate::bail_if!(matches!(owned, Value::Secret(_)), ());
             Ok(crate::runtime::join_filter::compare_runtime_values(
                 &owned,
                 expected,
@@ -1633,16 +1628,15 @@ fn resolve_fast_doc_field_owned(
                 let borrowed =
                     reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
                         .map_err(|_| ())?;
-                if matches!(
-                    borrowed,
-                    reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-                ) {
-                    return Err(());
-                }
+                crate::bail_if!(
+                    matches!(
+                        borrowed,
+                        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+                    ),
+                    ()
+                );
                 let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
-                if matches!(owned, Value::Secret(_)) {
-                    return Err(());
-                }
+                crate::bail_if!(matches!(owned, Value::Secret(_)), ());
                 return Ok(owned);
             }
             Ok(fast_doc_fallback_value(*fallback, entity, table_name).unwrap_or(Value::Null))
@@ -1659,16 +1653,15 @@ fn resolve_fast_doc_field_owned(
                             body, off,
                         )
                         .map_err(|_| ())?;
-                    if matches!(
-                        borrowed,
-                        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-                    ) {
-                        return Err(());
-                    }
+                    crate::bail_if!(
+                        matches!(
+                            borrowed,
+                            reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+                        ),
+                        ()
+                    );
                     let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
-                    if matches!(owned, Value::Secret(_)) {
-                        return Err(());
-                    }
+                    crate::bail_if!(matches!(owned, Value::Secret(_)), ());
                     return Ok(owned);
                 }
             }
@@ -1836,8 +1829,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
         let trimmed = query.trim().trim_end_matches(';').trim_end();
@@ -2327,8 +2320,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
@@ -2767,12 +2760,12 @@ impl RedDBRuntime {
             },
         )?;
 
-        Some(Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
-            result: crate::storage::query::unified::UnifiedResult {
+        Some(Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "runtime-table",
+            crate::storage::query::unified::UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -2781,11 +2774,7 @@ impl RedDBRuntime {
                 },
                 pre_serialized_json: None,
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }))
+        )))
     }
 
     fn execute_fast_point_lookup_core<T, F>(
@@ -2857,9 +2846,10 @@ impl RedDBRuntime {
                     projects_all,
                     ..
                 } => {
-                    if *projects_all && row_has_extra_named_fields(row, expected_row_schema) {
-                        return Err(());
-                    }
+                    crate::bail_if!(
+                        *projects_all && row_has_extra_named_fields(row, expected_row_schema),
+                        ()
+                    );
                     let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx)
                     else {
                         return Err(());
@@ -2899,16 +2889,16 @@ impl RedDBRuntime {
                         *slot = name.as_str();
                     }
                     let mut offsets = [None; FAST_DOC_MAX_ROOTS];
-                    if reddb_types::document_body_codec::resolve_field_offsets_last_wins(
-                        body,
-                        None,
-                        &root_strs[..root_len],
-                        &mut offsets[..root_len],
-                    )
-                    .is_err()
-                    {
-                        return Err(());
-                    }
+                    crate::bail_if!(
+                        reddb_types::document_body_codec::resolve_field_offsets_last_wins(
+                            body,
+                            None,
+                            &root_strs[..root_len],
+                            &mut offsets[..root_len],
+                        )
+                        .is_err(),
+                        ()
+                    );
                     let filter_matched = fast_doc_field_equals(
                         filter_field,
                         body,
@@ -3313,12 +3303,12 @@ impl RedDBRuntime {
             return None;
         }
 
-        Some(Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
-            result: crate::storage::query::unified::UnifiedResult {
+        Some(Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "runtime-table",
+            crate::storage::query::unified::UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -3327,11 +3317,7 @@ impl RedDBRuntime {
                 },
                 pre_serialized_json: None,
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }))
+        )))
     }
 
     fn resolve_fast_range_limit_plan(&self, template: &str) -> Option<Arc<FastRangeLimitPlan>> {
@@ -3793,21 +3779,17 @@ impl RedDBRuntime {
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         if compare_values_ordering(lo_val.as_ref(), hi_val.as_ref()) == std::cmp::Ordering::Greater
         {
-            return Some(Ok(RuntimeQueryResult {
-                query: query.to_string(),
-                mode: reddb_rql::modes::QueryMode::Sql,
-                statement: "select",
-                engine: "runtime-table",
-                result: crate::storage::query::unified::UnifiedResult {
+            return Some(Ok(RuntimeQueryResult::select(
+                query.to_string(),
+                reddb_rql::modes::QueryMode::Sql,
+                "select",
+                "runtime-table",
+                crate::storage::query::unified::UnifiedResult {
                     columns: plan.out_columns.clone(),
                     stats: crate::storage::query::unified::QueryStats::default(),
                     ..Default::default()
                 },
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            }));
+            )));
         }
 
         let need = plan.offset.saturating_add(plan.limit);
@@ -4217,12 +4199,12 @@ impl RedDBRuntime {
             return None;
         }
 
-        Some(Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
-            result: crate::storage::query::unified::UnifiedResult {
+        Some(Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "runtime-table",
+            crate::storage::query::unified::UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -4231,11 +4213,7 @@ impl RedDBRuntime {
                 },
                 pre_serialized_json: None,
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }))
+        )))
     }
 
     pub(crate) fn try_fast_entity_lookup(
@@ -4271,12 +4249,12 @@ impl RedDBRuntime {
             .into_iter()
             .collect();
 
-        Some(Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "fast-entity-lookup",
-            result: crate::storage::query::unified::UnifiedResult {
+        Some(Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "select",
+            "fast-entity-lookup",
+            crate::storage::query::unified::UnifiedResult {
                 records,
                 stats: crate::storage::query::unified::QueryStats {
                     rows_scanned: count,
@@ -4284,11 +4262,7 @@ impl RedDBRuntime {
                 },
                 ..Default::default()
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }))
+        )))
     }
 
     pub(super) fn checked_entity_lookup(&self, query: &str) -> Option<String> {
@@ -4326,8 +4300,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
         let plan = self.resolve_fast_param_update_plan(query)?;
@@ -4349,8 +4323,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
@@ -5128,7 +5102,7 @@ impl RedDBRuntime {
                 }
                 Err(error) => Err(error),
             }
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+            .map_err(RedDBError::internal)
         };
         if let Err(error) = persist_res {
             let _ = self.revive_versioned_update(
@@ -5217,7 +5191,7 @@ impl RedDBRuntime {
         let install = || {
             if !plan.is_still_current(old_id, &cold_old_hint) {
                 replaced = true;
-                return Err(RedDBError::Internal("the row was replaced".into()));
+                return Err(RedDBError::internal("the row was replaced"));
             }
             store
                 .install_versioned_table_row_update_enqueued_with_cold_hint(
@@ -5228,13 +5202,13 @@ impl RedDBRuntime {
                     cold_old_hint,
                 )
                 .map(drop)
-                .map_err(|error| RedDBError::Internal(error.to_string()))
+                .map_err(RedDBError::internal)
         };
         let record = |_: &()| -> RedDBResult<Vec<crate::replication::cdc::ChangeRecord>> {
             let row = plan
                 .manager
                 .get(new_id)
-                .ok_or_else(|| RedDBError::Internal("the updated row is missing".into()))?;
+                .ok_or_else(|| RedDBError::internal("the updated row is missing"))?;
             let previous_key = [(
                 plan.expected_row_schema[plan.pk_col_idx].clone(),
                 key.clone(),
@@ -5331,8 +5305,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
         if let Err(err) = self.check_transaction_write() {
@@ -5471,8 +5445,8 @@ impl RedDBRuntime {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
+            return Some(Err(RedDBError::quota(
+                "duration:query_cancelled:request_deadline",
             )));
         }
 
@@ -5730,12 +5704,8 @@ impl RedDBRuntime {
         &self,
         insert: &reddb_rql::ast::InsertQuery,
     ) -> Result<FastParamInsertPlan, TableLockReason> {
-        if insert.on_conflict.is_some() {
-            return Err(TableLockReason::OnConflict);
-        }
-        if !is_plain_row_insert(insert) {
-            return Err(TableLockReason::Other);
-        }
+        crate::bail_if!(insert.on_conflict.is_some(), TableLockReason::OnConflict);
+        crate::bail_if!(!is_plain_row_insert(insert), TableLockReason::Other);
         let plan = self
             .plain_insert_plan(
                 &insert.table,
@@ -5766,43 +5736,48 @@ impl RedDBRuntime {
         let Some(contract) = db.collection_contract_arc(table) else {
             return Err(None);
         };
-        if !contract.subscriptions.is_empty() {
-            return Err(Some(TableLockReason::Events));
-        }
-        if self.tenant_column(table).is_some()
-            || crate::runtime::rls_injection::rls_is_enabled(self, table)
-        {
-            return Err(Some(TableLockReason::Policy));
-        }
-        if self.vcs_is_versioned(table).unwrap_or(true) {
-            return Err(Some(TableLockReason::Versioned));
-        }
+        crate::bail_if!(
+            !contract.subscriptions.is_empty(),
+            Some(TableLockReason::Events)
+        );
+        crate::bail_if!(
+            self.tenant_column(table).is_some()
+                || crate::runtime::rls_injection::rls_is_enabled(self, table),
+            Some(TableLockReason::Policy)
+        );
+        crate::bail_if!(
+            self.vcs_is_versioned(table).unwrap_or(true),
+            Some(TableLockReason::Versioned)
+        );
         let declared_columns = &contract.declared_columns;
-        if declared_columns.iter().any(|column| column.check.is_some()) {
-            return Err(Some(TableLockReason::Check));
-        }
-        if contract.table_def.as_ref().is_some_and(|definition| {
-            definition
-                .columns
-                .iter()
-                .any(|c| c.metadata.contains_key("identity_generation"))
-        }) {
-            return Err(Some(TableLockReason::Identity));
-        }
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || contract.is_ledger()
-            || contract.timestamps_enabled
-            || contract.default_ttl_ms.is_some()
-            || self
-                .collection_moderate_policy(table)
-                .is_some_and(|p| p.sync_gate)
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), table).unwrap_or(true)
-            || declared_columns.iter().any(|column| {
-                column.generated.is_some() || column.data_type.eq_ignore_ascii_case("secret")
-            })
-        {
-            return Err(Some(TableLockReason::Other));
-        }
+        crate::bail_if!(
+            declared_columns.iter().any(|column| column.check.is_some()),
+            Some(TableLockReason::Check)
+        );
+        crate::bail_if!(
+            contract.table_def.as_ref().is_some_and(|definition| {
+                definition
+                    .columns
+                    .iter()
+                    .any(|c| c.metadata.contains_key("identity_generation"))
+            }),
+            Some(TableLockReason::Identity)
+        );
+        crate::bail_if!(
+            contract.declared_model != crate::catalog::CollectionModel::TABLE
+                || contract.is_ledger()
+                || contract.timestamps_enabled
+                || contract.default_ttl_ms.is_some()
+                || self
+                    .collection_moderate_policy(table)
+                    .is_some_and(|p| p.sync_gate)
+                || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), table)
+                    .unwrap_or(true)
+                || declared_columns.iter().any(|column| {
+                    column.generated.is_some() || column.data_type.eq_ignore_ascii_case("secret")
+                }),
+            Some(TableLockReason::Other)
+        );
         let given_columns = Arc::new(columns.to_vec());
         let column_names = if declared_columns
             .iter()
@@ -5878,9 +5853,7 @@ impl RedDBRuntime {
             (Vec::new(), Vec::new(), false)
         };
 
-        if self.ddl_epoch() != ddl_epoch {
-            return Err(None);
-        }
+        crate::bail_if!(self.ddl_epoch() != ddl_epoch, None);
         let table_arc: Arc<str> = Arc::from(table);
         Ok(FastParamInsertPlan {
             runtime_id: self.runtime_cache_id(),
@@ -6063,7 +6036,7 @@ mod tests {
 
     #[test]
     fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE upd_orgs (id BIGINT PRIMARY KEY, plan VARCHAR(32) NOT NULL)");
         rt.exec(
             "CREATE TABLE upd_items (\
@@ -6137,7 +6110,7 @@ mod tests {
 
     #[test]
     fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE owners (id BIGINT PRIMARY KEY)");
         rt.exec(
             "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
@@ -6172,7 +6145,7 @@ mod tests {
 
     #[test]
     fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE conc_pk (id BIGINT PRIMARY KEY, name TEXT)");
         rt.exec("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')");
         let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
@@ -6398,7 +6371,7 @@ mod tests {
 
     #[test]
     fn fast_range_limit_with_tie_breaker_matches_full_executor_after_updates() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
         );
@@ -6443,7 +6416,7 @@ mod tests {
 
     #[test]
     fn fast_literal_in_lookup_matches_full_executor_and_rejects_not_in() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, score DOUBLE PRECISION NOT NULL)",
         );
@@ -6489,7 +6462,7 @@ mod tests {
 
     #[test]
     fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
         );
@@ -6534,9 +6507,7 @@ mod tests {
 
     #[test]
     fn wave_1_fast_point_lookup_works_on_checkpointed_persistent_table() {
-        let dir = tempfile::tempdir().expect("");
-        let db_path = dir.path().join("wave_1_backed.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
+        let (_dir, rt) = RedDBRuntime::temp_persistent("wave_1_backed.rdb");
         rt.exec(
             "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score INT NOT NULL)",
         );
@@ -6594,7 +6565,7 @@ mod tests {
     #[test]
     fn wave_1_concurrent_oltp_pk_reads_stay_linearizable_during_updates() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = std::sync::Arc::new(RedDBRuntime::mem());
         rt.exec(
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
         );
@@ -6685,7 +6656,7 @@ mod tests {
 
     #[test]
     fn wave_2_fast_kv_command_roundtrip_and_fallback() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV cache_kv");
         let put_plain = rt
             .try_fast_kv_command("KV PUT cache_kv.user_42 = 'hello-plain'")
@@ -6739,7 +6710,7 @@ mod tests {
 
     #[test]
     fn wave_4a_fast_param_insert_and_fallback() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)");
         let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
         let first = rt.exec_params(
@@ -7363,7 +7334,7 @@ mod tests {
 
     #[test]
     fn try_fast_point_select_inline_hits_for_point_lookup_and_skips_writes_or_scans() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE kv_pts (id BIGINT PRIMARY KEY, val TEXT)");
         rt.exec("INSERT INTO kv_pts (id, val) VALUES (7, 'lucky')");
 
@@ -7729,7 +7700,7 @@ mod tests {
 
     #[test]
     fn m14_fast_param_update_fallbacks_preserve_semantics() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE acct (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
         );
@@ -7897,27 +7868,27 @@ mod tests {
                 allowed_snapshots: &[&BTreeMap<i64, ReferenceRow>],
                 context: &str,
             ) -> Result<(), String> {
-                if result.engine != "runtime-table" {
-                    return Err(format!(
+                crate::bail_if!(
+                    result.engine != "runtime-table",
+                    format!(
                         "B-34 oracle [{context}]: unexpected engine {:?}",
                         result.engine
-                    ));
-                }
+                    )
+                );
                 let expected_cols = ["id", "tenant", "balance", "version"];
                 let got_cols: Vec<&str> =
                     result.result.columns.iter().map(String::as_str).collect();
-                if got_cols != expected_cols {
-                    return Err(format!(
+                crate::bail_if!(got_cols != expected_cols, format!(
                         "B-34 oracle [{context}]: column mismatch got={got_cols:?} expected={expected_cols:?}"
                     ));
-                }
                 let records = &result.result.records;
-                if records.len() > 1 {
-                    return Err(format!(
+                crate::bail_if!(
+                    records.len() > 1,
+                    format!(
                         "B-34 oracle [{context}]: unique key id={key} returned {} rows",
                         records.len()
-                    ));
-                }
+                    )
+                );
                 let got_row = if let Some(rec) = records.first() {
                     Some((
                         as_i64(rec.get("id"))?,

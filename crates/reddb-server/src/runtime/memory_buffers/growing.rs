@@ -59,9 +59,7 @@ impl<'a> GrowingQueryBuffer<'a> {
             .len()
             .checked_add(bytes)
             .ok_or(QueryBufferError::ResultLimit)?;
-        if needed > self.limit {
-            return Err(QueryBufferError::ResultLimit);
-        }
+        crate::bail_if!(needed > self.limit, QueryBufferError::ResultLimit);
         let capacity = self
             .buffer
             .as_ref()

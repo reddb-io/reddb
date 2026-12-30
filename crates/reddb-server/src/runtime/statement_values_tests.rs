@@ -71,9 +71,7 @@ fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
 
 fn uses_of_the_secret(runtime: &RedDBRuntime) -> usize {
     runtime
-        .exec("SELECT action FROM red.control_events WHERE action = 'vault:use'")
-        .result
-        .records
+        .rows("SELECT action FROM red.control_events WHERE action = 'vault:use'")
         .len()
 }
 

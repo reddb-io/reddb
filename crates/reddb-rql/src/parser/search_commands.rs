@@ -154,19 +154,17 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if vector.is_none() && query.is_none() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            vector.is_none() && query.is_none(),
+            ParseError::new(
                 "SEARCH HYBRID requires at least SIMILAR or TEXT".to_string(),
                 self.position(),
-            ));
-        }
-        if !(self.consume(&Token::Collection)? || self.consume(&Token::In)?) {
-            return Err(ParseError::expected(
-                vec!["COLLECTION", "IN"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+            )
+        );
+        crate::bail_if!(
+            !(self.consume(&Token::Collection)? || self.consume(&Token::In)?),
+            ParseError::expected(vec!["COLLECTION", "IN"], self.peek(), self.position(),)
+        );
         let collection = self.expect_collection_name()?;
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
@@ -337,31 +335,22 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let lat_pos = self.position();
                 let center_lat = self.parse_float()?;
-                if !(-90.0..=90.0).contains(&center_lat) {
-                    return Err(ParseError::value_out_of_range(
-                        "lat",
-                        "must be in -90.0..=90.0",
-                        lat_pos,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-90.0..=90.0).contains(&center_lat),
+                    ParseError::value_out_of_range("lat", "must be in -90.0..=90.0", lat_pos,)
+                );
                 let lon_pos = self.position();
                 let center_lon = self.parse_float()?;
-                if !(-180.0..=180.0).contains(&center_lon) {
-                    return Err(ParseError::value_out_of_range(
-                        "lon",
-                        "must be in -180.0..=180.0",
-                        lon_pos,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-180.0..=180.0).contains(&center_lon),
+                    ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", lon_pos,)
+                );
                 let r_pos = self.position();
                 let radius_km = self.parse_float()?;
-                if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return Err(ParseError::value_out_of_range(
-                        "radius",
-                        "must be a positive number",
-                        r_pos,
-                    ));
-                }
+                crate::bail_if!(
+                    radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater),
+                    ParseError::value_out_of_range("radius", "must be a positive number", r_pos,)
+                );
 
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
@@ -395,40 +384,28 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let p = self.position();
                 let min_lat = self.parse_float()?;
-                if !(-90.0..=90.0).contains(&min_lat) {
-                    return Err(ParseError::value_out_of_range(
-                        "lat",
-                        "must be in -90.0..=90.0",
-                        p,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-90.0..=90.0).contains(&min_lat),
+                    ParseError::value_out_of_range("lat", "must be in -90.0..=90.0", p,)
+                );
                 let p = self.position();
                 let min_lon = self.parse_float()?;
-                if !(-180.0..=180.0).contains(&min_lon) {
-                    return Err(ParseError::value_out_of_range(
-                        "lon",
-                        "must be in -180.0..=180.0",
-                        p,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-180.0..=180.0).contains(&min_lon),
+                    ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", p,)
+                );
                 let p = self.position();
                 let max_lat = self.parse_float()?;
-                if !(-90.0..=90.0).contains(&max_lat) {
-                    return Err(ParseError::value_out_of_range(
-                        "lat",
-                        "must be in -90.0..=90.0",
-                        p,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-90.0..=90.0).contains(&max_lat),
+                    ParseError::value_out_of_range("lat", "must be in -90.0..=90.0", p,)
+                );
                 let p = self.position();
                 let max_lon = self.parse_float()?;
-                if !(-180.0..=180.0).contains(&max_lon) {
-                    return Err(ParseError::value_out_of_range(
-                        "lon",
-                        "must be in -180.0..=180.0",
-                        p,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-180.0..=180.0).contains(&max_lon),
+                    ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", p,)
+                );
 
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
@@ -497,22 +474,16 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let lat_pos = self.position();
                 let lat = self.parse_float()?;
-                if !(-90.0..=90.0).contains(&lat) {
-                    return Err(ParseError::value_out_of_range(
-                        "lat",
-                        "must be in -90.0..=90.0",
-                        lat_pos,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-90.0..=90.0).contains(&lat),
+                    ParseError::value_out_of_range("lat", "must be in -90.0..=90.0", lat_pos,)
+                );
                 let lon_pos = self.position();
                 let lon = self.parse_float()?;
-                if !(-180.0..=180.0).contains(&lon) {
-                    return Err(ParseError::value_out_of_range(
-                        "lon",
-                        "must be in -180.0..=180.0",
-                        lon_pos,
-                    ));
-                }
+                crate::bail_if!(
+                    !(-180.0..=180.0).contains(&lon),
+                    ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", lon_pos,)
+                );
 
                 self.expect(Token::K)?;
                 let mut k_param: Option<usize> = None;
@@ -622,38 +593,31 @@ pub(crate) fn validate_polygon_vertices(
     surface: &str,
     pos: crate::lexer::Position,
 ) -> Result<(), ParseError> {
-    if vertices.len() < 3 {
-        return Err(ParseError::new(
-            format!("{surface} requires at least 3 vertices"),
-            pos,
-        ));
-    }
+    crate::bail_if!(
+        vertices.len() < 3,
+        ParseError::new(format!("{surface} requires at least 3 vertices"), pos,)
+    );
     for (lat, lon) in vertices {
-        if !lat.is_finite() || !(-90.0..=90.0).contains(lat) {
-            return Err(ParseError::value_out_of_range(
-                "lat",
-                "must be in -90.0..=90.0",
-                pos,
-            ));
-        }
-        if !lon.is_finite() || !(-180.0..=180.0).contains(lon) {
-            return Err(ParseError::value_out_of_range(
-                "lon",
-                "must be in -180.0..=180.0",
-                pos,
-            ));
-        }
+        crate::bail_if!(
+            !lat.is_finite() || !(-90.0..=90.0).contains(lat),
+            ParseError::value_out_of_range("lat", "must be in -90.0..=90.0", pos,)
+        );
+        crate::bail_if!(
+            !lon.is_finite() || !(-180.0..=180.0).contains(lon),
+            ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", pos,)
+        );
     }
     let (min_lon, max_lon) = vertices.iter().map(|(_, lon)| *lon).fold(
         (f64::INFINITY, f64::NEG_INFINITY),
         |(min_lon, max_lon), lon| (min_lon.min(lon), max_lon.max(lon)),
     );
-    if max_lon - min_lon > 180.0 {
-        return Err(ParseError::new(
+    crate::bail_if!(
+        max_lon - min_lon > 180.0,
+        ParseError::new(
             format!("{surface} does not support polygons crossing the antimeridian"),
             pos,
-        ));
-    }
+        )
+    );
     Ok(())
 }
 

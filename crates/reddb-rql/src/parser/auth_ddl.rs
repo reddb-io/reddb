@@ -8,13 +8,10 @@ use crate::parser::{ParseError, Parser};
 
 impl<'a> Parser<'a> {
     pub fn parse_create_user_statement(&mut self) -> Result<CreateUserStmt, ParseError> {
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("USER")?,
+            ParseError::expected(vec!["USER"], self.peek(), self.position(),)
+        );
         let (tenant, username) = self.parse_user_name()?;
 
         let mut password = None;
@@ -88,35 +85,26 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_alter_user_statement(&mut self) -> Result<AlterUserStmt, ParseError> {
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("USER")?,
+            ParseError::expected(vec!["USER"], self.peek(), self.position(),)
+        );
         let (tenant, username) = self.parse_user_name()?;
 
         let mut attributes = Vec::new();
         loop {
             if self.consume_ident_ci("VALID")? {
-                if !self.consume_ident_ci("UNTIL")? {
-                    return Err(ParseError::expected(
-                        vec!["UNTIL"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("UNTIL")?,
+                    ParseError::expected(vec!["UNTIL"], self.peek(), self.position(),)
+                );
                 let ts = self.parse_string()?;
                 attributes.push(AlterUserAttribute::ValidUntil(ts));
             } else if self.consume_ident_ci("CONNECTION")? {
-                if !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")? {
-                    return Err(ParseError::expected(
-                        vec!["LIMIT"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")?,
+                    ParseError::expected(vec!["LIMIT"], self.peek(), self.position(),)
+                );
                 let n = self.parse_integer()?;
                 attributes.push(AlterUserAttribute::ConnectionLimit(n));
             } else if self.consume(&Token::Enable)? {
@@ -124,40 +112,28 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Disable)? {
                 attributes.push(AlterUserAttribute::Disable);
             } else if self.consume(&Token::Set)? {
-                if !self.consume_ident_ci("SEARCH_PATH")? {
-                    return Err(ParseError::expected(
-                        vec!["search_path"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume(&Token::Eq)? && !self.consume(&Token::To)? {
-                    return Err(ParseError::expected(
-                        vec!["="],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("SEARCH_PATH")?,
+                    ParseError::expected(vec!["search_path"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume(&Token::Eq)? && !self.consume(&Token::To)?,
+                    ParseError::expected(vec!["="], self.peek(), self.position(),)
+                );
                 let value = self.parse_string()?;
                 attributes.push(AlterUserAttribute::SetSearchPath(value));
             } else if self.consume(&Token::Add)? || self.consume_ident_ci("ADD")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")?,
+                    ParseError::expected(vec!["GROUP"], self.peek(), self.position(),)
+                );
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::AddGroup(group));
             } else if self.consume(&Token::Drop)? || self.consume_ident_ci("DROP")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")?,
+                    ParseError::expected(vec!["GROUP"], self.peek(), self.position(),)
+                );
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::DropGroup(group));
             } else if self.consume_ident_ci("PASSWORD")? {
@@ -168,8 +144,9 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if attributes.is_empty() {
-            return Err(ParseError::expected(
+        crate::bail_if!(
+            attributes.is_empty(),
+            ParseError::expected(
                 vec![
                     "VALID",
                     "CONNECTION",
@@ -182,8 +159,8 @@ impl<'a> Parser<'a> {
                 ],
                 self.peek(),
                 self.position(),
-            ));
-        }
+            )
+        );
 
         Ok(AlterUserStmt {
             tenant,
@@ -194,13 +171,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_create_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
-        if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
-            return Err(ParseError::expected(
-                vec!["AS"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::As)? && !self.consume_ident_ci("AS")?,
+            ParseError::expected(vec!["AS"], self.peek(), self.position(),)
+        );
         let json = self.parse_string()?;
         Ok(QueryExpr::CreateIamPolicy { id, json })
     }
@@ -212,13 +186,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_attach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         let policy_id = self.parse_string()?;
         self.expect(Token::To)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -230,13 +201,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_detach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         let policy_id = self.parse_string()?;
         self.expect(Token::From)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -249,13 +217,10 @@ impl<'a> Parser<'a> {
     pub fn parse_simulate_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let user = self.parse_iam_user_ref()?;
-        if !self.consume_ident_ci("ACTION")? {
-            return Err(ParseError::expected(
-                vec!["ACTION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("ACTION")?,
+            ParseError::expected(vec!["ACTION"], self.peek(), self.position(),)
+        );
         let action = self.parse_iam_action_token()?;
         self.expect(Token::On)?;
         let resource = self.parse_iam_resource_ref()?;
@@ -268,36 +233,24 @@ impl<'a> Parser<'a> {
 
     pub fn parse_migrate_policy_mode(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::Mode)? && !self.consume_ident_ci("MODE")? {
-            return Err(ParseError::expected(
-                vec!["MODE"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::To)? && !self.consume_ident_ci("TO")? {
-            return Err(ParseError::expected(
-                vec!["TO"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::Mode)? && !self.consume_ident_ci("MODE")?,
+            ParseError::expected(vec!["MODE"], self.peek(), self.position(),)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::To)? && !self.consume_ident_ci("TO")?,
+            ParseError::expected(vec!["TO"], self.peek(), self.position(),)
+        );
         let target = self.parse_string()?;
         let dry_run = if self.consume_ident_ci("DRY")? {
-            if !self.consume_ident_ci("RUN")? {
-                return Err(ParseError::expected(
-                    vec!["RUN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("RUN")?,
+                ParseError::expected(vec!["RUN"], self.peek(), self.position(),)
+            );
             true
         } else {
             false
@@ -307,13 +260,10 @@ impl<'a> Parser<'a> {
 
     pub fn parse_lint_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         if self.consume(&Token::Json)? || self.consume_ident_ci("JSON")? {
             let json = self.parse_string()?;
             return Ok(QueryExpr::LintPolicy {
@@ -337,20 +287,14 @@ impl<'a> Parser<'a> {
             return Ok(Some(QueryExpr::ShowPolicies { filter: None }));
         }
         if self.consume_ident_ci("EFFECTIVE")? {
-            if !self.consume_ident_ci("PERMISSIONS")? {
-                return Err(ParseError::expected(
-                    vec!["PERMISSIONS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {
-                return Err(ParseError::expected(
-                    vec!["FOR"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("PERMISSIONS")?,
+                ParseError::expected(vec!["PERMISSIONS"], self.peek(), self.position(),)
+            );
+            crate::bail_if!(
+                !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")?,
+                ParseError::expected(vec!["FOR"], self.peek(), self.position(),)
+            );
             let user = self.parse_iam_user_ref()?;
             let resource = if self.consume(&Token::On)? || self.consume_ident_ci("ON")? {
                 Some(self.parse_iam_resource_ref()?)
@@ -398,13 +342,10 @@ impl<'a> Parser<'a> {
             });
         }
         let kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
-        if !self.consume(&Token::Colon)? {
-            return Err(ParseError::expected(
-                vec![":"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Colon)?,
+            ParseError::expected(vec![":"], self.peek(), self.position(),)
+        );
         let mut name = self.expect_ident_or_keyword()?;
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?;
@@ -614,20 +555,14 @@ impl<'a> Parser<'a> {
 
     fn consume_grant_option_suffix(&mut self) -> Result<bool, ParseError> {
         if self.consume(&Token::With)? {
-            if !self.consume_ident_ci("GRANT")? {
-                return Err(ParseError::expected(
-                    vec!["GRANT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume_ident_ci("OPTION")? {
-                return Err(ParseError::expected(
-                    vec!["OPTION"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("GRANT")?,
+                ParseError::expected(vec!["GRANT"], self.peek(), self.position(),)
+            );
+            crate::bail_if!(
+                !self.consume_ident_ci("OPTION")?,
+                ParseError::expected(vec!["OPTION"], self.peek(), self.position(),)
+            );
             Ok(true)
         } else {
             Ok(false)
@@ -640,12 +575,14 @@ impl<'a> Parser<'a> {
             return Ok(false);
         }
         self.advance()?;
-        if !self.consume_ident_ci("OPTION")? {
-            return Err(ParseError::expected(vec!["OPTION"], self.peek(), saved_pos));
-        }
-        if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {
-            return Err(ParseError::expected(vec!["FOR"], self.peek(), saved_pos));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("OPTION")?,
+            ParseError::expected(vec!["OPTION"], self.peek(), saved_pos)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")?,
+            ParseError::expected(vec!["FOR"], self.peek(), saved_pos)
+        );
         Ok(true)
     }
 }

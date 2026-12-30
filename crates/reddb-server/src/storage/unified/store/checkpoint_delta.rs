@@ -614,16 +614,15 @@ impl VolumeDeltaCoordinator {
         let mut state = self.state.lock();
         let others = state.announced_rows.get(collection).copied().unwrap_or(0);
         let since = usize::try_from(state.announced_rows_ended - ended).unwrap_or(usize::MAX);
-        if rows > room {
-            return Err(NoRoom::ForChanges);
-        }
-        if others.saturating_add(since) > room - rows {
-            return Err(if since > 0 {
+        crate::bail_if!(rows > room, NoRoom::ForChanges);
+        crate::bail_if!(
+            others.saturating_add(since) > room - rows,
+            if since > 0 {
                 NoRoom::CountAgain
             } else {
                 NoRoom::ForAnnounced
-            });
-        }
+            }
+        );
         if let Some(announced) = state.announced_rows.get_mut(collection) {
             *announced += rows;
         } else {
@@ -1321,12 +1320,11 @@ impl VolumeCheckpointTrigger<'_> {
         mut self,
         store: Arc<UnifiedStore>,
     ) -> Result<VolumeDeltaHandoff, Self> {
-        if self.first_publication || self.started || self.handed_off {
-            return Err(self);
-        }
-        if !store.volume_deltas.try_claim(&self.collection) {
-            return Err(self);
-        }
+        crate::bail_if!(
+            self.first_publication || self.started || self.handed_off,
+            self
+        );
+        crate::bail_if!(!store.volume_deltas.try_claim(&self.collection), self);
         self.handed_off = true;
         let collection = std::mem::take(&mut self.collection);
         Ok(VolumeDeltaHandoff {
@@ -2409,9 +2407,8 @@ impl DurableRows {
     }
 
     fn remember(&mut self, collection: &str, record: Vec<u8>, limit: usize) {
-        let frame = match reddb_file::decode_native_entity_record_frame(&record) {
-            Ok(frame) => frame,
-            Err(_) => return,
+        let Ok(frame) = reddb_file::decode_native_entity_record_frame(&record) else {
+            return;
         };
         let entity = frame.map_or(record.as_slice(), |frame| frame.entity);
         let Ok(Some(id)) = super::checkpoint_wal::table_row_id(entity) else {
@@ -4212,15 +4209,12 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
+            let cnt = rt.rows("SELECT COUNT(*) AS c FROM blobs")[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(640)));
             for id in [1u64, 40, 41, 320, 640] {
-                let body = rt
-                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .result
-                    .records[0]
+                let body = rt.rows(&format!("SELECT body FROM blobs WHERE id = {id}"))[0]
                     .get("body")
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
@@ -4304,15 +4298,12 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
+            let cnt = rt.rows("SELECT COUNT(*) AS c FROM blobs")[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(1245)));
             for id in 50u64..60 {
-                let body = rt
-                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .result
-                    .records[0]
+                let body = rt.rows(&format!("SELECT body FROM blobs WHERE id = {id}"))[0]
                     .get("body")
                     .cloned();
                 assert_eq!(
@@ -4321,10 +4312,7 @@ mod tests {
                 );
             }
             for id in [41u64, 645, 646, 1245] {
-                let body = rt
-                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .result
-                    .records[0]
+                let body = rt.rows(&format!("SELECT body FROM blobs WHERE id = {id}"))[0]
                     .get("body")
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
@@ -4479,15 +4467,12 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
+            let cnt = rt.rows("SELECT COUNT(*) AS c FROM blobs")[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(640)));
             for id in [1u64, 40, 41, 320, 640] {
-                let body = rt
-                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .result
-                    .records[0]
+                let body = rt.rows(&format!("SELECT body FROM blobs WHERE id = {id}"))[0]
                     .get("body")
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));

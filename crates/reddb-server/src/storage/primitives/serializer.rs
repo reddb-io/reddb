@@ -24,21 +24,20 @@ impl Serializer {
     }
 
     pub fn deserialize(buf: &[u8]) -> io::Result<Record> {
-        if buf.len() < 4 {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            buf.len() < 4,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Buffer too small for key length",
-            ));
-        }
+            )
+        );
 
         let key_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
 
-        if buf.len() < 4 + key_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Buffer too small for key",
-            ));
-        }
+        crate::bail_if!(
+            buf.len() < 4 + key_len,
+            io::Error::new(io::ErrorKind::InvalidData, "Buffer too small for key",)
+        );
 
         let key = buf[4..4 + key_len].to_vec();
         let value = buf[4 + key_len..].to_vec();
@@ -60,12 +59,10 @@ impl Serializer {
     }
 
     pub fn deserialize_u64(buf: &[u8]) -> io::Result<u64> {
-        if buf.len() != 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid u64 buffer size",
-            ));
-        }
+        crate::bail_if!(
+            buf.len() != 8,
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid u64 buffer size",)
+        );
         Ok(u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]))

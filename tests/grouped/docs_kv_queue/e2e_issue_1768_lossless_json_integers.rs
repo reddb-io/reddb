@@ -18,9 +18,7 @@ fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
 }
 
 fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| match record.get(alias) {
             Some(Value::Text(value)) => value.to_string(),
@@ -30,9 +28,7 @@ fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
 }
 
 fn explain_ops(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.exec(&format!("EXPLAIN {sql}"))
-        .result
-        .records
+    rt.rows(&format!("EXPLAIN {sql}"))
         .iter()
         .filter_map(|record| match record.get("op") {
             Some(Value::Text(value)) => Some(value.to_string()),
@@ -204,13 +200,12 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
 #[test]
 fn document_index_keeps_mixed_numeric_matches() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT mixed_numbers").expect("");
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT mixed_numbers");
+    rt.exec(
         r#"INSERT INTO mixed_numbers DOCUMENT VALUES
         ({"name":"integer","n":10}),
         ({"name":"text","n":"10"}), ({"name":"other","n":11})"#,
-    )
-    .expect("");
+    );
 
     let mut before = select_texts(
         &rt,
@@ -219,8 +214,7 @@ fn document_index_keeps_mixed_numeric_matches() {
     );
     before.sort();
     assert_eq!(before, vec!["integer", "text"]);
-    rt.execute_query("CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)")
-        .expect("");
+    rt.exec("CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)");
     let mut names = select_texts(
         &rt,
         "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10",
@@ -229,12 +223,10 @@ fn document_index_keeps_mixed_numeric_matches() {
     names.sort();
     assert_eq!(names, before);
     for value in [Value::Integer(10), Value::text("10")] {
-        let page = rt
-            .execute_query_with_params(
-                "SELECT body.name AS name FROM mixed_numbers WHERE body.n = $1",
-                &[value],
-            )
-            .expect("");
+        let page = rt.exec_params(
+            "SELECT body.name AS name FROM mixed_numbers WHERE body.n = $1",
+            &[value],
+        );
         assert_eq!(page.result.records.len(), before.len());
     }
 }

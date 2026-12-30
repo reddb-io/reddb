@@ -33,7 +33,7 @@ const LISTS: &[&str] = &[
 ];
 
 fn setup() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     for name in ["hid", "open"] {
         for sql in [
             format!("CREATE TABLE {name}_rows (id INT, word TEXT)"),

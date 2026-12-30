@@ -51,7 +51,7 @@ fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {

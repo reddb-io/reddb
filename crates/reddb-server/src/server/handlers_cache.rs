@@ -135,9 +135,10 @@ impl RedDBServer {
         let cache = self.runtime.result_blob_cache();
         let result = match operation {
             "put" => {
-                if request.body.len() > VALUE_BYTES_MAX * 2 {
-                    return Err(json_error(413, "cache request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > VALUE_BYTES_MAX * 2,
+                    json_error(413, "cache request is too large")
+                );
                 let input: CachePutInput = cache_json(request.body)?;
                 let value = cache::decode_blob(&input.value)
                     .map_err(|(code, msg)| json_error(code, msg))?;
@@ -169,9 +170,10 @@ impl RedDBServer {
                 });
             }
             "mget" => {
-                if request.body.len() > BATCH_KEYS_BODY_BYTES_MAX {
-                    return Err(json_error(413, "cache batch request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > BATCH_KEYS_BODY_BYTES_MAX,
+                    json_error(413, "cache batch request is too large")
+                );
                 let input: CacheMgetInput = cache_json(request.body)?;
                 validate_batch_count(input.keys.len())?;
                 let mut key_bytes = 0usize;
@@ -205,9 +207,10 @@ impl RedDBServer {
                 });
             }
             "mput" => {
-                if request.body.len() > BATCH_VALUE_BYTES_MAX * 2 {
-                    return Err(json_error(413, "cache batch request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > BATCH_VALUE_BYTES_MAX * 2,
+                    json_error(413, "cache batch request is too large")
+                );
                 let input: CacheMputInput = cache_json(request.body)?;
                 validate_batch_count(input.entries.len())?;
                 let mut decoded = Vec::with_capacity(input.entries.len());
@@ -218,9 +221,10 @@ impl RedDBServer {
                     let value = cache::decode_blob(&entry.value)
                         .map_err(|(code, msg)| json_error(code, msg))?;
                     total_bytes = total_bytes.saturating_add(value.len());
-                    if total_bytes > BATCH_VALUE_BYTES_MAX {
-                        return Err(json_error(413, "cache batch values are too large"));
-                    }
+                    crate::bail_if!(
+                        total_bytes > BATCH_VALUE_BYTES_MAX,
+                        json_error(413, "cache batch values are too large")
+                    );
                     decoded.push((
                         entry.key,
                         value,
@@ -255,12 +259,13 @@ impl RedDBServer {
                 let choices = usize::from(input.ttl_ms.is_some())
                     + usize::from(input.expires_at_unix_ms.is_some())
                     + usize::from(input.persist == Some(true));
-                if choices != 1 || input.persist == Some(false) {
-                    return Err(json_error(
+                crate::bail_if!(
+                    choices != 1 || input.persist == Some(false),
+                    json_error(
                         400,
                         "set exactly one of ttl_ms, expires_at_unix_ms or persist=true",
-                    ));
-                }
+                    )
+                );
                 let updated = if let Some(ttl_ms) = input.ttl_ms {
                     cache.expire(&namespace, &key, ttl_ms)
                 } else if let Some(expires_at) = input.expires_at_unix_ms {
@@ -316,18 +321,15 @@ impl RedDBServer {
                 role,
             })
         });
-        if (self
-            .auth_store
-            .as_ref()
-            .is_some_and(|store| store.is_enabled())
-            || self.runtime.oauth_validator().is_some())
-            && caller.is_none()
-        {
-            return Err(json_error(
-                401,
-                "cache access requires an authenticated user",
-            ));
-        }
+        crate::bail_if!(
+            (self
+                .auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled())
+                || self.runtime.oauth_validator().is_some())
+                && caller.is_none(),
+            json_error(401, "cache access requires an authenticated user",)
+        );
         let tenant = caller
             .as_ref()
             .and_then(|caller| caller.id.tenant.as_deref());
@@ -337,12 +339,10 @@ impl RedDBServer {
             } else {
                 caller.role.can_write()
             };
-            if !allowed {
-                return Err(json_error(
-                    403,
-                    "cache operation is not allowed for this role",
-                ));
-            }
+            crate::bail_if!(
+                !allowed,
+                json_error(403, "cache operation is not allowed for this role",)
+            );
             if let Some(store) = self
                 .auth_store
                 .as_ref()
@@ -363,15 +363,16 @@ impl RedDBServer {
                     principal_is_platform_scoped: tenant.is_none(),
                     ..Default::default()
                 };
-                if !store.check_policy_authz_with_role(
-                    &caller.id,
-                    action,
-                    &resource,
-                    &context,
-                    caller.role,
-                ) {
-                    return Err(json_error(403, "cache operation denied by IAM policy"));
-                }
+                crate::bail_if!(
+                    !store.check_policy_authz_with_role(
+                        &caller.id,
+                        action,
+                        &resource,
+                        &context,
+                        caller.role,
+                    ),
+                    json_error(403, "cache operation denied by IAM policy")
+                );
             }
         }
         Ok(match tenant {
@@ -390,12 +391,10 @@ fn cache_segment(value: Option<&str>, limit: usize) -> Result<String, HttpRespon
 }
 
 fn validate_batch_count(count: usize) -> Result<(), HttpResponse> {
-    if count == 0 || count > BATCH_ITEMS_MAX {
-        return Err(json_error(
-            400,
-            "cache batch must contain between 1 and 256 items",
-        ));
-    }
+    crate::bail_if!(
+        count == 0 || count > BATCH_ITEMS_MAX,
+        json_error(400, "cache batch must contain between 1 and 256 items",)
+    );
     Ok(())
 }
 
@@ -441,7 +440,7 @@ mod tests {
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
 
     fn server() -> RedDBServer {
-        RedDBServer::new(RedDBRuntime::in_memory().expect(""))
+        RedDBServer::new(RedDBRuntime::mem())
     }
 
     fn request(

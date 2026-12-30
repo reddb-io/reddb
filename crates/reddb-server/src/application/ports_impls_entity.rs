@@ -71,9 +71,10 @@ pub(crate) fn ensure_insert_entity_rls(
     )? {
         Ok(())
     } else {
-        Err(crate::RedDBError::Query(format!(
+        Err(crate::err!(
+            Query,
             "insert into collection '{collection}' denied by row-level security"
-        )))
+        ))
     }
 }
 
@@ -93,9 +94,10 @@ fn ensure_insert_vector_rls(
     )? {
         return Ok(());
     }
-    Err(crate::RedDBError::Query(format!(
+    Err(crate::err!(
+        Query,
         "insert into collection '{collection}' denied by row-level security"
-    )))
+    ))
 }
 
 pub(crate) fn ensure_insert_node_rls(
@@ -305,12 +307,7 @@ fn dedupe_modified_columns(mut modified_columns: Vec<String>) -> Vec<String> {
 }
 
 fn reject_document_array_position_path(path: &[String]) -> RedDBResult<()> {
-    if path.iter().any(|segment| segment.parse::<usize>().is_ok()) {
-        return Err(crate::RedDBError::Query(
-            "array positional document patch paths are unsupported; replace the array or full document body instead"
-                .to_string(),
-        ));
-    }
+    crate::bail_if!(path.iter().any(|segment| segment.parse::<usize>().is_ok()), crate::RedDBError::query("array positional document patch paths are unsupported; replace the array or full document body instead"));
     Ok(())
 }
 
@@ -319,11 +316,9 @@ fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) 
         return Ok(());
     }
     let scalar_error = |prefix: &str| {
-        crate::RedDBError::Query(format!(
-            "cannot set nested path '{}': '{}' is not an object; setting a path through a non-object value is unsupported — replace that value or the full document body instead",
+        crate::err!(Query, "cannot set nested path '{}': '{}' is not an object; setting a path through a non-object value is unsupported — replace that value or the full document body instead",
             path.join("."),
-            prefix
-        ))
+            prefix)
     };
     let mut current = body;
     for (idx, segment) in path[..path.len() - 1].iter().enumerate() {
@@ -335,9 +330,10 @@ fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) 
             None => return Ok(()),
         }
     }
-    if !matches!(current, JsonValue::Object(_)) {
-        return Err(scalar_error(&path[..path.len() - 1].join(".")));
-    }
+    crate::bail_if!(
+        !matches!(current, JsonValue::Object(_)),
+        scalar_error(&path[..path.len() - 1].join("."))
+    );
     Ok(())
 }
 
@@ -362,13 +358,12 @@ fn document_body_from_row(
             if let Some(body) = crate::document_body::decode_container_to_stored_json(bytes) {
                 Ok(body)
             } else {
-                crate::json::from_slice(bytes).map_err(|err| {
-                    crate::RedDBError::Query(format!("failed to decode document body: {err}"))
-                })
+                crate::json::from_slice(bytes)
+                    .map_err(|err| crate::err!(Query, "failed to decode document body: {err}"))
             }
         }
-        Some(_) => Err(crate::RedDBError::Query(
-            "document body field must contain JSON".to_string(),
+        Some(_) => Err(crate::RedDBError::query(
+            "document body field must contain JSON",
         )),
         None => Ok(JsonValue::Object(Default::default())),
     }
@@ -377,18 +372,19 @@ fn document_body_from_row(
 fn document_body_from_assignment(value: &Value) -> RedDBResult<JsonValue> {
     match value {
         Value::Json(bytes) | Value::Blob(bytes) => crate::json::from_slice(bytes)
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
+            .map_err(|err| crate::err!(Query, "invalid JSON body: {err}")),
         Value::Text(text) => crate::json::from_str(text.as_ref())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
+            .map_err(|err| crate::err!(Query, "invalid JSON body: {err}")),
         Value::Integer(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
+            .map_err(|err| crate::err!(Query, "invalid JSON body: {err}")),
         Value::UnsignedInteger(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
+            .map_err(|err| crate::err!(Query, "invalid JSON body: {err}")),
         Value::Float(value) => crate::json::from_str(&value.to_string())
-            .map_err(|err| crate::RedDBError::Query(format!("invalid JSON body: {err}"))),
-        other => Err(crate::RedDBError::Query(format!(
+            .map_err(|err| crate::err!(Query, "invalid JSON body: {err}")),
+        other => Err(crate::err!(
+            Query,
             "column 'body' expected JSON body, got {other:?}"
-        ))),
+        )),
     }
 }
 
@@ -556,11 +552,11 @@ impl RedDBRuntime {
 
         let db = self.db();
         let store = db.store();
-        if store.get_collection(&collection).is_none() {
-            return Err(crate::RedDBError::NotFound(format!(
-                "collection not found: {collection}"
-            )));
-        }
+        crate::bail_if!(
+            store.get_collection(&collection).is_none(),
+            NotFound,
+            "collection not found: {collection}"
+        );
 
         let mut patch_metadata: Option<crate::storage::unified::Metadata> = None;
         let mut metadata_changed = false;
@@ -618,9 +614,7 @@ impl RedDBRuntime {
                         op.path.remove(0);
                     }
                     let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
+                        return Err(crate::RedDBError::query("patch path cannot be empty"));
                     };
 
                     match root {
@@ -630,57 +624,48 @@ impl RedDBRuntime {
                                     PatchEntityOperationType::Set
                                     | PatchEntityOperationType::Replace => {
                                         let Some(value) = op.value.take() else {
-                                            return Err(crate::RedDBError::Query(
-                                                "document body replacement requires a value"
-                                                    .to_string(),
+                                            return Err(crate::RedDBError::query(
+                                                "document body replacement requires a value",
                                             ));
                                         };
                                         document_body_replace = Some(value);
                                     }
                                     PatchEntityOperationType::Unset => {
-                                        return Err(crate::RedDBError::Query(
-                                            "document body cannot be unset; replace it instead"
-                                                .to_string(),
+                                        return Err(crate::RedDBError::query(
+                                            "document body cannot be unset; replace it instead",
                                         ));
                                     }
                                 }
                                 continue;
                             }
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "document body patch paths require a nested key; use payload.body for full replacement"
-                                        .to_string(),
-                                ));
-                            }
+                            crate::bail_if!(op.path.len() < 2, crate::RedDBError::query("document body patch paths require a nested key; use payload.body for full replacement"));
                             op.path.remove(0);
                             reject_document_array_position_path(&op.path)?;
                             document_body_ops.push(op);
                         }
                         "fields" | "named" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'fields' requires a nested key"
+                                )
+                            );
                             if row_contract_timestamps {
                                 let leaf = op.path.get(1).map(String::as_str);
-                                if matches!(leaf, Some("created_at") | Some("updated_at")) {
-                                    return Err(crate::RedDBError::Query(format!(
-                                        "collection '{}' manages '{}' automatically — do not set it in UPDATE",
+                                crate::bail_if!(matches!(leaf, Some("created_at") | Some("updated_at")), Query, "collection '{}' manages '{}' automatically — do not set it in UPDATE",
                                         collection,
-                                        leaf.unwrap_or("")
-                                    )));
-                                }
+                                        leaf.unwrap_or(""));
                             }
                             op.path.remove(0);
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'metadata' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             metadata_ops.push(op);
                         }
@@ -759,23 +744,20 @@ impl RedDBRuntime {
                 {
                     if row_contract_timestamps {
                         for key in fields.keys() {
-                            if key == "created_at" || key == "updated_at" {
-                                return Err(crate::RedDBError::Query(format!(
-                                    "collection '{}' manages '{}' automatically — do not set it in UPDATE",
-                                    collection, key
-                                )));
-                            }
+                            crate::bail_if!(key == "created_at" || key == "updated_at", Query, "collection '{}' manages '{}' automatically — do not set it in UPDATE",
+                                    collection, key);
                         }
                     }
                     context_index_dirty = true;
                     if is_document_collection {
                         let mut body = document_body_from_row(row)?;
                         if let Some(patch) = fields.get("body") {
-                            if !matches!(patch, JsonValue::Object(_)) {
-                                return Err(crate::RedDBError::Query(
-                                    "field 'body' of a document must be an object".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                !matches!(patch, JsonValue::Object(_)),
+                                crate::RedDBError::query(
+                                    "field 'body' of a document must be an object"
+                                )
+                            );
                             apply_document_json_merge_patch(&mut body, patch)?;
                         }
                         if let JsonValue::Object(map) = &mut body {
@@ -867,36 +849,37 @@ impl RedDBRuntime {
 
                 for mut op in operations {
                     let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
+                        return Err(crate::RedDBError::query("patch path cannot be empty"));
                     };
 
                     match root {
                         "fields" | "properties" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'fields' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'metadata' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             metadata_ops.push(op);
                         }
                         "node_type" => {
-                            if op.path.len() != 1 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'node_type' does not allow nested keys".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() != 1,
+                                crate::RedDBError::query(
+                                    "patch path 'node_type' does not allow nested keys"
+                                )
+                            );
                             op.path.clear();
                             node_type_ops.push(op);
                         }
@@ -911,19 +894,19 @@ impl RedDBRuntime {
                 for op in node_type_ops {
                     context_index_dirty = true;
                     let value = op.value.ok_or_else(|| {
-                        crate::RedDBError::Query("node_type operations require a value".into())
+                        crate::RedDBError::query("node_type operations require a value")
                     })?;
 
                     match op.op {
                         PatchEntityOperationType::Unset => {
-                            return Err(crate::RedDBError::Query(
-                                "node_type cannot be unset through patch operations".to_string(),
+                            return Err(crate::RedDBError::query(
+                                "node_type cannot be unset through patch operations",
                             ));
                         }
                         PatchEntityOperationType::Set | PatchEntityOperationType::Replace => {
                             let Some(node_type) = value.as_str() else {
-                                return Err(crate::RedDBError::Query(
-                                    "node_type operation requires a text value".to_string(),
+                                return Err(crate::RedDBError::query(
+                                    "node_type operation requires a text value",
                                 ));
                             };
                             graph_node_type = Some(node_type.to_string());
@@ -968,36 +951,37 @@ impl RedDBRuntime {
 
                 for mut op in operations {
                     let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
+                        return Err(crate::RedDBError::query("patch path cannot be empty"));
                     };
 
                     match root {
                         "fields" | "properties" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'fields' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             field_ops.push(op);
                         }
                         "weight" => {
-                            if op.path.len() != 1 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'weight' does not allow nested keys".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() != 1,
+                                crate::RedDBError::query(
+                                    "patch path 'weight' does not allow nested keys"
+                                )
+                            );
                             op.path.clear();
                             weight_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'metadata' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             metadata_ops.push(op);
                         }
@@ -1017,19 +1001,19 @@ impl RedDBRuntime {
                 for op in weight_ops {
                     context_index_dirty = true;
                     let value = op.value.ok_or_else(|| {
-                        crate::RedDBError::Query("weight operations require a value".into())
+                        crate::RedDBError::query("weight operations require a value")
                     })?;
 
                     match op.op {
                         PatchEntityOperationType::Unset => {
-                            return Err(crate::RedDBError::Query(
-                                "weight cannot be unset through patch operations".to_string(),
+                            return Err(crate::RedDBError::query(
+                                "weight cannot be unset through patch operations",
                             ));
                         }
                         PatchEntityOperationType::Set | PatchEntityOperationType::Replace => {
                             let Some(weight) = value.as_f64() else {
-                                return Err(crate::RedDBError::Query(
-                                    "weight operation requires a numeric value".to_string(),
+                                return Err(crate::RedDBError::query(
+                                    "weight operation requires a numeric value",
                                 ));
                             };
                             graph_edge_weight = Some(weight as f32);
@@ -1069,37 +1053,37 @@ impl RedDBRuntime {
 
                 for mut op in operations {
                     let Some(root) = op.path.first().map(String::as_str) else {
-                        return Err(crate::RedDBError::Query(
-                            "patch path cannot be empty".to_string(),
-                        ));
+                        return Err(crate::RedDBError::query("patch path cannot be empty"));
                     };
 
                     match root {
                         "fields" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'fields' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'fields' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             let Some(target) = op.path.first().map(String::as_str) else {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path requires a target under fields".to_string(),
+                                return Err(crate::RedDBError::query(
+                                    "patch path requires a target under fields",
                                 ));
                             };
-                            if !matches!(target, "dense" | "content" | "sparse") {
-                                return Err(crate::RedDBError::Query(format!(
-                                    "unsupported vector patch target '{target}'"
-                                )));
-                            }
+                            crate::bail_if!(
+                                !matches!(target, "dense" | "content" | "sparse"),
+                                Query,
+                                "unsupported vector patch target '{target}'"
+                            );
                             field_ops.push(op);
                         }
                         "metadata" => {
-                            if op.path.len() < 2 {
-                                return Err(crate::RedDBError::Query(
-                                    "patch path 'metadata' requires a nested key".to_string(),
-                                ));
-                            }
+                            crate::bail_if!(
+                                op.path.len() < 2,
+                                crate::RedDBError::query(
+                                    "patch path 'metadata' requires a nested key"
+                                )
+                            );
                             op.path.remove(0);
                             metadata_ops.push(op);
                         }
@@ -1125,15 +1109,11 @@ impl RedDBRuntime {
                         .keys()
                         .find(|name| !matches!(name.as_str(), "content" | "dense"))
                     {
-                        return Err(crate::RedDBError::Query(format!(
-                            "unknown field '{name}' of a vector: 'fields' can have 'content' and 'dense'"
-                        )));
+                        crate::bail!(Query, "unknown field '{name}' of a vector: 'fields' can have 'content' and 'dense'");
                     }
                     if let Some(content) = fields.get("content") {
                         let Some(content) = content.as_str() else {
-                            return Err(crate::RedDBError::Query(
-                                "field 'content' must be a text".to_string(),
-                            ));
+                            return Err(crate::RedDBError::query("field 'content' must be a text"));
                         };
                         vector.content = Some(content.to_string());
                     }
@@ -1141,15 +1121,13 @@ impl RedDBRuntime {
                         vector.dense = dense
                             .as_array()
                             .ok_or_else(|| {
-                                crate::RedDBError::Query(
-                                    "field 'dense' must be an array".to_string(),
-                                )
+                                crate::RedDBError::query("field 'dense' must be an array")
                             })?
                             .iter()
                             .map(|value| {
                                 value.as_f64().map(|value| value as f32).ok_or_else(|| {
-                                    crate::RedDBError::Query(
-                                        "field 'dense' must contain only numbers".to_string(),
+                                    crate::RedDBError::query(
+                                        "field 'dense' must contain only numbers",
                                     )
                                 })
                             })
@@ -1171,9 +1149,8 @@ impl RedDBRuntime {
             }
             crate::storage::EntityData::TimeSeries(_)
             | crate::storage::EntityData::QueueMessage(_) => {
-                return Err(crate::RedDBError::Query(
-                    "patch operations are not supported for TimeSeries or QueueMessage entities"
-                        .to_string(),
+                return Err(crate::RedDBError::query(
+                    "patch operations are not supported for TimeSeries or QueueMessage entities",
                 ));
             }
         }
@@ -1295,9 +1272,7 @@ impl RedDBRuntime {
         let db = self.db();
         let store = db.store();
         let Some(_) = store.get_collection(&collection) else {
-            return Err(crate::RedDBError::NotFound(format!(
-                "collection not found: {collection}"
-            )));
+            crate::bail!(NotFound, "collection not found: {collection}");
         };
 
         let mut replaced_entity = Some(entity.clone());
@@ -1312,8 +1287,8 @@ impl RedDBRuntime {
         let pre_mutation_fields = entity_row_fields_snapshot(&entity);
 
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
-            return Err(crate::RedDBError::Query(
-                "SQL row update fast path requires a row entity".to_string(),
+            return Err(crate::RedDBError::query(
+                "SQL row update fast path requires a row entity",
             ));
         };
 
@@ -1534,23 +1509,20 @@ impl RedDBRuntime {
         let publication = store.vault_publication_lock.lock();
         let collection = &applied[0].collection;
         let Some(manager) = store.get_collection(collection) else {
-            return Err(crate::RedDBError::NotFound(format!(
-                "collection not found: {collection}"
-            )));
+            crate::bail!(NotFound, "collection not found: {collection}");
         };
 
         let epoch = self.vcs_writer_epoch(collection)?;
-        if epoch.is_some_and(|epoch| {
-            applied.iter().any(|item| {
-                item.entity
-                    .branch_version()
-                    .is_none_or(|version| version.origin != epoch)
-            })
-        }) {
-            return Err(crate::RedDBError::InvalidOperation(
-                "branch changed during update; retry the statement".into(),
-            ));
-        }
+        crate::bail_if!(
+            epoch.is_some_and(|epoch| {
+                applied.iter().any(|item| {
+                    item.entity
+                        .branch_version()
+                        .is_none_or(|version| version.origin != epoch)
+                })
+            }),
+            crate::RedDBError::invalid_op("branch changed during update; retry the statement")
+        );
         let mut ordinary = Vec::with_capacity(applied.len());
         self.check_autocommit_update_predecessors(&manager, epoch, applied)?;
         let can_defer_embedded_wait = applied.len() == 1
@@ -1579,14 +1551,12 @@ impl RedDBRuntime {
                         old_version.set_xmax(item.entity.xmin);
                     }
                 }
-                if item.autocommit_update.is_some()
-                    && crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-                    && !crate::runtime::mvcc_lifecycle::autocommit_update_capture_available()
-                {
-                    return Err(crate::RedDBError::Internal(
-                        "missing autocommit update WAL scope".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    item.autocommit_update.is_some()
+                        && crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+                        && !crate::runtime::mvcc_lifecycle::autocommit_update_capture_available(),
+                    crate::RedDBError::internal("missing autocommit update WAL scope")
+                );
                 let persist_outcome = if can_defer_embedded_wait {
                     match store.install_versioned_table_row_update_enqueued(
                         collection,
@@ -1712,7 +1682,7 @@ impl RedDBRuntime {
         for item in &ordinary {
             store
                 .ensure_stored_update_protected(collection, &item.entity)
-                .map_err(|err| crate::RedDBError::Query(err.to_string()))?;
+                .map_err(crate::RedDBError::query)?;
         }
         manager
             .update_hot_batch_with_metadata(ordinary.iter().map(|item| {
@@ -1726,7 +1696,7 @@ impl RedDBRuntime {
                     },
                 )
             }))
-            .map_err(|err| crate::RedDBError::Query(err.to_string()))?;
+            .map_err(crate::RedDBError::query)?;
         let indexed_cols = self
             .index_store_ref()
             .indexed_columns_set(collection.as_str());
@@ -1746,8 +1716,7 @@ impl RedDBRuntime {
         } else {
             crate::storage::unified::UnifiedStore::persist_entity_refs_to_pager
         };
-        persist_fn(store.as_ref(), collection, &entity_refs)
-            .map_err(|err| crate::RedDBError::Internal(err.to_string()))
+        persist_fn(store.as_ref(), collection, &entity_refs).map_err(crate::RedDBError::internal)
     }
 
     pub(crate) fn flush_applied_entity_mutation(
@@ -1862,18 +1831,19 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
-        if !crate::runtime::rls_injection::changed_entity_passes_rls(
-            self,
-            &applied.collection,
-            &applied.entity,
-            applied
-                .replaced_entity
-                .as_ref()
-                .map_or(applied.id, |entity| entity.id),
-            applied.metadata.as_ref(),
-        )? {
-            return Err(crate::RedDBError::NotFound("entity not found".into()));
-        }
+        crate::bail_if!(
+            !crate::runtime::rls_injection::changed_entity_passes_rls(
+                self,
+                &applied.collection,
+                &applied.entity,
+                applied
+                    .replaced_entity
+                    .as_ref()
+                    .map_or(applied.id, |entity| entity.id),
+                applied.metadata.as_ref(),
+            )?,
+            crate::RedDBError::not_found("entity not found")
+        );
         self.validate_entity_changes(
             &applied.collection,
             &[&applied.entity],
@@ -1962,12 +1932,12 @@ fn ensure_non_tree_reserved_metadata_patch_paths(
 }
 
 fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
-    if key.starts_with(TREE_METADATA_PREFIX) {
-        return Err(crate::RedDBError::Query(format!(
-            "metadata key '{}' is reserved for managed trees",
-            key
-        )));
-    }
+    crate::bail_if!(
+        key.starts_with(TREE_METADATA_PREFIX),
+        Query,
+        "metadata key '{}' is reserved for managed trees",
+        key
+    );
     Ok(())
 }
 
@@ -1981,12 +1951,12 @@ fn ensure_non_tree_reserved_metadata_entries(
 }
 
 fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
-    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
-        return Err(crate::RedDBError::Query(format!(
-            "edge label '{}' is reserved for managed trees",
-            TREE_CHILD_EDGE_LABEL
-        )));
-    }
+    crate::bail_if!(
+        label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL),
+        Query,
+        "edge label '{}' is reserved for managed trees",
+        TREE_CHILD_EDGE_LABEL
+    );
     Ok(())
 }
 
@@ -2325,7 +2295,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         runtime.add_rows(&collection, "table", entities.len(), false, None, || {
             store
                 .bulk_insert(&collection, entities)
-                .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))
+                .map_err(|e| crate::err!(Internal, "{e:?}"))
         })?;
 
     if !hypertable_timestamps.is_empty() {
@@ -2550,12 +2520,13 @@ impl RuntimeEntityPort for RedDBRuntime {
             Vec::with_capacity(input.rows.len());
         let mut mutation_rows = mutation_rows;
         for row in input.rows {
-            if row.collection != collection {
-                return Err(crate::RedDBError::Query(format!(
-                    "batch row collection mismatch: expected '{}', got '{}'",
-                    collection, row.collection
-                )));
-            }
+            crate::bail_if!(
+                row.collection != collection,
+                Query,
+                "batch row collection mismatch: expected '{}', got '{}'",
+                collection,
+                row.collection
+            );
             let mut metadata = row.metadata;
             default_ttl_plan.apply(&mut metadata);
             mutation_rows.push(crate::runtime::mutation::MutationRow {
@@ -2736,9 +2707,8 @@ impl RuntimeEntityPort for RedDBRuntime {
                     .map(|(key, value)| (key, JsonValue::String(value)))
                     .collect(),
             );
-            let tags_bytes = json_to_vec(&tags_json).map_err(|err| {
-                crate::RedDBError::Query(format!("failed to serialize timeseries tags: {err}"))
-            })?;
+            let tags_bytes = json_to_vec(&tags_json)
+                .map_err(|err| crate::err!(Query, "failed to serialize timeseries tags: {err}"))?;
             fields.push(("tags".to_string(), reddb_types::Value::Json(tags_bytes)));
         }
 
@@ -2868,8 +2838,7 @@ impl RedDBRuntime {
                     let body = crate::document_body::serialize_document_body(&input.body, binary)?;
                     vec![("body".to_string(), Value::Json(body))]
                 } else {
-                    let bytes = json_to_vec(&input.body)
-                        .map_err(|err| crate::RedDBError::Query(err.to_string()))?;
+                    let bytes = json_to_vec(&input.body).map_err(crate::RedDBError::query)?;
                     let mut fields = vec![("body".to_string(), Value::Json(bytes))];
                     crate::runtime::mutation::enforce_tenant_fields(
                         self,
@@ -3105,9 +3074,7 @@ impl RedDBRuntime {
         let db = self.db();
         let store = db.store();
         let Some(_) = store.get_collection(&collection) else {
-            return Err(crate::RedDBError::NotFound(format!(
-                "collection not found: {collection}"
-            )));
+            crate::bail!(NotFound, "collection not found: {collection}");
         };
         let _held = self.hold_row(&collection, id, reservation)?;
         let (entity, _snapshot) = self.held_mutation_target(
@@ -3117,22 +3084,19 @@ impl RedDBRuntime {
             reviewed,
         )?;
         let Some(entity) = entity else {
-            return Err(crate::RedDBError::NotFound(format!(
-                "entity not found: {}",
-                id.raw()
-            )));
+            crate::bail!(NotFound, "entity not found: {}", id.raw());
         };
-        if !crate::runtime::rls_injection::entity_passes_rls_action(
-            self,
-            &collection,
-            reddb_rql::ast::PolicyAction::Update,
-            &entity,
-        )? {
-            return Err(crate::RedDBError::NotFound(format!(
-                "entity not found: {}",
-                id.raw()
-            )));
-        }
+        crate::bail_if!(
+            !crate::runtime::rls_injection::entity_passes_rls_action(
+                self,
+                &collection,
+                reddb_rql::ast::PolicyAction::Update,
+                &entity,
+            )?,
+            NotFound,
+            "entity not found: {}",
+            id.raw()
+        );
         let keeps_old_version =
             is_table_row(&entity) || self.update_keeps_old_version(&collection)?;
         let patch = || {
@@ -3212,16 +3176,16 @@ impl RedDBRuntime {
             reviewed.is_none() && self.collection_has_delete_subscriptions(&input.collection);
         let by_batch = send_events || self.update_keeps_old_version(&input.collection)?;
         if by_batch || (reviewed.is_none() && is_table_row(&entity)) {
-            if by_batch
-                && self
-                    .db()
-                    .collection_contract_arc(&input.collection)
-                    .is_some_and(|contract| contract.append_only)
-            {
-                return Err(crate::RedDBError::InvalidOperation(
-                    "append-only collections require their native retirement operation".into(),
-                ));
-            }
+            crate::bail_if!(
+                by_batch
+                    && self
+                        .db()
+                        .collection_contract_arc(&input.collection)
+                        .is_some_and(|contract| contract.append_only),
+                crate::RedDBError::invalid_op(
+                    "append-only collections require their native retirement operation"
+                )
+            );
             self.validate_entity_changes(&input.collection, &[], &[entity.id])?;
             let affected = self.log_with_transaction(|| {
                 let deleted = self.delete_entities_batch_holding(
@@ -3626,10 +3590,13 @@ impl RedDBRuntime {
         for (row_index, row) in rows.iter().enumerate() {
             let val = match row.get(pk_slot) {
                 Some(Value::Null) | None if pk_rule.primary_key => {
-                    return Err(crate::RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "primary key '{}' in collection '{}' requires non-null column '{}'",
-                        pk_rule.name, collection, pk_rule.columns[0]
-                    )));
+                        pk_rule.name,
+                        collection,
+                        pk_rule.columns[0]
+                    );
                 }
                 Some(Value::Null) | None => {
                     return Ok(ParallelColumnarBatchResult::Fallback(rows));
@@ -3643,13 +3610,11 @@ impl RedDBRuntime {
                             if v > prev_v {
                                 *max_seen = Some((v, row_index));
                             } else if v == prev_v {
-                                return Err(crate::RedDBError::Query(format!(
-                                    "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                     pk_rule.name,
                                     collection,
                                     prev_idx + 1,
-                                    row_index + 1
-                                )));
+                                    row_index + 1);
                             } else {
                                 let mut map = std::collections::HashMap::with_capacity(n);
                                 for (p_idx, prior) in rows[..row_index].iter().enumerate() {
@@ -3660,13 +3625,11 @@ impl RedDBRuntime {
                                     }
                                 }
                                 if let Some(prev) = map.insert(v, row_index) {
-                                    return Err(crate::RedDBError::Query(format!(
-                                        "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                                    crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                         pk_rule.name,
                                         collection,
                                         prev + 1,
-                                        row_index + 1
-                                    )));
+                                        row_index + 1);
                                 }
                                 seen = IntraBatchSeen::MapI64(map);
                             }
@@ -3690,13 +3653,11 @@ impl RedDBRuntime {
                         let enc = crate::runtime::value_to_bytes_cow(val, &mut stack);
                         key_buf.extend_from_slice(&enc);
                         if let Some(prev) = map.insert(key_buf.clone(), row_index) {
-                            return Err(crate::RedDBError::Query(format!(
-                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                            crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                 pk_rule.name,
                                 collection,
                                 prev + 1,
-                                row_index + 1
-                            )));
+                                row_index + 1);
                         }
                         seen = IntraBatchSeen::MapBytes(map);
                     }
@@ -3704,13 +3665,11 @@ impl RedDBRuntime {
                 IntraBatchSeen::MapI64(map_i64) => match *val {
                     Value::BigInt(v) | Value::Integer(v) => {
                         if let Some(prev) = map_i64.insert(v, row_index) {
-                            return Err(crate::RedDBError::Query(format!(
-                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                            crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                 pk_rule.name,
                                 collection,
                                 prev + 1,
-                                row_index + 1
-                            )));
+                                row_index + 1);
                         }
                     }
                     _ => {
@@ -3727,13 +3686,11 @@ impl RedDBRuntime {
                         let enc = crate::runtime::value_to_bytes_cow(val, &mut stack);
                         key_buf.extend_from_slice(&enc);
                         if let Some(prev) = map.insert(key_buf.clone(), row_index) {
-                            return Err(crate::RedDBError::Query(format!(
-                                "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                            crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                                 pk_rule.name,
                                 collection,
                                 prev + 1,
-                                row_index + 1
-                            )));
+                                row_index + 1);
                         }
                         seen = IntraBatchSeen::MapBytes(map);
                     }
@@ -3744,13 +3701,11 @@ impl RedDBRuntime {
                     let enc = crate::runtime::value_to_bytes_cow(val, &mut stack);
                     key_buf.extend_from_slice(&enc);
                     if let Some(prev) = map_bytes.insert(key_buf.clone(), row_index) {
-                        return Err(crate::RedDBError::Query(format!(
-                            "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
+                        crate::bail!(Query, "batch insert violates uniqueness rule '{}' in collection '{}' between rows {} and {}",
                             pk_rule.name,
                             collection,
                             prev + 1,
-                            row_index + 1
-                        )));
+                            row_index + 1);
                     }
                 }
             }
@@ -3888,7 +3843,7 @@ impl RedDBRuntime {
                 &entities,
                 store.format_version(),
             )
-            .map_err(|e| crate::RedDBError::Internal(format!("preframe bulk WAL: {e}")))?;
+            .map_err(|e| crate::err!(Internal, "preframe bulk WAL: {e}"))?;
             (None, Some(prep))
         } else {
             (None, None)
@@ -3993,7 +3948,7 @@ impl RedDBRuntime {
             let index_res: RedDBResult<()> = if pk_only {
                 pk_hash_index
                     .insert_packed_batch(&pk_buf, &pk_ranges, &ids)
-                    .map_err(|e| crate::RedDBError::Internal(e.to_string()))
+                    .map_err(crate::RedDBError::internal)
             } else {
                 idx_store
                     .index_entity_insert_columnar_batch(
@@ -4080,7 +4035,7 @@ impl RedDBRuntime {
                         let _ = idx_store.index_entity_delete(collection, id, &fields);
                     }
                 }
-                return Err(crate::RedDBError::Internal(format!("{err:?}")));
+                crate::bail!(Internal, "{err:?}");
             }
         }
         if !hypertable_timestamps.is_empty() {
@@ -4136,14 +4091,15 @@ impl RedDBRuntime {
                 && contract.normalize_columnar_single_row_in_place(&columns, &mut row)?
             {
                 let pk_val = row.get(pk_spec.col_slot);
-                if matches!(pk_val, None | Some(reddb_types::Value::Null))
-                    && pk_spec.rule.primary_key
-                {
-                    return Err(crate::RedDBError::Query(format!(
-                        "primary key '{}' in collection '{}' requires non-null column '{}'",
-                        pk_spec.rule.name, plan.table, pk_spec.rule.columns[0]
-                    )));
-                }
+                crate::bail_if!(
+                    matches!(pk_val, None | Some(reddb_types::Value::Null))
+                        && pk_spec.rule.primary_key,
+                    Query,
+                    "primary key '{}' in collection '{}' requires non-null column '{}'",
+                    pk_spec.rule.name,
+                    plan.table,
+                    pk_spec.rule.columns[0]
+                );
                 let stripe = pk_val.map_or(0, |v| {
                     crate::application::collection_contract_enforcer::pk_value_stripe(v)
                 });
@@ -4343,12 +4299,13 @@ impl RedDBRuntime {
         let mut mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
             Vec::with_capacity(input.rows.len());
         for row in input.rows {
-            if row.collection != collection {
-                return Err(crate::RedDBError::Query(format!(
-                    "batch row collection mismatch: expected '{}', got '{}'",
-                    collection, row.collection
-                )));
-            }
+            crate::bail_if!(
+                row.collection != collection,
+                Query,
+                "batch row collection mismatch: expected '{}', got '{}'",
+                collection,
+                row.collection
+            );
             mutation_rows.push(crate::runtime::mutation::MutationRow {
                 fields: row.fields,
                 metadata: row.metadata,

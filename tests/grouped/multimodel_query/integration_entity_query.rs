@@ -1514,9 +1514,7 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
     ));
     assert_eq!(
         query
-            .exec("SELECT name FROM creds WHERE token = 'sk_live_updated'")
-            .result
-            .records
+            .rows("SELECT name FROM creds WHERE token = 'sk_live_updated'")
             .len(),
         1
     );

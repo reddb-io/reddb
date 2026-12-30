@@ -192,7 +192,7 @@ fn recovered_row_patch_preserves_fields_outside_the_patch() {
     use reddb_types::Value;
 
     for document in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec(if document {
             "CREATE DOCUMENT patch_recovery"
         } else {
@@ -237,7 +237,7 @@ fn recovered_row_patch_preserves_fields_outside_the_patch() {
             .is_none());
         runtime
             .patch_entity(PatchEntityInput {
-                collection: "patch_recovery".to_string(),
+                collection: "patch_recovery".into(),
                 id: EntityId::new(90001),
                 payload: crate::json::Value::Null,
                 operations: vec![PatchEntityOperation {
@@ -264,7 +264,7 @@ fn recovered_row_patch_preserves_fields_outside_the_patch() {
 fn mutation_memory_oversized_update_preserves_table_and_document() {
     for document in [false, true] {
         let runtime = seeded_runtime(128 * 1024, document);
-        let before = runtime.exec("SELECT * FROM growth").result.records;
+        let before = runtime.rows("SELECT * FROM growth");
         let result = runtime.execute_query(&format!(
             "UPDATE growth SET payload = '{}'",
             varied_payload(512 * 1024)
@@ -274,7 +274,7 @@ fn mutation_memory_oversized_update_preserves_table_and_document() {
             .expect_err("denied")
             .to_string()
             .contains("over budget"));
-        let after = runtime.exec("SELECT * FROM growth").result.records;
+        let after = runtime.rows("SELECT * FROM growth");
         assert_eq!(format!("{before:?}"), format!("{after:?}"));
     }
 }
@@ -292,7 +292,7 @@ fn mutation_memory_successful_update_accounts_for_payload_and_old_version() {
         let after = runtime.memory_accounting().total_used_bytes();
         let expected_minimum = if document { bytes / 2 } else { bytes } as u64;
         assert_eq!(
-            runtime.exec("SELECT payload FROM growth").result.records[0].get("payload"),
+            runtime.rows("SELECT payload FROM growth")[0].get("payload"),
             Some(&reddb_types::Value::text(payload))
         );
         assert!(after >= before + expected_minimum);
@@ -305,7 +305,7 @@ fn mutation_memory_native_patch_rejects_before_publication() {
     let manager = runtime.db().store().get_collection("growth").expect("");
     let before = manager.query_all(|_| true).remove(0);
     let result = runtime.patch_entity(PatchEntityInput {
-        collection: "growth".to_string(),
+        collection: "growth".into(),
         id: before.id,
         payload: crate::json::Value::Null,
         operations: vec![PatchEntityOperation {
@@ -331,7 +331,7 @@ fn patch_payload(
 ) -> crate::RedDBResult<()> {
     runtime
         .patch_entity(PatchEntityInput {
-            collection: "growth".to_string(),
+            collection: "growth".into(),
             id,
             payload: crate::json::Value::Null,
             operations: vec![PatchEntityOperation {
@@ -411,9 +411,7 @@ fn mutation_memory_late_budget_denial_does_not_publish_earlier_chunks() {
         .contains("over budget"));
     assert_eq!(
         runtime
-            .exec("SELECT id FROM growth WHERE payload = 'small'")
-            .result
-            .records
+            .rows("SELECT id FROM growth WHERE payload = 'small'")
             .len(),
         3000
     );
@@ -438,9 +436,7 @@ fn mutation_memory_index_growth_is_reserved_before_data_changes() {
     assert!(runtime.exec_err(&sql).to_string().contains("over budget"));
     assert_eq!(
         runtime
-            .exec("SELECT payload FROM growth WHERE payload = 'small'")
-            .result
-            .records
+            .rows("SELECT payload FROM growth WHERE payload = 'small'")
             .len(),
         1
     );
@@ -448,9 +444,7 @@ fn mutation_memory_index_growth_is_reserved_before_data_changes() {
     runtime.exec(&sql);
     assert_eq!(
         runtime
-            .exec("SELECT payload FROM growth WHERE payload = 'small'")
-            .result
-            .records
+            .rows("SELECT payload FROM growth WHERE payload = 'small'")
             .len(),
         0
     );
@@ -548,9 +542,7 @@ fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
     .expect("");
     assert_eq!(
         runtime
-            .exec("SELECT payload FROM growth WHERE payload = 'committed'")
-            .result
-            .records
+            .rows("SELECT payload FROM growth WHERE payload = 'committed'")
             .len(),
         1
     );
@@ -574,16 +566,11 @@ fn mutation_memory_late_constraint_error_changes_no_row() {
         "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
     );
     assert!(error.to_string().to_lowercase().contains("unique"));
-    let rows = runtime
-        .exec("SELECT id FROM growth WHERE record_key = 0")
-        .result
-        .records;
+    let rows = runtime.rows("SELECT id FROM growth WHERE record_key = 0");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(0)));
     assert!(runtime
-        .exec("SELECT id FROM growth WHERE record_key = 10000")
-        .result
-        .records
+        .rows("SELECT id FROM growth WHERE record_key = 10000")
         .is_empty());
 }
 
@@ -599,9 +586,9 @@ fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
             runtime.exec("CREATE GRAPH growth");
             let id = runtime
                 .create_node(CreateNodeInput {
-                    collection: "growth".to_string(),
-                    label: "seed".to_string(),
-                    node_type: Some("small".to_string()),
+                    collection: "growth".into(),
+                    label: "seed".into(),
+                    node_type: Some("small".into()),
                     ..Default::default()
                 })
                 .expect("")
@@ -610,9 +597,9 @@ fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
         } else {
             let id = runtime
                 .create_vector(CreateVectorInput {
-                    collection: "growth".to_string(),
+                    collection: "growth".into(),
                     dense: vec![1.0, 0.0, 0.0],
-                    content: Some("small".to_string()),
+                    content: Some("small".into()),
                     ..Default::default()
                 })
                 .expect("")
@@ -623,7 +610,7 @@ fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
         let snapshot = manager.get(id).expect("");
         let patch = |payload: String| {
             runtime.patch_entity(PatchEntityInput {
-                collection: "growth".to_string(),
+                collection: "growth".into(),
                 id,
                 payload: crate::json::Value::Null,
                 operations: vec![PatchEntityOperation {
@@ -660,9 +647,7 @@ fn mutation_memory_batch_amortizes_pool_sampling() {
     assert!(samples < 10);
     assert_eq!(
         runtime
-            .exec("SELECT payload FROM growth WHERE payload = 'updated'")
-            .result
-            .records
+            .rows("SELECT payload FROM growth WHERE payload = 'updated'")
             .len(),
         100
     );
@@ -684,9 +669,7 @@ fn mutation_memory_batch_optional_slack_cannot_deny_a_fitting_update() {
     runtime.exec("UPDATE growth SET payload = 'updated'");
     assert_eq!(
         runtime
-            .exec("SELECT payload FROM growth WHERE payload = 'updated'")
-            .result
-            .records
+            .rows("SELECT payload FROM growth WHERE payload = 'updated'")
             .len(),
         1
     );
@@ -748,10 +731,7 @@ fn bulk_update_wal_batches_and_recovers_every_key_after_process_exit() {
         .expect("");
     assert!(output.status.success());
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
-    let records = runtime
-        .exec("SELECT id,payload FROM batch_growth ORDER BY id")
-        .result
-        .records;
+    let records = runtime.rows("SELECT id,payload FROM batch_growth ORDER BY id");
     assert_eq!(records.len(), 2050);
     for (id, record) in records.iter().enumerate() {
         assert_eq!(
@@ -1109,10 +1089,7 @@ fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
     }
     let runtime = RedDBRuntime::with_options(options).expect("");
     assert_eq!(state(&runtime), "deferred-memory-budget");
-    let records = runtime
-        .exec("SELECT id,payload FROM artifact_budget ORDER BY id")
-        .result
-        .records;
+    let records = runtime.rows("SELECT id,payload FROM artifact_budget ORDER BY id");
     assert_eq!(records.len(), 32);
     assert!(records
         .iter()
@@ -1199,7 +1176,7 @@ fn document_fulltext_index_is_listed_and_managed_by_name() {
 fn native_kv_reads_recovered_shapes_without_copying_unrelated_payloads() {
     use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     runtime.exec("CREATE KV recovered_keys");
     let manager = runtime
         .db()
@@ -1237,7 +1214,7 @@ fn native_kv_reads_recovered_shapes_without_copying_unrelated_payloads() {
 fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
     use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     runtime.exec("CREATE TABLE dynamic_recovery (id INTEGER)");
     let manager = runtime
         .inner
@@ -1256,10 +1233,7 @@ fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
         ..Default::default()
     });
     manager.restore_snapshot_entity(entity).expect("");
-    let records = runtime
-        .exec("SELECT id,z_payload FROM dynamic_recovery WHERE id = 7")
-        .result
-        .records;
+    let records = runtime.rows("SELECT id,z_payload FROM dynamic_recovery WHERE id = 7");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get("id"), Some(&Value::Integer(7)));
     assert_eq!(records[0].get("z_payload"), Some(&Value::Integer(42)));

@@ -90,13 +90,13 @@ impl RedDBRuntime {
         | ConfigCommand::Rotate { collection, .. }
         | ConfigCommand::Delete { collection, .. } = cmd
         {
-            if self.current_xid().is_some() && !self.vcs_is_versioned(collection)? {
-                return Err(RedDBError::InvalidOperation(
+            crate::bail_if!(
+                self.current_xid().is_some() && !self.vcs_is_versioned(collection)?,
+                RedDBError::invalid_op(
                     "CONFIG mutations are not supported inside an explicit transaction unless \
                      the collection is VERSIONED"
-                        .to_string(),
-                ));
-            }
+                )
+            );
         }
         let red_config_key = match cmd {
             ConfigCommand::Put {
@@ -113,9 +113,7 @@ impl RedDBRuntime {
             } if is_red_config_collection(collection) => {
                 if key.contains('\'') {
                     let name = key.trim_matches('\'');
-                    return Err(RedDBError::Query(format!(
-                        "invalid config key {key}: write it without single quotes, for example `SET CONFIG {name} = ...`"
-                    )));
+                    crate::bail!(Query, "invalid config key {key}: write it without single quotes, for example `SET CONFIG {name} = ...`");
                 }
                 self.authorize_keyed_red_config_write(key)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
@@ -318,10 +316,7 @@ impl RedDBRuntime {
                 crate::runtime::audit_log::Outcome::Denied,
                 reason,
             );
-            return Err(RedDBError::NotFound(format!(
-                "config '{}.{}' not found",
-                collection, key
-            )));
+            crate::bail!(NotFound, "config '{}.{}' not found", collection, key);
         };
         if version.tombstone {
             let reason = "deleted";
@@ -332,10 +327,7 @@ impl RedDBRuntime {
                 crate::runtime::audit_log::Outcome::Denied,
                 reason,
             );
-            return Err(RedDBError::NotFound(format!(
-                "config '{}.{}' is deleted",
-                collection, key
-            )));
+            crate::bail!(NotFound, "config '{}.{}' is deleted", collection, key);
         }
 
         let secret_ref = parse_config_secret_ref(&version.value).inspect_err(|err| {
@@ -390,17 +382,13 @@ impl RedDBRuntime {
                 record.set("resolved_collection", Value::text(secret_ref.collection));
                 record.set("resolved_key", Value::text(secret_ref.key));
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: "config_resolve",
-                    engine: "config",
+                Ok(RuntimeQueryResult::select(
+                    raw_query.to_string(),
+                    reddb_rql::modes::QueryMode::Sql,
+                    "config_resolve",
+                    "config",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             Err(err) => {
                 let reason = err.to_string();
@@ -602,7 +590,7 @@ impl RedDBRuntime {
                         let _answers = self.forget_answers_after();
                         auth_store
                             .try_set_enforcement_mode(mode)
-                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                            .map_err(RedDBError::query)?;
                     }
                 }
             }
@@ -813,17 +801,13 @@ impl RedDBRuntime {
             record.set("tombstone", Value::Boolean(false));
         }
         result.push(record);
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "config_get",
-            engine: "config",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "config_get",
+            "config",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn config_history_result(
@@ -867,17 +851,13 @@ impl RedDBRuntime {
             record.set("created_at_ms", Value::Integer(version.created_at_ms));
             result.push(record);
         }
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "config_history",
-            engine: "config",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "config_history",
+            "config",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn config_list_result(
@@ -930,17 +910,13 @@ impl RedDBRuntime {
             record.set("created_at_ms", Value::Integer(version.created_at_ms));
             result.push(record);
         }
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "config_list",
-            engine: "config",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "config_list",
+            "config",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn config_watch_result(
@@ -983,17 +959,15 @@ impl RedDBRuntime {
         record.set("watch_url", Value::text(endpoint));
         record.set("streaming", Value::Boolean(true));
         result.push(record);
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "config_watch",
-            engine: "config",
+        Ok(RuntimeQueryResult::new(
+            raw_query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "config_watch",
+            "config",
             result,
-            affected_rows: 0,
-            statement_type: "stream",
-            bookmark: None,
-            notice: None,
-        })
+            0,
+            "stream",
+        ))
     }
 
     pub(crate) fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
@@ -1033,7 +1007,7 @@ impl RedDBRuntime {
                 ..Default::default()
             })
             .map(|_| ())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
 
     fn append_config_version(
@@ -1086,7 +1060,7 @@ impl RedDBRuntime {
         let (id, records) = self.add_row(collection, "config_row", false, || {
             store
                 .insert(collection, entity)
-                .map_err(|err| RedDBError::Internal(err.to_string()))
+                .map_err(RedDBError::internal)
         })?;
         self.announce_new_row(collection, "config_row", id, records)?;
         Ok(id)
@@ -1220,8 +1194,7 @@ impl RedDBRuntime {
         let Some((principal, role)) = current_auth_identity() else {
             return ConfigMutationAuthz::Denied {
                 reason:
-                    "IAM authorization is enabled; config capability check requires an authenticated principal"
-                        .to_string(),
+                    "IAM authorization is enabled; config capability check requires an authenticated principal".into(),
                 evidence: default_evidence,
             };
         };
@@ -1648,11 +1621,11 @@ pub(super) fn validate_red_config_content_key(collection: &str, key: &str) -> Re
     let is_red_config =
         reddb_engine::storage::system_collection_names::canonical_or_self(&normalized_collection)
             == "red.config";
-    if is_red_config && key.starts_with("red.") {
-        return Err(RedDBError::Query(format!(
-            "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix"
-        )));
-    }
+    crate::bail_if!(
+        is_red_config && key.starts_with("red."),
+        Query,
+        "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix"
+    );
     Ok(())
 }
 
@@ -1675,41 +1648,36 @@ fn secret_ref_chain_error(
     target_collection: &str,
     target_key: &str,
 ) -> RedDBError {
-    RedDBError::InvalidConfig(format!(
-        "secret_ref chain rejected: config `{source_collection}.{source_key}` points at vault `{target_collection}.{target_key}` which is itself a secret_ref; depth-1 invariant requires the target to resolve to a non-secret_ref value"
-    ))
+    crate::err!(InvalidConfig, "secret_ref chain rejected: config `{source_collection}.{source_key}` points at vault `{target_collection}.{target_key}` which is itself a secret_ref; depth-1 invariant requires the target to resolve to a non-secret_ref value")
 }
 
 fn parse_config_secret_ref(value: &Value) -> RedDBResult<ConfigSecretRef> {
     let Value::Json(bytes) = value else {
-        return Err(RedDBError::InvalidConfig(
-            "CONFIG value is not a SecretRef".to_string(),
+        return Err(RedDBError::invalid_config(
+            "CONFIG value is not a SecretRef",
         ));
     };
-    let json = crate::json::from_slice::<crate::json::Value>(bytes).map_err(|err| {
-        RedDBError::InvalidConfig(format!("CONFIG SecretRef is malformed: {err}"))
-    })?;
+    let json = crate::json::from_slice::<crate::json::Value>(bytes)
+        .map_err(|err| crate::err!(InvalidConfig, "CONFIG SecretRef is malformed: {err}"))?;
     let Some(object) = json.as_object() else {
-        return Err(RedDBError::InvalidConfig(
-            "CONFIG SecretRef must be an object".to_string(),
+        return Err(RedDBError::invalid_config(
+            "CONFIG SecretRef must be an object",
         ));
     };
     let get_str = |field: &str| -> RedDBResult<&str> {
         object
             .get(field)
             .and_then(|value| value.as_str())
-            .ok_or_else(|| RedDBError::InvalidConfig(format!("CONFIG SecretRef missing {field}")))
+            .ok_or_else(|| crate::err!(InvalidConfig, "CONFIG SecretRef missing {field}"))
     };
-    if get_str("type")? != "secret_ref" {
-        return Err(RedDBError::InvalidConfig(
-            "CONFIG value is not a SecretRef".to_string(),
-        ));
-    }
-    if get_str("store")? != "vault" {
-        return Err(RedDBError::InvalidConfig(
-            "CONFIG SecretRef store is unsupported".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        get_str("type")? != "secret_ref",
+        RedDBError::invalid_config("CONFIG value is not a SecretRef")
+    );
+    crate::bail_if!(
+        get_str("store")? != "vault",
+        RedDBError::invalid_config("CONFIG SecretRef store is unsupported")
+    );
     Ok(ConfigSecretRef {
         collection: get_str("collection")?.to_string(),
         key: get_str("key")?.to_string(),
@@ -1777,9 +1745,10 @@ fn config_write_output(
 }
 
 fn invalid_config_volatility(operation: &str) -> RedDBError {
-    RedDBError::InvalidOperation(format!(
+    crate::err!(
+        InvalidOperation,
         "CONFIG does not support KV-only volatility operation {operation}"
-    ))
+    )
 }
 
 fn resolve_config_schema(
@@ -1816,11 +1785,12 @@ fn validate_config_value_type(value: &Value, value_type: ConfigValueType) -> Red
     if valid {
         Ok(())
     } else {
-        Err(RedDBError::InvalidConfig(format!(
+        Err(crate::err!(
+            InvalidConfig,
             "CONFIG value type mismatch: expected {}, got {}",
             value_type.as_str(),
             config_actual_value_type(value),
-        )))
+        ))
     }
 }
 
@@ -1832,25 +1802,27 @@ fn validate_enforcement_mode_value(value: &Value) -> RedDBResult<()> {
     let text = match value {
         Value::Text(text) => text.as_ref(),
         _ => {
-            return Err(RedDBError::InvalidConfig(format!(
+            crate::bail!(
+                InvalidConfig,
                 "config key `{}` must be a string ({} or {}); got {}",
                 crate::auth::enforcement_mode::ENFORCEMENT_MODE_CONFIG_KEY,
                 crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac.as_str(),
                 crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly.as_str(),
                 config_actual_value_type(value),
-            )));
+            );
         }
     };
     if crate::auth::enforcement_mode::PolicyEnforcementMode::parse(text).is_some() {
         Ok(())
     } else {
-        Err(RedDBError::InvalidConfig(format!(
+        Err(crate::err!(
+            InvalidConfig,
             "config key `{}` accepts only `{}` or `{}`, got `{}`",
             crate::auth::enforcement_mode::ENFORCEMENT_MODE_CONFIG_KEY,
             crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac.as_str(),
             crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly.as_str(),
             text,
-        )))
+        ))
     }
 }
 

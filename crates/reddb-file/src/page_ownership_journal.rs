@@ -31,12 +31,10 @@ impl PageOwnershipRecord {
 
 pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
     let (kind, epoch, page_id) = record.fields();
-    if epoch == 0 || ((kind == 2 || kind == 3 || kind == 5) && page_id == 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid ownership record",
-        ));
-    }
+    crate::bail_if!(
+        epoch == 0 || ((kind == 2 || kind == 3 || kind == 5) && page_id == 0),
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership record",)
+    );
     let mut bytes = [0; RECORD_SIZE];
     bytes[..4].copy_from_slice(MAGIC);
     bytes[4] = VERSION;
@@ -49,29 +47,23 @@ pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
 }
 
 pub fn decode(bytes: &[u8]) -> io::Result<PageOwnershipRecord> {
-    if bytes.len() != RECORD_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete ownership record",
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() != RECORD_SIZE,
+        io::Error::new(io::ErrorKind::InvalidData, "incomplete ownership record",)
+    );
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ownership record");
-    if &bytes[..4] != MAGIC
-        || bytes[4] != VERSION
-        || bytes[6..8] != [0; 2]
-        || bytes[20..28] != [0; 8]
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        &bytes[..4] != MAGIC
+            || bytes[4] != VERSION
+            || bytes[6..8] != [0; 2]
+            || bytes[20..28] != [0; 8],
+        invalid()
+    );
     let expected = u32::from_le_bytes(bytes[28..32].try_into().map_err(|_| invalid())?);
-    if crc32fast::hash(&bytes[..28]) != expected {
-        return Err(invalid());
-    }
+    crate::bail_if!(crc32fast::hash(&bytes[..28]) != expected, invalid());
     let epoch = u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| invalid())?);
     let page_id = u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| invalid())?);
-    if epoch == 0 {
-        return Err(invalid());
-    }
+    crate::bail_if!(epoch == 0, invalid());
     match (bytes[5], page_id) {
         (1, 0) => Ok(PageOwnershipRecord::Begin { epoch }),
         (2, 1..) => Ok(PageOwnershipRecord::Reserve { epoch, page_id }),
@@ -108,40 +100,31 @@ pub fn recovery_plan(
             "invalid ownership recovery state",
         )
     };
-    if pending.epoch == 0 || catalog_epoch > pending.epoch || page_count < first_allocatable_page {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        pending.epoch == 0 || catalog_epoch > pending.epoch || page_count < first_allocatable_page,
+        invalid()
+    );
     let published = catalog_epoch == pending.epoch;
     let mut release = std::collections::BTreeSet::new();
     let mut preserve = std::collections::BTreeSet::new();
 
     for &page in &pending.reserved_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if published {
-            if pending.retired_pages.contains(&page) {
-                return Err(invalid());
-            }
+            crate::bail_if!(pending.retired_pages.contains(&page), invalid());
             preserve.insert(page);
         } else {
             release.insert(page);
         }
     }
     for &page in &pending.detached_free_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if !preserve.contains(&page) {
@@ -149,13 +132,9 @@ pub fn recovery_plan(
         }
     }
     for &page in &pending.retired_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if published {
@@ -169,21 +148,17 @@ pub fn recovery_plan(
 }
 
 pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> {
-    if !bytes.len().is_multiple_of(RECORD_SIZE) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete ownership journal",
-        ));
-    }
+    crate::bail_if!(
+        !bytes.len().is_multiple_of(RECORD_SIZE),
+        io::Error::new(io::ErrorKind::InvalidData, "incomplete ownership journal",)
+    );
     let mut pending: Option<PendingOwnershipEpoch> = None;
     let mut last_epoch = 0;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ownership sequence");
     for frame in bytes.chunks_exact(RECORD_SIZE) {
         match decode(frame)? {
             PageOwnershipRecord::Begin { epoch } => {
-                if pending.is_some() || epoch <= last_epoch {
-                    return Err(invalid());
-                }
+                crate::bail_if!(pending.is_some() || epoch <= last_epoch, invalid());
                 pending = Some(PendingOwnershipEpoch {
                     epoch,
                     reserved_pages: Default::default(),
@@ -213,9 +188,10 @@ pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> 
                 current.detached_free_pages.insert(page_id);
             }
             PageOwnershipRecord::Finish { epoch } => {
-                if pending.as_ref().is_none_or(|value| value.epoch != epoch) {
-                    return Err(invalid());
-                }
+                crate::bail_if!(
+                    pending.as_ref().is_none_or(|value| value.epoch != epoch),
+                    invalid()
+                );
                 pending = None;
                 last_epoch = epoch;
             }

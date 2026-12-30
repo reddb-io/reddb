@@ -50,8 +50,7 @@ impl RedDBRuntime {
         let Some(table) = ThisCollection::named(&self.db().store(), &copy.table) else {
             return Err(RedDBError::NotFound(copy.table.clone()));
         };
-        let failed =
-            |reason: String| RedDBError::Query(format!("COPY FROM `{}`: {reason}", copy.path));
+        let failed = |reason: String| crate::err!(Query, "COPY FROM `{}`: {reason}", copy.path);
         let text =
             std::fs::read_to_string(&copy.path).map_err(|error| failed(error.to_string()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -81,13 +80,14 @@ impl RedDBRuntime {
         };
         for (number, record) in records.clone().enumerate() {
             let found = record.map_err(failed)?.len();
-            if found != names.len() {
-                return Err(failed(format!(
+            crate::bail_if!(
+                found != names.len(),
+                failed(format!(
                     "row {} has {found} values, expected {}",
                     number + 1,
                     names.len()
-                )));
-            }
+                ))
+            );
         }
 
         let columns: Vec<Column> = names
@@ -142,19 +142,17 @@ impl RedDBRuntime {
             let now = match self.db().store().get_collection(&copy.table) {
                 Some(rows) if table.has(&rows) => rows.truncations(),
                 _ => {
-                    return Err(RedDBError::NotFound(format!(
-                    "{} (COPY stopped: the table was dropped, and nothing of the file is stored)",
-                    copy.table
-                )))
+                    crate::bail!(NotFound, "{} (COPY stopped: the table was dropped, and nothing of the file is stored)",
+                    copy.table)
                 }
             };
-            if stored > 0 && now != truncations {
-                return Err(RedDBError::Query(format!(
-                    "COPY stopped: TRUNCATE removed the first {stored} rows of the file from `{}`, \
+            crate::bail_if!(
+                stored > 0 && now != truncations,
+                Query,
+                "COPY stopped: TRUNCATE removed the first {stored} rows of the file from `{}`, \
                      and the rest isn't stored",
-                    copy.table
-                )));
-            }
+                copy.table
+            );
             truncations = now;
             let _storing = StoringAFile::start();
             self.execute_query_expr(insert)
@@ -183,7 +181,7 @@ fn value(field: &CsvField<'_>, column: &Column) -> RedDBResult<Value> {
         Column::Json => crate::json::from_str::<crate::json::Value>(&field.text)
             .and_then(|value| crate::json::to_vec(&value))
             .map(Value::Json)
-            .map_err(|error| RedDBError::Query(format!("invalid JSON value: {error}"))),
+            .map_err(|error| crate::err!(Query, "invalid JSON value: {error}")),
     }
 }
 

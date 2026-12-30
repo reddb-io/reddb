@@ -349,9 +349,8 @@ mod tests {
         for _ in 0..1000 {
             let n = (next() % 3) as usize;
             let filter = make_random_filter(&mut next, n);
-            let compiled = match CompiledFilter::compile(&filter, &s) {
-                Ok(c) => c,
-                Err(_) => continue,
+            let Ok(compiled) = CompiledFilter::compile(&filter, &s) else {
+                continue;
             };
 
             let row_vals = vec![

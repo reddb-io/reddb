@@ -149,9 +149,7 @@ pub fn decode(s: &str, hint: KindHint) -> Result<Urn, UrnError> {
         None => (rest, None),
     };
     let (collection, id) = head.split_once('/').ok_or(UrnError::MissingId)?;
-    if id.is_empty() {
-        return Err(UrnError::MissingId);
-    }
+    crate::bail_if!(id.is_empty(), UrnError::MissingId);
     let collection = pct_decode(collection)?;
     let id = pct_decode(id)?;
     let kind = match (hint, suffix) {
@@ -191,9 +189,7 @@ fn pct_decode(input: &str) -> Result<String, UrnError> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(UrnError::InvalidPercent);
-            }
+            crate::bail_if!(i + 2 >= bytes.len(), UrnError::InvalidPercent);
             let hi = hex_value(bytes[i + 1]).ok_or(UrnError::InvalidPercent)?;
             let lo = hex_value(bytes[i + 2]).ok_or(UrnError::InvalidPercent)?;
             out.push((hi << 4) | lo);

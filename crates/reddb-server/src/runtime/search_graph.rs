@@ -173,11 +173,12 @@ impl<'a> SearchGraphSelection<'a> {
                             )
                         })
                 };
-                if entity.is_none() {
-                    return Err(RedDBError::InvalidOperation(
-                        "graph candidate changed during context expansion; retry the query".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    entity.is_none(),
+                    RedDBError::invalid_op(
+                        "graph candidate changed during context expansion; retry the query"
+                    )
+                );
                 hydrated.insert(logical.clone(), entity);
             }
             memory.entry::<SearchGraphNeighbor>(logical.len() + neighbor.collection.len())?;
@@ -793,7 +794,7 @@ impl RedDBRuntime {
                         source_id: source
                             .parse()
                             .expect("graph source is a numeric logical ID"),
-                        edge_type: "adjacent".to_string(),
+                        edge_type: "adjacent".into(),
                         depth: depth + 1,
                     };
                     if let Some(slot) = result_slots.get(neighbor) {
@@ -1921,7 +1922,7 @@ mod tests {
 
     #[test]
     fn expansion_propagates_budget_failure_and_scope_recovers() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.get_or_create_collection("links");
         let id = store.next_entity_id();
@@ -1966,7 +1967,7 @@ mod tests {
     #[test]
     fn indexed_expansion_budget_ignores_unreachable_graph() {
         for sealed in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let store = runtime.db().store();
             store.get_or_create_collection("links");
             let seed_id = store.next_entity_id();
@@ -2344,9 +2345,7 @@ mod tests {
         execute(&runtime, &edge("cut", "again"));
         let shown = |runtime: &RedDBRuntime, sql: &str, column: &str| -> Vec<String> {
             runtime
-                .exec(sql)
-                .result
-                .records
+                .rows(sql)
                 .iter()
                 .map(|row| match row.get(column).expect(column) {
                     Value::Text(text) => text.to_string(),

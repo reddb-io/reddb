@@ -24,24 +24,23 @@ pub struct BootstrapOutcome {
 }
 
 pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
-    if !args.vault {
-        return Err(
-            "bootstrap requires --vault (admin credentials must be sealed in the encrypted vault)"
-                .to_string(),
-        );
-    }
+    crate::bail_if!(
+        !args.vault,
+        "bootstrap requires --vault (admin credentials must be sealed in the encrypted vault)"
+            .to_string()
+    );
 
-    if args.username.trim().is_empty() {
-        return Err(
-            "username is required (use --username, or set REDDB_USERNAME / REDDB_USERNAME_FILE)"
-                .to_string(),
-        );
-    }
+    crate::bail_if!(
+        args.username.trim().is_empty(),
+        "username is required (use --username, or set REDDB_USERNAME / REDDB_USERNAME_FILE)"
+            .to_string()
+    );
 
     let password = resolve_password(&args)?;
-    if password.is_empty() {
-        return Err("password is required (use --password-stdin or REDDB_PASSWORD_FILE)".into());
-    }
+    crate::bail_if!(
+        password.is_empty(),
+        "password is required (use --password-stdin or REDDB_PASSWORD_FILE)".into()
+    );
     let opts = RedDBOptions::persistent(&args.path)
         .with_storage_profile(crate::storage::StorageProfileSelection {
             deploy_profile: crate::storage::DeployProfile::Embedded,

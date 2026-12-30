@@ -44,9 +44,7 @@ impl CausalBookmark {
         let Some(payload) = token.strip_prefix("rbm1.") else {
             return Err(BookmarkDecodeError::InvalidPrefix);
         };
-        if payload.len() != 32 {
-            return Err(BookmarkDecodeError::InvalidLength);
-        }
+        crate::bail_if!(payload.len() != 32, BookmarkDecodeError::InvalidLength);
         let term =
             u64::from_str_radix(&payload[..16], 16).map_err(|_| BookmarkDecodeError::InvalidHex)?;
         let commit_lsn =

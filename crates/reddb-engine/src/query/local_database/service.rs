@@ -20,18 +20,14 @@ pub fn run(arguments: &[String]) -> Result<()> {
     let [flag, path] = arguments else {
         return Err("expected --path <private.rdb>".into());
     };
-    if flag != "--path" {
-        return Err("expected --path <private.rdb>".into());
-    }
+    crate::bail_if!(flag != "--path", "expected --path <private.rdb>".into());
     let mut bootstrap = Zeroizing::new(String::new());
     std::io::stdin()
         .lock()
         .take(8192)
         .read_line(&mut bootstrap)
         .map_err(error)?;
-    if !bootstrap.ends_with('\n') {
-        return Err("invalid bootstrap frame".into());
-    }
+    crate::bail_if!(!bootstrap.ends_with('\n'), "invalid bootstrap frame".into());
     let frame: Json = reddb_types::serde_json::from_str(&bootstrap).map_err(error)?;
     drop(bootstrap);
     let password = match frame {
@@ -186,9 +182,10 @@ fn read_request(stream: &mut TcpStream, token: &str) -> Result<Json> {
     }
     let header = std::str::from_utf8(&header).map_err(error)?;
     let mut lines = header.split("\r\n");
-    if lines.next() != Some("POST /workspace HTTP/1.1") {
-        return Err("invalid endpoint".into());
-    }
+    crate::bail_if!(
+        lines.next() != Some("POST /workspace HTTP/1.1"),
+        "invalid endpoint".into()
+    );
     let mut length = None;
     let mut authenticated = false;
     for line in lines.filter(|line| !line.is_empty()) {
@@ -207,9 +204,7 @@ fn read_request(stream: &mut TcpStream, token: &str) -> Result<Json> {
                         == 0;
             }
             "content-length" => {
-                if length.is_some() {
-                    return Err("duplicate length".into());
-                }
+                crate::bail_if!(length.is_some(), "duplicate length".into());
                 length = Some(value.parse::<usize>().map_err(error)?);
             }
             _ => {}
@@ -218,9 +213,7 @@ fn read_request(stream: &mut TcpStream, token: &str) -> Result<Json> {
     let length = length
         .filter(|length| *length > 0 && *length <= REQUEST_BYTES_MAX)
         .ok_or("invalid request size")?;
-    if !authenticated {
-        return Err("unauthenticated".into());
-    }
+    crate::bail_if!(!authenticated, "unauthenticated".into());
     let mut body = Zeroizing::new(vec![0; length]);
     stream.read_exact(&mut body).map_err(error)?;
     reddb_types::serde_json::from_slice(&body).map_err(error)
@@ -321,9 +314,7 @@ impl Service {
             .and_then(Json::as_bool)
             .unwrap_or(false);
         for (key, value) in metadata {
-            if key.len() > 2048 {
-                return Err("metadata key too long".into());
-            }
+            crate::bail_if!(key.len() > 2048, "metadata key too long".into());
             if if_absent
                 && !self
                     .database

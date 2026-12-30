@@ -8,7 +8,7 @@ impl RedDBRuntime {
         let contract = self
             .db()
             .collection_contract(collection)
-            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
+            .ok_or_else(|| crate::err!(NotFound, "collection '{collection}'"))?;
         Ok(contract.graph_contract)
     }
 
@@ -55,20 +55,18 @@ impl RedDBRuntime {
         }
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
-        if self.snapshot_manager().oldest_active_xid().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "finish active transactions before changing a graph contract".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.snapshot_manager().oldest_active_xid().is_some(),
+            RedDBError::invalid_op("finish active transactions before changing a graph contract")
+        );
         let mut contract = self
             .db()
             .collection_contract(collection)
-            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
-        if contract.declared_model != crate::catalog::CollectionModel::GRAPH {
-            return Err(RedDBError::InvalidOperation(
-                "graph contracts require a Graph collection".into(),
-            ));
-        }
+            .ok_or_else(|| crate::err!(NotFound, "collection '{collection}'"))?;
+        crate::bail_if!(
+            contract.declared_model != crate::catalog::CollectionModel::GRAPH,
+            RedDBError::invalid_op("graph contracts require a Graph collection")
+        );
         if let Some(graph) = &graph {
             graph.validate()?;
             for snapshot in self.vcs_live_graph_validation_contexts(collection)? {
@@ -86,16 +84,17 @@ impl RedDBRuntime {
             }
         }
         contract.graph_contract = graph;
-        contract.version = contract.version.checked_add(1).ok_or_else(|| {
-            RedDBError::InvalidOperation("collection contract version exhausted".into())
-        })?;
+        contract.version = contract
+            .version
+            .checked_add(1)
+            .ok_or_else(|| RedDBError::invalid_op("collection contract version exhausted"))?;
         contract.updated_at_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
         self.db()
             .save_collection_contract(contract)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.invalidate_result_cache();
         Ok(())
     }
@@ -174,7 +173,7 @@ impl RedDBRuntime {
                 })
             }
             .ok_or_else(|| {
-                RedDBError::Query("graph contract requires a text tenant discriminator".into())
+                RedDBError::query("graph contract requires a text tenant discriminator")
             })?;
             tenants.entry(tenant).or_default().push(entity);
         }
@@ -195,7 +194,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         let manager = store
             .get_collection(collection)
-            .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
+            .ok_or_else(|| crate::err!(NotFound, "collection '{collection}'"))?;
         let (_scan_memory, read_bytes_max) = self.reserve_index_scan(&manager)?;
         let mut rows = Vec::new();
         let mut reservations = Vec::new();
@@ -215,9 +214,8 @@ impl RedDBRuntime {
                     reservations.push(
                         self.try_reserve_query_buffer_from_sample(bytes)
                             .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "graph contract validation exceeds the query memory budget"
-                                        .into(),
+                                RedDBError::query(
+                                    "graph contract validation exceeds the query memory budget",
                                 )
                             })?,
                     );

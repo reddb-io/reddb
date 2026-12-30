@@ -176,9 +176,7 @@ fn read_bytes<'a>(
     err: CursorPayloadError,
 ) -> Result<&'a [u8], CursorPayloadError> {
     let end = pos.checked_add(len).ok_or(err.clone())?;
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -206,7 +204,7 @@ mod tests {
             decode_declare_cursor_payload(&bytes).unwrap(),
             DeclareCursorPayload {
                 cursor_id: 7,
-                sql: "SELECT id FROM users".to_string(),
+                sql: "SELECT id FROM users".into(),
             }
         );
     }

@@ -14,7 +14,7 @@ impl super::RedDBRuntime {
     pub(super) fn start_count_projection_worker(&self) {
         use std::sync::atomic::Ordering;
         let weak = std::sync::Arc::downgrade(&self.inner);
-        self.background_tasks.as_ref().expect("foreground runtime").spawn(
+        self.background_tasks.as_ref().expect("").spawn(
             std::thread::Builder::new().name("reddb-count-projection".into()),
             move |stopped| {
                 let mut build = None;

@@ -447,7 +447,7 @@ mod tests {
     fn red_config_reads_choose_the_newest_physical_row() {
         use crate::application::ports::RuntimeEntityPort;
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let first = store
             .insert_auto("red.config", config_row("test.latest", "old"))
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn kv_read_resolver_requires_validation_and_preserves_legacy_policy_difference() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("KV PUT shared.item = 7");
         let mut contract = runtime.db().collection_contract("shared").expect("");
         contract.declared_model = CollectionModel::TABLE;

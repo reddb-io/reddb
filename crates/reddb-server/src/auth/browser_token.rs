@@ -46,14 +46,14 @@ impl BrowserTokenConfig {
     pub fn new(secret: impl Into<Vec<u8>>) -> Self {
         Self {
             secret: secret.into(),
-            issuer: "reddb-browser".to_string(),
-            audience: "reddb-redwire".to_string(),
+            issuer: "reddb-browser".into(),
+            audience: "reddb-redwire".into(),
             access_ttl_secs: 15 * 60,
             refresh_ttl_secs: 30 * 24 * 60 * 60,
             cookie_secure: true,
             same_site: SameSite::Strict,
-            cookie_name: "reddb_refresh".to_string(),
-            cookie_path: "/auth/browser".to_string(),
+            cookie_name: "reddb_refresh".into(),
+            cookie_path: "/auth/browser".into(),
         }
     }
 
@@ -185,12 +185,13 @@ impl std::fmt::Debug for BrowserTokenAuthority {
 
 impl BrowserTokenAuthority {
     pub fn new(config: BrowserTokenConfig) -> Result<Self, String> {
-        if config.secret.len() < MIN_SECRET_BYTES {
-            return Err(format!(
+        crate::bail_if!(
+            config.secret.len() < MIN_SECRET_BYTES,
+            format!(
                 "browser-token secret must be at least {MIN_SECRET_BYTES} bytes, got {}",
                 config.secret.len()
-            ));
-        }
+            )
+        );
         let config = config.sanitised();
         let encoding = EncodingKey::from_secret(&config.secret);
         let decoding = DecodingKey::from_secret(&config.secret);
@@ -230,14 +231,14 @@ impl BrowserTokenAuthority {
         session: &str,
     ) -> Result<IssuedTokens, BrowserTokenError> {
         let (owner, key) = session_keys(session).ok_or(BrowserTokenError::Revoked)?;
-        if owner
-            != owner_key(&UserId::from_parts(
-                identity.tenant.as_deref(),
-                &identity.username,
-            ))
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            owner
+                != owner_key(&UserId::from_parts(
+                    identity.tenant.as_deref(),
+                    &identity.username,
+                )),
+            BrowserTokenError::Revoked
+        );
         self.replace(identity, now, Some(&key), None)
     }
 
@@ -251,14 +252,14 @@ impl BrowserTokenAuthority {
         let (owner, key, _) = self
             .refresh_token_id(token)
             .ok_or(BrowserTokenError::Revoked)?;
-        if owner
-            != owner_key(&UserId::from_parts(
-                identity.tenant.as_deref(),
-                &identity.username,
-            ))
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            owner
+                != owner_key(&UserId::from_parts(
+                    identity.tenant.as_deref(),
+                    &identity.username,
+                )),
+            BrowserTokenError::Revoked
+        );
         self.replace(identity, now, Some(&key), account)
     }
 
@@ -317,9 +318,7 @@ impl BrowserTokenAuthority {
                 true
             })
             .map_err(|_| BrowserTokenError::Unavailable)?;
-        if !changed {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(!changed, BrowserTokenError::Revoked);
         Ok(IssuedTokens {
             access_token,
             access_expires_in: self.config.access_ttl_secs,
@@ -464,19 +463,16 @@ impl BrowserTokenAuthority {
             .map_err(|e| BrowserTokenError::Decode(e.to_string()))?;
         let claims = data.claims;
 
-        if claims.typ != expected.as_str() {
-            return Err(BrowserTokenError::WrongType {
+        crate::bail_if!(
+            claims.typ != expected.as_str(),
+            BrowserTokenError::WrongType {
                 expected,
                 got: claims.typ,
-            });
-        }
-        if now >= claims.exp {
-            return Err(BrowserTokenError::Expired);
-        }
-        if let Some(nbf) = claims.nbf {
-            if now < nbf {
-                return Err(BrowserTokenError::NotYetValid);
             }
+        );
+        crate::bail_if!(now >= claims.exp, BrowserTokenError::Expired);
+        if let Some(nbf) = claims.nbf {
+            crate::bail_if!(now < nbf, BrowserTokenError::NotYetValid);
         }
         let role = Role::from_str(&claims.role).ok_or(BrowserTokenError::BadRole(claims.role))?;
         let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
@@ -517,13 +513,13 @@ impl BrowserTokenAuthority {
         .map_err(|_| BrowserTokenError::Unavailable)?
         .ok_or(BrowserTokenError::Revoked)?;
         let identity = &credential.identity;
-        if grant.expires_ms <= now_ms
-            || grant.username != identity.username
-            || grant.tenant != identity.tenant
-            || grant.role != identity.role.as_str()
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            grant.expires_ms <= now_ms
+                || grant.username != identity.username
+                || grant.tenant != identity.tenant
+                || grant.role != identity.role.as_str(),
+            BrowserTokenError::Revoked
+        );
         Ok(())
     }
 
@@ -576,8 +572,8 @@ mod tests {
 
     fn identity() -> BrowserIdentity {
         BrowserIdentity {
-            username: "alice".to_string(),
-            tenant: Some("acme".to_string()),
+            username: "alice".into(),
+            tenant: Some("acme".into()),
             role: Role::Write,
         }
     }
@@ -603,7 +599,7 @@ mod tests {
     fn platform_scoped_identity_has_no_tenant() {
         let auth = authority();
         let id = BrowserIdentity {
-            username: "root".to_string(),
+            username: "root".into(),
             tenant: None,
             role: Role::Admin,
         };

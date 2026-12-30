@@ -68,11 +68,10 @@ fn recursive_cte_values(
     result: UnifiedResult,
     width: usize,
 ) -> RedDBResult<Vec<Vec<reddb_rql::ast::Expr>>> {
-    if result.columns.len() != width && !result.records.is_empty() {
-        return Err(RedDBError::Query(
-            "recursive CTE queries must have the same column count".into(),
-        ));
-    }
+    crate::bail_if!(
+        result.columns.len() != width && !result.records.is_empty(),
+        RedDBError::query("recursive CTE queries must have the same column count")
+    );
     Ok(result
         .records
         .iter()
@@ -94,14 +93,13 @@ pub(super) fn parse_for_binding(
     sql: &str,
 ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
     if has_with_prefix(sql) {
-        let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql)
-            .map_err(|error| RedDBError::Query(error.to_string()))?;
-        let query = crate::storage::query::executors::inline_ctes(parsed)
-            .map_err(|error| RedDBError::Query(error.to_string()))?;
+        let (parsed, vectors) =
+            reddb_rql::parser::parse_for_binding(sql).map_err(RedDBError::query)?;
+        let query =
+            crate::storage::query::executors::inline_ctes(parsed).map_err(RedDBError::query)?;
         Ok((query, vectors))
     } else {
-        reddb_rql::modes::parse_multi_for_binding(sql)
-            .map_err(|error| RedDBError::Query(error.to_string()))
+        reddb_rql::modes::parse_multi_for_binding(sql).map_err(RedDBError::query)
     }
 }
 
@@ -370,6 +368,26 @@ impl RedDBRuntime {
             Err(err) => err,
             Ok(res) => panic!("{query} {res:?}"),
         }
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn rows(&self, query: &str) -> Vec<UnifiedRecord> {
+        self.exec(query).result.records
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn mem() -> Self {
+        Self::in_memory().unwrap()
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn temp_persistent(file: &str) -> (tempfile::TempDir, Self) {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Self::with_options(RedDBOptions::persistent(dir.path().join(file))).unwrap();
+        (dir, rt)
     }
 
     pub fn execute_query_with_params(
@@ -686,7 +704,7 @@ impl RedDBRuntime {
         timeout: std::time::Duration,
     ) -> RedDBResult<()> {
         self.wait_for_causal_replay(bookmark, timeout)?
-            .map_err(|error| RedDBError::InvalidOperation(error.to_string()))
+            .map_err(RedDBError::invalid_op)
     }
 
     pub fn wait_for_lsn(
@@ -708,11 +726,12 @@ impl RedDBRuntime {
         use crate::replication::logical::BookmarkWaitError;
         use crate::replication::lsn_wait::{LsnWatermark, WaitParkOutcome};
 
-        if self.is_rebootstrapping() {
-            return Err(RedDBError::InvalidOperation(
+        crate::bail_if!(
+            self.is_rebootstrapping(),
+            RedDBError::InvalidOperation(
                 crate::replication::swap_db::RebootstrapInProgress.to_string(),
-            ));
-        }
+            )
+        );
 
         let from_lsn_wm = |wm: LsnWatermark| ReplicaReplayWatermark {
             term: wm.term,
@@ -748,11 +767,12 @@ impl RedDBRuntime {
         let deadline = std::time::Instant::now() + timeout;
         let registry = &self.inner.replica_watermark_signal;
         loop {
-            if self.is_rebootstrapping() {
-                return Err(RedDBError::InvalidOperation(
+            crate::bail_if!(
+                self.is_rebootstrapping(),
+                RedDBError::InvalidOperation(
                     crate::replication::swap_db::RebootstrapInProgress.to_string(),
-                ));
-            }
+                )
+            );
             let replica = self.is_replica();
             if !replica {
                 let applied = Some(ReplicaReplayWatermark {
@@ -799,11 +819,12 @@ impl RedDBRuntime {
             }
             let remaining = deadline.saturating_duration_since(now);
             let registration = registry.register(bookmark.commit_lsn());
-            if self.is_rebootstrapping() {
-                return Err(RedDBError::InvalidOperation(
+            crate::bail_if!(
+                self.is_rebootstrapping(),
+                RedDBError::InvalidOperation(
                     crate::replication::swap_db::RebootstrapInProgress.to_string(),
-                ));
-            }
+                )
+            );
             if !self.is_replica() {
                 continue;
             }
@@ -851,11 +872,10 @@ impl RedDBRuntime {
         if let Some(value) = parse_set_local_tenant(query)? {
             self.check_scope_tenant_privilege(value.as_deref())?;
             let conn_id = current_connection_id();
-            if !self.inner.transaction_state.in_transaction(conn_id) {
-                return Err(RedDBError::Query(
-                    "SET LOCAL TENANT requires an active transaction".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                !self.inner.transaction_state.in_transaction(conn_id),
+                RedDBError::query("SET LOCAL TENANT requires an active transaction")
+            );
             self.inner
                 .transaction_state
                 .set_local_tenant(conn_id, value.clone());
@@ -869,11 +889,10 @@ impl RedDBRuntime {
             )));
         }
 
-        if super::red_schema::is_system_schema_write(query) {
-            return Err(RedDBError::Query(
-                super::red_schema::READ_ONLY_ERROR.to_string(),
-            ));
-        }
+        crate::bail_if!(
+            super::red_schema::is_system_schema_write(query),
+            RedDBError::Query(super::red_schema::READ_ONLY_ERROR.to_string(),)
+        );
 
         if let Some(command) = parse_runtime_vcs_command(query) {
             let command = command?;
@@ -1067,17 +1086,13 @@ impl RedDBRuntime {
                     named_args,
                 }) = table.source.clone()
                 {
-                    let tvf_result = RuntimeQueryResult {
-                        query: query.to_string(),
+                    let tvf_result = RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-tvf",
-                        result: self.execute_table_function(&table, &name, &args, &named_args)?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    };
+                        "runtime-graph-tvf",
+                        self.execute_table_function(&table, &name, &args, &named_args)?,
+                    );
                     frame.write_result_cache(self, &tvf_result, result_cache_scopes.clone());
                     return Ok(tvf_result);
                 }
@@ -1088,91 +1103,66 @@ impl RedDBRuntime {
                     named_args,
                 }) = table.source.clone()
                 {
-                    let inline_result = RuntimeQueryResult {
-                        query: query.to_string(),
+                    let inline_result = RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-tvf-inline",
-                        result: self.execute_inline_graph_function(
-                            &name,
-                            &nodes,
-                            &edges,
-                            &named_args,
-                        )?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    };
+                        "runtime-graph-tvf-inline",
+                        self.execute_inline_graph_function(&name, &nodes, &edges, &named_args)?,
+                    );
                     frame.write_result_cache(self, &inline_result, result_cache_scopes);
                     return Ok(inline_result);
                 }
                 if super::red_schema::is_virtual_table(&table.table) {
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-red-schema",
-                        result: super::red_schema::red_query(
+                        "runtime-red-schema",
+                        super::red_schema::red_query(
                             self,
                             &table.table,
                             &table,
                             &frame as &dyn super::statement_frame::ReadFrame,
                         )?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 if let Some(view_result) = self.try_resolve_analytics_view(
                     &table,
                     &frame as &dyn super::statement_frame::ReadFrame,
                 )? {
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-analytics-view",
-                        result: view_result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-graph-analytics-view",
+                        view_result,
+                    ));
                 }
 
                 if let Some(result) = self.execute_probabilistic_select(&table)? {
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-probabilistic",
+                        "runtime-probabilistic",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 if self.inner.foreign_tables.is_foreign_table(&table.table) {
                     let records = self
                         .inner
                         .foreign_tables
                         .scan(&table.table)
-                        .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                     let result = apply_foreign_table_filters(records, &table);
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-fdw",
+                        "runtime-fdw",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 let Some(table_with_rls) = self.authorize_relational_table_select(
                     table,
@@ -1180,17 +1170,13 @@ impl RedDBRuntime {
                 )?
                 else {
                     let empty = crate::storage::query::unified::UnifiedResult::empty();
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-table-rls",
-                        result: empty,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-table-rls",
+                        empty,
+                    ));
                 };
                 super::rest_read_cache::authorized(self, table_with_rls, query, |table_with_rls| {
                     let _dedupe_scope = super::query_exec::dashboard_dedupe::enter_runtime_scope(
@@ -1198,21 +1184,17 @@ impl RedDBRuntime {
                         &table_with_rls.table,
                         query,
                     );
-                    Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-table",
-                        result: self.execute_table_with_exists(
+                        "runtime-table",
+                        self.execute_table_with_exists(
                             table_with_rls,
                             &frame,
                             Some(frame.row_arena()),
                         )?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    })
+                    ))
                 })
             }
             QueryExpr::Join(mut join) => {
@@ -1223,53 +1205,37 @@ impl RedDBRuntime {
                 )? {
                     Some(j) => j,
                     None => {
-                        return Ok(RuntimeQueryResult {
-                            query: query.to_string(),
+                        return Ok(RuntimeQueryResult::select(
+                            query.to_string(),
                             mode,
                             statement,
-                            engine: "runtime-join-rls",
-                            result: crate::storage::query::unified::UnifiedResult::empty(),
-                            affected_rows: 0,
-                            statement_type: "select",
-                            bookmark: None,
-                            notice: None,
-                        });
+                            "runtime-join-rls",
+                            crate::storage::query::unified::UnifiedResult::empty(),
+                        ));
                     }
                 };
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
+                Ok(RuntimeQueryResult::select(
+                    query.to_string(),
                     mode,
                     statement,
-                    engine: "runtime-join",
-                    result: execute_runtime_join_query(self, &join_with_rls)?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                    "runtime-join",
+                    execute_runtime_join_query(self, &join_with_rls)?,
+                ))
             }
-            QueryExpr::Vector(vector) => Ok(RuntimeQueryResult {
-                query: query.to_string(),
+            QueryExpr::Vector(vector) => Ok(RuntimeQueryResult::select(
+                query.to_string(),
                 mode,
                 statement,
-                engine: "runtime-vector",
-                result: execute_runtime_vector_query(self, &vector)?,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            }),
-            QueryExpr::Hybrid(hybrid) => Ok(RuntimeQueryResult {
-                query: query.to_string(),
+                "runtime-vector",
+                execute_runtime_vector_query(self, &vector)?,
+            )),
+            QueryExpr::Hybrid(hybrid) => Ok(RuntimeQueryResult::select(
+                query.to_string(),
                 mode,
                 statement,
-                engine: "runtime-hybrid",
-                result: execute_runtime_hybrid_query(self, &hybrid)?,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            }),
+                "runtime-hybrid",
+                execute_runtime_hybrid_query(self, &hybrid)?,
+            )),
             QueryExpr::RankOf(ref rank) => self.execute_rank_of(query, rank),
             QueryExpr::ApproxRankOf(ref rank) => self.execute_approx_rank_of(query, rank),
             QueryExpr::RankRange(ref range) => self.execute_rank_range(query, range),
@@ -1375,9 +1341,10 @@ impl RedDBRuntime {
             QueryExpr::EventsBackfill(ref backfill) => {
                 self.execute_events_backfill(query, backfill)
             }
-            QueryExpr::EventsBackfillStatus { ref collection } => Err(RedDBError::Query(format!(
+            QueryExpr::EventsBackfillStatus { ref collection } => Err(crate::err!(
+                Query,
                 "EVENTS BACKFILL STATUS for '{collection}' is not implemented in this slice"
-            ))),
+            )),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query, cmd),
             QueryExpr::CreateTree(ref tree) => self
@@ -1388,21 +1355,17 @@ impl RedDBRuntime {
             QueryExpr::TreeCommand(ref cmd) => self
                 .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
             QueryExpr::SetConfig { ref key, ref value } => {
-                if key.starts_with("red.secret.") {
-                    return Err(RedDBError::Query(
-                        "red.secret.* is reserved for vault secrets; use SET SECRET".to_string(),
-                    ));
-                }
-                if key.starts_with("red.secrets.") {
-                    return Err(RedDBError::Query(
-                        "red.secrets.* is reserved for vault secrets; use SET SECRET".to_string(),
-                    ));
-                }
-                if key.starts_with("red.") {
-                    return Err(RedDBError::Query(format!(
-                        "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix"
-                    )));
-                }
+                crate::bail_if!(
+                    key.starts_with("red.secret."),
+                    RedDBError::query("red.secret.* is reserved for vault secrets; use SET SECRET")
+                );
+                crate::bail_if!(
+                    key.starts_with("red.secrets."),
+                    RedDBError::query(
+                        "red.secrets.* is reserved for vault secrets; use SET SECRET"
+                    )
+                );
+                crate::bail_if!(key.starts_with("red."), Query, "config key `{key}` is invalid inside red.config: omit the redundant `red.` prefix");
                 super::impl_login_protection::validate_config_key_shape(key)?;
                 let json_val = config_sql_value_to_json(value)?;
                 crate::ai::validate_ai_config_key_on_write(key)?;
@@ -1526,11 +1489,10 @@ impl RedDBRuntime {
                 }
             }
             QueryExpr::SetSecret { ref key, ref value } => {
-                if key.starts_with("red.config.") {
-                    return Err(RedDBError::Query(
-                        "red.config.* is reserved for config; use SET CONFIG".to_string(),
-                    ));
-                }
+                crate::bail_if!(
+                    key.starts_with("red.config."),
+                    RedDBError::query("red.config.* is reserved for config; use SET CONFIG")
+                );
                 reject_engine_internal_vault_key(key)?;
                 if key.starts_with("red.secret.") {
                     self.set_internal_provider_secret(
@@ -1582,7 +1544,7 @@ impl RedDBRuntime {
                     .auth_store
                     .read()
                     .clone()
-                    .ok_or_else(|| RedDBError::Query("SET KV requires an auth store".into()))?;
+                    .ok_or_else(|| RedDBError::query("SET KV requires an auth store"))?;
                 self.check_kv_write_privilege(&auth_store, key)?;
                 if matches!(value, Value::Null) {
                     auth_store.plain_kv_delete(key);
@@ -1605,10 +1567,12 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DeleteKv { ref key } => {
-                let auth_store =
-                    self.inner.auth_store.read().clone().ok_or_else(|| {
-                        RedDBError::Query("DELETE KV requires an auth store".into())
-                    })?;
+                let auth_store = self
+                    .inner
+                    .auth_store
+                    .read()
+                    .clone()
+                    .ok_or_else(|| RedDBError::query("DELETE KV requires an auth store"))?;
                 self.check_kv_write_privilege(&auth_store, key)?;
                 let deleted = auth_store.plain_kv_delete(key);
                 if deleted {
@@ -1630,17 +1594,13 @@ impl RedDBRuntime {
             }
             QueryExpr::ShowSecrets { ref prefix } => {
                 let result = self.show_user_secrets(prefix.as_deref())?;
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
+                Ok(RuntimeQueryResult::select(
+                    query.to_string(),
                     mode,
-                    statement: "show_secrets",
-                    engine: "runtime-secret",
+                    "show_secrets",
+                    "runtime-secret",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             QueryExpr::ShowConfig {
                 ref prefix,
@@ -1668,21 +1628,17 @@ impl RedDBRuntime {
                         ));
                     }
                     let result = UnifiedResult::with_columns(vec!["key".into(), "value".into()]);
-                    return Ok(RuntimeQueryResult {
-                        query: query.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query.to_string(),
                         mode,
-                        statement: "show_config",
-                        engine: "runtime-config",
+                        "show_config",
+                        "runtime-config",
                         result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 let manager = store
                     .get_collection("red.config")
-                    .ok_or_else(|| RedDBError::NotFound("red.config".into()))?;
+                    .ok_or_else(|| RedDBError::not_found("red.config"))?;
                 let mut latest = std::collections::BTreeMap::<String, (u64, Value, Value)>::new();
                 let reveal = self.may_read_sensitive_config();
                 let engine_keys = self.may_read_engine_config();
@@ -1752,17 +1708,13 @@ impl RedDBRuntime {
                     record.set("value", val);
                     result.push(record);
                 }
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
+                Ok(RuntimeQueryResult::select(
+                    query.to_string(),
                     mode,
-                    statement: "show_config",
-                    engine: "runtime-config",
+                    "show_config",
+                    "runtime-config",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             QueryExpr::SetTenant(ref value) => {
                 self.check_set_tenant_privilege(value.as_deref())?;
@@ -1787,17 +1739,13 @@ impl RedDBRuntime {
                     current_tenant().map(Value::text).unwrap_or(Value::Null),
                 );
                 result.push(record);
-                Ok(RuntimeQueryResult {
-                    query: query.to_string(),
+                Ok(RuntimeQueryResult::select(
+                    query.to_string(),
                     mode,
-                    statement: "show_tenant",
-                    engine: "runtime-tenant",
+                    "show_tenant",
+                    "runtime-tenant",
                     result,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                ))
             }
             QueryExpr::TransactionControl(ref ctl) => {
                 use crate::storage::transaction::IsolationLevel;
@@ -1819,9 +1767,10 @@ impl RedDBRuntime {
                         }
                         let store = self.inner.db.snapshot().store();
                         let _publication = store.vault_publication_lock.lock();
-                        if self.inner.transaction_state.in_transaction(conn_id) {
-                            return Err(RedDBError::Query("transaction already active".into()));
-                        }
+                        crate::bail_if!(
+                            self.inner.transaction_state.in_transaction(conn_id),
+                            RedDBError::query("transaction already active")
+                        );
                         let isolation = requested_isolation
                             .map(IsolationLevel::from)
                             .unwrap_or(IsolationLevel::SnapshotIsolation);
@@ -2085,10 +2034,7 @@ impl RedDBRuntime {
                             "create_schema",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "schema {} already exists",
-                        q.name
-                    )));
+                    crate::bail!(Query, "schema {} already exists", q.name);
                 }
                 self.change_setting(&key, &crate::serde_json::Value::Bool(true))?;
                 Ok(RuntimeQueryResult::ok_message(
@@ -2103,12 +2049,12 @@ impl RedDBRuntime {
                 let key = format!("schema.{}", q.name);
                 let stored = store.try_get_config(&key)?;
                 let existed = stored.is_some_and(|value| value != Value::Null);
-                if !existed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "schema {} does not exist",
-                        q.name
-                    )));
-                }
+                crate::bail_if!(
+                    !existed && !q.if_exists,
+                    NotFound,
+                    "schema {} does not exist",
+                    q.name
+                );
                 self.change_setting(&key, &crate::serde_json::Value::Null)?;
                 let suffix = if q.cascade {
                     " (CASCADE accepted — tables untouched)"
@@ -2134,10 +2080,7 @@ impl RedDBRuntime {
                             "create_sequence",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "sequence {} already exists",
-                        q.name
-                    )));
+                    crate::bail!(Query, "sequence {} already exists", q.name);
                 }
                 let initial_current = q.start - q.increment;
                 self.change_setting(
@@ -2162,12 +2105,12 @@ impl RedDBRuntime {
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
-                if !existed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "sequence {} does not exist",
-                        q.name
-                    )));
-                }
+                crate::bail_if!(
+                    !existed && !q.if_exists,
+                    NotFound,
+                    "sequence {} does not exist",
+                    q.name
+                );
                 for k in ["start", "increment", "current"] {
                     self.change_setting(&format!("{base}.{k}"), &crate::serde_json::Value::Null)?;
                 }
@@ -2200,7 +2143,7 @@ impl RedDBRuntime {
                         if q.if_not_exists {
                             return Ok(None);
                         }
-                        return Err(RedDBError::Query(format!("view {} already exists", q.name)));
+                        crate::bail!(Query, "view {} already exists", q.name);
                     }
                     if !q.materialized && !views.contains_key(&q.name) {
                         self.refuse_taken_view_name(&q.name)?;
@@ -2284,12 +2227,12 @@ impl RedDBRuntime {
                 })?;
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
-                if !existed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "view {} does not exist",
-                        q.name
-                    )));
-                }
+                crate::bail_if!(
+                    !existed && !q.if_exists,
+                    NotFound,
+                    "view {} does not exist",
+                    q.name
+                );
                 self.invalidate_plan_cache();
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
@@ -2303,19 +2246,16 @@ impl RedDBRuntime {
                 let view = match view {
                     Some(v) => v,
                     None => {
-                        return Err(RedDBError::NotFound(format!(
-                            "view {} does not exist",
-                            q.name
-                        )))
+                        crate::bail!(NotFound, "view {} does not exist", q.name)
                     }
                 };
-                if !view.materialized {
-                    return Err(RedDBError::Query(format!(
-                        "view {} is not materialized — REFRESH requires \
+                crate::bail_if!(
+                    !view.materialized,
+                    Query,
+                    "view {} is not materialized — REFRESH requires \
                          CREATE MATERIALIZED VIEW",
-                        q.name
-                    )));
-                }
+                    q.name
+                );
                 let started = std::time::Instant::now();
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2367,10 +2307,11 @@ impl RedDBRuntime {
                                         duration_ms,
                                         now_ms,
                                     );
-                                return Err(RedDBError::Internal(format!(
+                                crate::bail!(
+                                    Internal,
                                     "REFRESH MATERIALIZED VIEW {}: {msg}",
                                     q.name
-                                )));
+                                );
                             }
                         };
                         if self.primary_replication().is_some() {
@@ -2428,9 +2369,10 @@ impl RedDBRuntime {
                 }
             }
             QueryExpr::CreatePolicy(ref q) => {
-                if q.name.eq_ignore_ascii_case("__tenant_iso") {
-                    return Err(RedDBError::Query("reserved tenant policy name".into()));
-                }
+                crate::bail_if!(
+                    q.name.eq_ignore_ascii_case("__tenant_iso"),
+                    RedDBError::query("reserved tenant policy name")
+                );
                 if let Some(refusal) = super::text_comparison::refuse_policy(&self.db(), q, true) {
                     return Err(refusal);
                 }
@@ -2449,17 +2391,19 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropPolicy(ref q) => {
-                if q.name.eq_ignore_ascii_case("__tenant_iso") {
-                    return Err(RedDBError::Query("reserved tenant policy name".into()));
-                }
+                crate::bail_if!(
+                    q.name.eq_ignore_ascii_case("__tenant_iso"),
+                    RedDBError::query("reserved tenant policy name")
+                );
                 let _answers = self.forget_answers_after();
                 let removed = self.remove_rls_policy(&q.table, &q.name)?;
-                if !removed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "policy {} on {} does not exist",
-                        q.name, q.table
-                    )));
-                }
+                crate::bail_if!(
+                    !removed && !q.if_exists,
+                    NotFound,
+                    "policy {} on {} does not exist",
+                    q.name,
+                    q.table
+                );
                 self.schema_vocabulary_apply(
                     crate::runtime::schema_vocabulary::DdlEvent::DropPolicy {
                         collection: q.table.clone(),
@@ -2483,10 +2427,7 @@ impl RedDBRuntime {
                             "create_server",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "server {} already exists",
-                        q.name
-                    )));
+                    crate::bail!(Query, "server {} already exists", q.name);
                 }
                 let mut opts = FdwOptions::new();
                 for (k, v) in &q.options {
@@ -2503,12 +2444,12 @@ impl RedDBRuntime {
             }
             QueryExpr::DropServer(ref q) => {
                 let existed = self.inner.foreign_tables.drop_server(&q.name);
-                if !existed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "server {} does not exist",
-                        q.name
-                    )));
-                }
+                crate::bail_if!(
+                    !existed && !q.if_exists,
+                    NotFound,
+                    "server {} does not exist",
+                    q.name
+                );
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!(
@@ -2530,10 +2471,7 @@ impl RedDBRuntime {
                             "create_foreign_table",
                         ));
                     }
-                    return Err(RedDBError::Query(format!(
-                        "foreign table {} already exists",
-                        q.name
-                    )));
+                    crate::bail!(Query, "foreign table {} already exists", q.name);
                 }
                 let mut opts = FdwOptions::new();
                 for (k, v) in &q.options {
@@ -2565,12 +2503,12 @@ impl RedDBRuntime {
             }
             QueryExpr::DropForeignTable(ref q) => {
                 let existed = self.inner.foreign_tables.drop_foreign_table(&q.name);
-                if !existed && !q.if_exists {
-                    return Err(RedDBError::NotFound(format!(
-                        "foreign table {} does not exist",
-                        q.name
-                    )));
-                }
+                crate::bail_if!(
+                    !existed && !q.if_exists,
+                    NotFound,
+                    "foreign table {} does not exist",
+                    q.name
+                );
                 self.invalidate_plan_cache();
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
@@ -2616,9 +2554,7 @@ impl RedDBRuntime {
                                 store.vacuum_mvcc_history(t, cutoff_xid)
                             }
                             .map_err(|e| {
-                                RedDBError::Internal(format!(
-                                    "VACUUM MVCC history failed for {t}: {e}"
-                                ))
+                                crate::err!(Internal, "VACUUM MVCC history failed for {t}: {e}")
                             })?;
                             if let Some(mgr) = store.get_collection(t) {
                                 if stats.reclaimed_versions > 0 || mgr.has_deleted_rows() {
@@ -2649,9 +2585,7 @@ impl RedDBRuntime {
                                         (true, pages)
                                     }
                                     Err(e) => {
-                                        return Err(RedDBError::Internal(format!(
-                                            "VACUUM FULL persist failed: {e:?}"
-                                        )));
+                                        crate::bail!(Internal, "VACUUM FULL persist failed: {e:?}");
                                     }
                                 }
                             } else if self.inner.db.snapshot().path().is_some() {
@@ -2771,8 +2705,8 @@ impl RedDBRuntime {
                 )?;
                 self.explain_as_rows_from_explain(query, explained)
             }
-            _ => Err(RedDBError::Query(
-                "unsupported command in runtime dispatcher".to_string(),
+            _ => Err(RedDBError::query(
+                "unsupported command in runtime dispatcher",
             )),
         };
         if changes_accounts {
@@ -2832,7 +2766,7 @@ impl RedDBRuntime {
 
         self.validate_model_operations_before_auth(&expr)?;
         if let Err(err) = self.check_query_privilege(&expr) {
-            return Err(RedDBError::Query(format!("permission denied: {err}")));
+            crate::bail!(Query, "permission denied: {err}");
         }
 
         frame.release_snapshot_for_maintenance(&expr);
@@ -2872,9 +2806,10 @@ impl RedDBRuntime {
             QueryExpr::Truncate(q) => Some(q.name.as_str()),
             _ => None,
         };
-        if system_schema_target.is_some_and(crate::runtime::impl_ddl::is_system_schema_name) {
-            return Err(RedDBError::Query("system schema is read-only".into()));
-        }
+        crate::bail_if!(
+            system_schema_target.is_some_and(crate::runtime::impl_ddl::is_system_schema_name),
+            RedDBError::query("system schema is read-only")
+        );
 
         let expected = match expr {
             QueryExpr::DropTable(q) => Some((q.name.as_str(), CollectionModel::TABLE)),
@@ -3207,32 +3142,29 @@ impl RedDBRuntime {
         array: reddb_rql::ast::Expr,
         ordinality: Option<String>,
     ) -> RedDBResult<TableSource> {
-        if !super::query_exec::expr_is_source_free(&array) {
-            return Err(RedDBError::Query(
-                "UNNEST requires a source-free array expression".into(),
-            ));
-        }
+        crate::bail_if!(
+            !super::query_exec::expr_is_source_free(&array),
+            RedDBError::query("UNNEST requires a source-free array expression")
+        );
         let empty_row = |_: &reddb_rql::ast::FieldRef| None;
         let elements =
             match super::expr_eval::evaluate_typed_expr_with_secret_literals(&array, &empty_row)
-                .map_err(|error| RedDBError::Query(error.to_string()))?
+                .map_err(RedDBError::query)?
             {
                 Value::Array(elements) => elements,
                 Value::Null => Vec::new(),
                 _ => {
-                    return Err(RedDBError::Query(
-                        "array function requires an array argument".into(),
+                    return Err(RedDBError::query(
+                        "array function requires an array argument",
                     ))
                 }
             };
-        if elements
-            .iter()
-            .any(|element| matches!(element, Value::Array(_)))
-        {
-            return Err(RedDBError::Query(
-                "multidimensional arrays are unsupported".into(),
-            ));
-        }
+        crate::bail_if!(
+            elements
+                .iter()
+                .any(|element| matches!(element, Value::Array(_))),
+            RedDBError::query("multidimensional arrays are unsupported")
+        );
         super::materialization_limit::guard(&self.db(), "UNNEST", elements.len())?;
         super::query_budget::charge(u64::try_from(elements.len()).unwrap_or(u64::MAX))?;
         let with_ordinality = ordinality.is_some();
@@ -3272,11 +3204,11 @@ impl RedDBRuntime {
             if working.is_empty() {
                 return Ok(TableSource::Values { columns, rows });
             }
-            if rows.len() + working.len() > MAX_RECURSIVE_ROWS {
-                return Err(RedDBError::Query(format!(
-                    "recursive CTE {name:?} exceeded {MAX_RECURSIVE_ROWS} rows"
-                )));
-            }
+            crate::bail_if!(
+                rows.len() + working.len() > MAX_RECURSIVE_ROWS,
+                Query,
+                "recursive CTE {name:?} exceeded {MAX_RECURSIVE_ROWS} rows"
+            );
             super::query_budget::charge(working.len() as u64)?;
             let estimated_bytes = working
                 .iter()
@@ -3310,9 +3242,10 @@ impl RedDBRuntime {
         if working.is_empty() {
             Ok(TableSource::Values { columns, rows })
         } else {
-            Err(RedDBError::Query(format!(
+            Err(crate::err!(
+                Query,
                 "recursive CTE {name:?} exceeded {MAX_RECURSION_DEPTH} iterations"
-            )))
+            ))
         }
     }
 
@@ -3377,20 +3310,14 @@ impl RedDBRuntime {
         let Some(TableSource::Values { columns, rows }) = &table.source else {
             return Ok(table.clone());
         };
-        if !table.group_by.is_empty()
+        crate::bail_if!(!table.group_by.is_empty()
             || !table.grouping_sets.is_empty()
             || !table.distinct_on.is_empty()
             || table.having.is_some()
             || !table.order_by.is_empty()
             || reddb_engine::query::runtime::aggregation::has_aggregate_projections(
                 &reddb_rql::sql_lowering::effective_table_projections(table),
-            )
-        {
-            return Err(RedDBError::Query(
-                "aggregates, GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
-                    .into(),
-            ));
-        }
+            ), RedDBError::query("aggregates, GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"));
         let mut output_columns = Vec::new();
         for item in &table.select_items {
             match item {
@@ -3466,12 +3393,7 @@ impl RedDBRuntime {
                 super::having_exists::visit_exists(table.where_expr.as_ref(), |_| {
                     has_exists = true;
                 });
-                if has_exists {
-                    return Err(RedDBError::Query(
-                        "NOT_YET_SUPPORTED: EXISTS in the WHERE of a nested SELECT; use IN (SELECT ...) there"
-                            .to_string(),
-                    ));
-                }
+                crate::bail_if!(has_exists, RedDBError::query("NOT_YET_SUPPORTED: EXISTS in the WHERE of a nested SELECT; use IN (SELECT ...) there"));
                 Ok(QueryExpr::Table(table))
             }
             QueryExpr::Join(mut join) => {
@@ -3497,11 +3419,10 @@ impl RedDBRuntime {
         match expr {
             Expr::Subquery { query, span } => {
                 let values = self.execute_expr_subquery_values(query, outer_scopes, frame)?;
-                if values.len() > 1 {
-                    return Err(RedDBError::Query(
-                        "scalar subquery returned more than one row".to_string(),
-                    ));
-                }
+                crate::bail_if!(
+                    values.len() > 1,
+                    RedDBError::query("scalar subquery returned more than one row")
+                );
                 Ok(Expr::Literal {
                     value: values.into_iter().next().unwrap_or(Value::Null),
                     span,
@@ -3643,11 +3564,7 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        if names_outer_scope(&query, &outer_scopes.names) {
-            return Err(RedDBError::Query(
-                "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
-            ));
-        }
+        crate::bail_if!(names_outer_scope(&query, &outer_scopes.names), RedDBError::query("NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries"));
         let query = self.rewrite_view_refs(query)?;
         self.refuse_unqualified_outer_columns(&query, outer_scopes, &[])?;
         if matches!(query, QueryExpr::Table(_)) && self.runs_as_statement(&query) {
@@ -3663,10 +3580,11 @@ impl RedDBRuntime {
             )?,
             QueryExpr::Join(join) => execute_runtime_join_query(self, &join)?,
             other => {
-                return Err(RedDBError::Query(format!(
+                crate::bail!(
+                    Query,
                     "expression subquery must be a SELECT query, got {}",
                     query_expr_name(&other)
-                )))
+                )
             }
         };
         first_column_values(result)
@@ -3681,14 +3599,14 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         if let QueryExpr::Graph(graph) = expr {
             use reddb_rql::sql_lowering::{effective_graph_filter, filter_to_expr};
-            if effective_graph_filter(graph).is_some_and(|filter| {
-                super::where_subquery::contains_subquery(&filter_to_expr(&filter))
-            }) {
-                return Err(RedDBError::Query(
+            crate::bail_if!(
+                effective_graph_filter(graph).is_some_and(|filter| {
+                    super::where_subquery::contains_subquery(&filter_to_expr(&filter))
+                }),
+                RedDBError::query(
                     "MATCH does not support a subquery in WHERE; run it first and pass its values"
-                        .to_string(),
-                ));
-            }
+                )
+            );
         }
         let (graph, node_properties, edge_properties) = self.materialize_graph_with_rls()?;
         let result =
@@ -3699,19 +3617,15 @@ impl RedDBRuntime {
                 edge_properties,
                 super::function_budget::graph_work_check(),
             )
-            .map_err(|err| RedDBError::Query(err.to_string()))?;
+            .map_err(RedDBError::query)?;
 
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
             mode,
             statement,
-            engine: "materialized-graph",
+            "materialized-graph",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn dispatch_expr(
@@ -3770,17 +3684,13 @@ impl RedDBRuntime {
                     named_args,
                 }) = table.source.clone()
                 {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-tvf",
-                        result: self.execute_table_function(&table, &name, &args, &named_args)?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-graph-tvf",
+                        self.execute_table_function(&table, &name, &args, &named_args)?,
+                    ));
                 }
                 if let Some(TableSource::InlineGraphFunction {
                     name,
@@ -3789,73 +3699,52 @@ impl RedDBRuntime {
                     named_args,
                 }) = table.source.clone()
                 {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-tvf-inline",
-                        result: self.execute_inline_graph_function(
-                            &name,
-                            &nodes,
-                            &edges,
-                            &named_args,
-                        )?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-graph-tvf-inline",
+                        self.execute_inline_graph_function(&name, &nodes, &edges, &named_args)?,
+                    ));
                 }
                 if super::red_schema::is_virtual_table(&table.table) {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-red-schema",
-                        result: super::red_schema::red_query(
+                        "runtime-red-schema",
+                        super::red_schema::red_query(
                             self,
                             &table.table,
                             &table,
                             &scope as &dyn super::statement_frame::ReadFrame,
                         )?,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                    ));
                 }
                 if let Some(view_result) = self.try_resolve_analytics_view(
                     &table,
                     &scope as &dyn super::statement_frame::ReadFrame,
                 )? {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-graph-analytics-view",
-                        result: view_result,
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-graph-analytics-view",
+                        view_result,
+                    ));
                 }
                 let Some(table_with_rls) = self.authorize_relational_table_select(
                     table,
                     &scope as &dyn super::statement_frame::ReadFrame,
                 )?
                 else {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-table-rls",
-                        result: crate::storage::query::unified::UnifiedResult::empty(),
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-table-rls",
+                        crate::storage::query::unified::UnifiedResult::empty(),
+                    ));
                 };
                 super::rest_read_cache::authorized(
                     self,
@@ -3868,17 +3757,13 @@ impl RedDBRuntime {
                                 &table_with_rls.table,
                                 query_str,
                             );
-                        Ok(RuntimeQueryResult {
-                            query: query_str.to_string(),
+                        Ok(RuntimeQueryResult::select(
+                            query_str.to_string(),
                             mode,
                             statement,
-                            engine: "runtime-table",
-                            result: self.execute_table_with_exists(table_with_rls, &scope, None)?,
-                            affected_rows: 0,
-                            statement_type: "select",
-                            bookmark: None,
-                            notice: None,
-                        })
+                            "runtime-table",
+                            self.execute_table_with_exists(table_with_rls, &scope, None)?,
+                        ))
                     },
                 )
             }
@@ -3890,52 +3775,36 @@ impl RedDBRuntime {
                     &scope as &dyn super::statement_frame::ReadFrame,
                 )?
                 else {
-                    return Ok(RuntimeQueryResult {
-                        query: query_str.to_string(),
+                    return Ok(RuntimeQueryResult::select(
+                        query_str.to_string(),
                         mode,
                         statement,
-                        engine: "runtime-join-rls",
-                        result: crate::storage::query::unified::UnifiedResult::empty(),
-                        affected_rows: 0,
-                        statement_type: "select",
-                        bookmark: None,
-                        notice: None,
-                    });
+                        "runtime-join-rls",
+                        crate::storage::query::unified::UnifiedResult::empty(),
+                    ));
                 };
-                Ok(RuntimeQueryResult {
-                    query: query_str.to_string(),
+                Ok(RuntimeQueryResult::select(
+                    query_str.to_string(),
                     mode,
                     statement,
-                    engine: "runtime-join",
-                    result: execute_runtime_join_query(self, &join_with_rls)?,
-                    affected_rows: 0,
-                    statement_type: "select",
-                    bookmark: None,
-                    notice: None,
-                })
+                    "runtime-join",
+                    execute_runtime_join_query(self, &join_with_rls)?,
+                ))
             }
-            QueryExpr::Vector(vector) => Ok(RuntimeQueryResult {
-                query: query_str.to_string(),
+            QueryExpr::Vector(vector) => Ok(RuntimeQueryResult::select(
+                query_str.to_string(),
                 mode,
                 statement,
-                engine: "runtime-vector",
-                result: execute_runtime_vector_query(self, &vector)?,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            }),
-            QueryExpr::Hybrid(hybrid) => Ok(RuntimeQueryResult {
-                query: query_str.to_string(),
+                "runtime-vector",
+                execute_runtime_vector_query(self, &vector)?,
+            )),
+            QueryExpr::Hybrid(hybrid) => Ok(RuntimeQueryResult::select(
+                query_str.to_string(),
                 mode,
                 statement,
-                engine: "runtime-hybrid",
-                result: execute_runtime_hybrid_query(self, &hybrid)?,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            }),
+                "runtime-hybrid",
+                execute_runtime_hybrid_query(self, &hybrid)?,
+            )),
             QueryExpr::Insert(ref insert) if super::red_schema::is_virtual_table(&insert.table) => {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
@@ -4009,9 +3878,10 @@ impl RedDBRuntime {
                 )?;
                 self.explain_as_rows_from_explain(query_str, explained)
             }
-            _ => Err(RedDBError::Query(format!(
+            _ => Err(crate::err!(
+                Query,
                 "prepared-statement execution does not support {statement} statements"
-            ))),
+            )),
         }
     }
 
@@ -4028,15 +3898,17 @@ impl RedDBRuntime {
         if name.eq_ignore_ascii_case("red.diff") {
             return self.execute_vcs_diff_tvf(args, named_args);
         }
-        if !is_graph_tvf_name(name) {
-            return Err(RedDBError::Query(format!("unknown table function: {name}")));
-        }
-        if args.len() != 1 {
-            return Err(RedDBError::Query(format!(
-                "table function '{name}' takes exactly 1 graph argument, got {}",
-                args.len()
-            )));
-        }
+        crate::bail_if!(
+            !is_graph_tvf_name(name),
+            Query,
+            "unknown table function: {name}"
+        );
+        crate::bail_if!(
+            args.len() != 1,
+            Query,
+            "table function '{name}' takes exactly 1 graph argument, got {}",
+            args.len()
+        );
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
@@ -4159,17 +4031,13 @@ impl RedDBRuntime {
             ..Default::default()
         };
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: explain.mode,
-            statement: "explain",
-            engine: "runtime-explain",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            explain.mode,
+            "explain",
+            "runtime-explain",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn explain_analyze_vector_as_rows(
@@ -4178,16 +4046,15 @@ impl RedDBRuntime {
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
         let QueryExpr::Vector(query) = &expr else {
-            return Err(RedDBError::Internal(
-                "expected vector analysis target".to_string(),
-            ));
+            return Err(RedDBError::internal("expected vector analysis target"));
         };
         let source = query.collection.clone();
         let execution = self.execute_query_expr(expr)?;
         let stats = execution.result.stats;
-        let vector = stats.vector.as_ref().ok_or_else(|| {
-            RedDBError::Internal("vector executor did not provide measurements".into())
-        })?;
+        let vector = stats
+            .vector
+            .as_ref()
+            .ok_or_else(|| RedDBError::internal("vector executor did not provide measurements"))?;
         let fields = vec![
             ("op", Value::text(vector.access_path.clone())),
             ("source", Value::text(source)),
@@ -4242,22 +4109,18 @@ impl RedDBRuntime {
         for (name, value) in fields {
             record.set_owned(name.to_string(), value);
         }
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: execution.mode,
-            statement: "explain_analyze",
-            engine: "runtime-explain-analyze",
-            result: crate::storage::query::unified::UnifiedResult {
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            execution.mode,
+            "explain_analyze",
+            "runtime-explain-analyze",
+            crate::storage::query::unified::UnifiedResult {
                 columns,
                 records: vec![record],
                 stats,
                 pre_serialized_json: None,
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn is_document_source(&self, source: &str) -> bool {
@@ -4271,11 +4134,10 @@ impl RedDBRuntime {
         raw_query: &str,
         table: reddb_rql::ast::TableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        if !super::query_exec::table_scan::explainable(&table) {
-            return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE SELECT currently supports scalar COUNT and SUM".into(),
-            ));
-        }
+        crate::bail_if!(
+            !super::query_exec::table_scan::explainable(&table),
+            RedDBError::query("EXPLAIN ANALYZE SELECT currently supports scalar COUNT and SUM")
+        );
         let source = table.table.clone();
         let document_source = self.is_document_source(&source);
         let show_storage = current_tenant().is_none()
@@ -4498,22 +4360,18 @@ impl RedDBRuntime {
             );
         }
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: explain.mode,
-            statement: "explain_analyze",
-            engine: "runtime-explain-analyze",
-            result: crate::storage::query::unified::UnifiedResult {
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            explain.mode,
+            "explain_analyze",
+            "runtime-explain-analyze",
+            crate::storage::query::unified::UnifiedResult {
                 columns,
                 records,
                 stats: execution.result.stats,
                 pre_serialized_json: None,
             },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn explain_analyze_with_params_as_rows(
@@ -4557,8 +4415,8 @@ impl RedDBRuntime {
             )?;
             return self.explain_analyze_select_with_explain_as_rows(raw_query, explain, bound);
         }
-        Err(RedDBError::Query(
-            "EXPLAIN ANALYZE with parameters currently supports SELECT".to_string(),
+        Err(RedDBError::query(
+            "EXPLAIN ANALYZE with parameters currently supports SELECT",
         ))
     }
 
@@ -4568,7 +4426,7 @@ impl RedDBRuntime {
         inner_sql: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
         if strip_keyword_ci(inner_sql.trim_start(), "SELECT").is_some() {
-            let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
+            let expr = parse_multi(inner_sql).map_err(RedDBError::query)?;
             if let QueryExpr::Table(ref table) = expr {
                 if super::query_exec::table_scan::explainable(table) {
                     if let QueryExpr::Table(table) = expr {
@@ -4579,26 +4437,20 @@ impl RedDBRuntime {
             return self.explain_analyze_select_as_rows(raw_query, inner_sql, expr);
         }
         if strip_keyword_ci(inner_sql.trim_start(), "VECTOR").is_some() {
-            let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
+            let expr = parse_multi(inner_sql).map_err(RedDBError::query)?;
             if matches!(&expr, QueryExpr::Vector(_)) {
                 return self.explain_analyze_vector_as_rows(raw_query, expr);
             }
         }
-        if !starts_with_dml_keyword(inner_sql) {
-            return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE currently supports scalar SELECT COUNT(*), INSERT, UPDATE, DELETE, and VECTOR SEARCH"
-                    .to_string(),
-            ));
-        }
+        crate::bail_if!(!starts_with_dml_keyword(inner_sql), RedDBError::query("EXPLAIN ANALYZE currently supports scalar SELECT COUNT(*), INSERT, UPDATE, DELETE, and VECTOR SEARCH"));
 
         self.check_transaction_write()?;
         let explain = self.explain_query(inner_sql)?;
         let conn_id = current_connection_id();
-        if self.inner.transaction_state.in_transaction(conn_id) {
-            return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE requires no active transaction".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            self.inner.transaction_state.in_transaction(conn_id),
+            RedDBError::query("EXPLAIN ANALYZE requires no active transaction")
+        );
 
         self.execute_query_inner("BEGIN")?;
         let started = std::time::Instant::now();
@@ -4639,17 +4491,13 @@ impl RedDBRuntime {
             ..Default::default()
         };
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: explain.mode,
-            statement: "explain_analyze",
-            engine: "runtime-explain-analyze",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            explain.mode,
+            "explain_analyze",
+            "runtime-explain-analyze",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 }
 
@@ -5127,11 +4975,7 @@ fn reject_engine_internal_vault_key(key: &str) -> RedDBResult<()> {
         || lowered.starts_with("red.iam.")
         || lowered.starts_with("red.acl.")
         || lowered.starts_with("red.vault.");
-    if internal {
-        return Err(RedDBError::Query(format!(
-            "`{key}` is an engine-internal vault key and cannot be set or deleted through SET/DELETE SECRET"
-        )));
-    }
+    crate::bail_if!(internal, Query, "`{key}` is an engine-internal vault key and cannot be set or deleted through SET/DELETE SECRET");
     Ok(())
 }
 
@@ -5139,18 +4983,15 @@ fn confine_copy_from_path(path: &str) -> RedDBResult<()> {
     let Ok(root) = std::env::var("REDDB_COPY_IMPORT_ROOT") else {
         return Ok(());
     };
-    let root = std::fs::canonicalize(&root).map_err(|e| {
-        RedDBError::Query(format!(
-            "REDDB_COPY_IMPORT_ROOT `{root}` is not usable: {e}"
-        ))
-    })?;
-    let resolved = std::fs::canonicalize(path)
-        .map_err(|e| RedDBError::Query(format!("COPY FROM `{path}`: {e}")))?;
-    if !resolved.starts_with(&root) || !resolved.is_file() {
-        return Err(RedDBError::Query(format!(
-            "COPY FROM `{path}` is outside the configured import root"
-        )));
-    }
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| crate::err!(Query, "REDDB_COPY_IMPORT_ROOT `{root}` is not usable: {e}"))?;
+    let resolved =
+        std::fs::canonicalize(path).map_err(|e| crate::err!(Query, "COPY FROM `{path}`: {e}"))?;
+    crate::bail_if!(
+        !resolved.starts_with(&root) || !resolved.is_file(),
+        Query,
+        "COPY FROM `{path}` is outside the configured import root"
+    );
     Ok(())
 }
 

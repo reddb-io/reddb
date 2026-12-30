@@ -48,16 +48,12 @@ fn causal_session_carries_extracts_and_injects_bookmark() {
     rt.exec("CREATE TABLE issue_827_session (id INT, name TEXT)");
 
     let mut writer = rt.causal_session();
-    writer
-        .execute_query("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')")
-        .expect("");
+    writer.exec("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')");
     let token = writer.bookmark_token().expect("");
 
     let mut reader = rt.causal_session();
     reader.inject_bookmark(&token).expect("");
-    let result = reader
-        .execute_query("SELECT name FROM issue_827_session WHERE id = 1")
-        .expect("");
+    let result = reader.exec("SELECT name FROM issue_827_session WHERE id = 1");
 
     assert_eq!(result.result.records.len(), 1);
 }

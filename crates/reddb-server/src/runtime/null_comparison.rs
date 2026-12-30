@@ -22,10 +22,9 @@ pub(super) fn matches_through_null(statement: &QueryExpr) -> bool {
 }
 
 pub(super) fn refusal() -> RedDBError {
-    RedDBError::Query(
+    RedDBError::query(
         "the condition of this write compares with NULL using <> or NOT, which could change \
-         every row; use IS NULL or IS NOT NULL"
-            .to_string(),
+         every row; use IS NULL or IS NOT NULL",
     )
 }
 

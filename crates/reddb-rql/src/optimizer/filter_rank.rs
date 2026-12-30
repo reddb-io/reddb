@@ -426,15 +426,15 @@ mod tests {
 
         let filters = vec![
             FilterExpr::Eq {
-                column: "id".to_string(),
+                column: "id".into(),
                 value: FilterValue::Int(42),
             },
             FilterExpr::Like {
-                column: "name".to_string(),
-                pattern: "%test%".to_string(),
+                column: "name".into(),
+                pattern: "%test%".into(),
             },
             FilterExpr::IsNull {
-                column: "deleted_at".to_string(),
+                column: "deleted_at".into(),
             },
         ];
 
@@ -449,22 +449,22 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
 
         let eq_sel = ranker.estimate_selectivity(&FilterExpr::Eq {
-            column: "x".to_string(),
+            column: "x".into(),
             value: FilterValue::Int(1),
         });
 
         let ne_sel = ranker.estimate_selectivity(&FilterExpr::Ne {
-            column: "x".to_string(),
+            column: "x".into(),
             value: FilterValue::Int(1),
         });
         assert!((eq_sel + ne_sel - 1.0).abs() < 0.0001);
         let and_sel = ranker.estimate_selectivity(&FilterExpr::And(
             Box::new(FilterExpr::Eq {
-                column: "x".to_string(),
+                column: "x".into(),
                 value: FilterValue::Int(1),
             }),
             Box::new(FilterExpr::Eq {
-                column: "y".to_string(),
+                column: "y".into(),
                 value: FilterValue::Int(2),
             }),
         ));
@@ -475,11 +475,9 @@ mod tests {
     #[test]
     fn test_cost_estimation() {
         let ranker = FilterRanker::with_defaults();
-        let null_cost = ranker.estimate_cost(&FilterExpr::IsNull {
-            column: "x".to_string(),
-        });
+        let null_cost = ranker.estimate_cost(&FilterExpr::IsNull { column: "x".into() });
         let string_cost = ranker.estimate_cost(&FilterExpr::Eq {
-            column: "x".to_string(),
+            column: "x".into(),
             value: FilterValue::String("a long string value".to_string()),
         });
         let subquery_cost = ranker.estimate_cost(&FilterExpr::Subquery { id: 1 });
@@ -492,7 +490,7 @@ mod tests {
     fn test_with_statistics() {
         let mut stats = TableStats::new("test".to_string(), 10000);
         stats.add_column(ColumnStats {
-            name: "status".to_string(),
+            name: "status".into(),
             ndv: 5,
             null_fraction: 0.0,
             min_value: None,
@@ -502,7 +500,7 @@ mod tests {
         let ranker = FilterRanker::with_defaults().with_stats(stats);
 
         let sel = ranker.estimate_selectivity(&FilterExpr::Eq {
-            column: "status".to_string(),
+            column: "status".into(),
             value: FilterValue::String("active".to_string()),
         });
         assert!((sel - 0.2).abs() < 0.01);
@@ -514,11 +512,9 @@ mod tests {
 
         let filters = vec![
             FilterExpr::Subquery { id: 1 },
-            FilterExpr::IsNull {
-                column: "x".to_string(),
-            },
+            FilterExpr::IsNull { column: "x".into() },
             FilterExpr::Function {
-                name: "expensive_fn".to_string(),
+                name: "expensive_fn".into(),
                 args: vec![],
             },
         ];
@@ -534,12 +530,12 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
 
         let in_1 = ranker.estimate_selectivity(&FilterExpr::In {
-            column: "x".to_string(),
+            column: "x".into(),
             values: vec![FilterValue::Int(1)],
         });
 
         let in_5 = ranker.estimate_selectivity(&FilterExpr::In {
-            column: "x".to_string(),
+            column: "x".into(),
             values: vec![
                 FilterValue::Int(1),
                 FilterValue::Int(2),
@@ -556,13 +552,13 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
 
         let prefix = ranker.estimate_selectivity(&FilterExpr::Like {
-            column: "x".to_string(),
-            pattern: "test%".to_string(),
+            column: "x".into(),
+            pattern: "test%".into(),
         });
 
         let contains = ranker.estimate_selectivity(&FilterExpr::Like {
-            column: "x".to_string(),
-            pattern: "%test%".to_string(),
+            column: "x".into(),
+            pattern: "%test%".into(),
         });
         assert!(prefix < contains);
     }
@@ -617,7 +613,7 @@ mod tests {
                 value: int(),
             }),
             Box::new(FilterExpr::Eq {
-                column: "y".to_string(),
+                column: "y".into(),
                 value: int(),
             }),
         ));
@@ -625,7 +621,7 @@ mod tests {
         let not_sel = ranker.estimate_selectivity(&FilterExpr::Not(Box::new(FilterExpr::True)));
         assert!(not_sel <= ranker.config().min_selectivity + 0.0001);
         let fn_sel = ranker.estimate_selectivity(&FilterExpr::Function {
-            name: "f".to_string(),
+            name: "f".into(),
             args: vec![],
         });
         let sub_sel = ranker.estimate_selectivity(&FilterExpr::Subquery { id: 9 });
@@ -676,7 +672,7 @@ mod tests {
         assert!(
             ranker.estimate_cost(&FilterExpr::Like {
                 column: col(),
-                pattern: "abc%".to_string(),
+                pattern: "abc%".into(),
             }) >= ranker.config().cost_model.pattern_match
         );
         assert_eq!(
@@ -698,7 +694,7 @@ mod tests {
         })));
         assert_eq!(not_cost, ranker.config().cost_model.null_check);
         let fn_cost = ranker.estimate_cost(&FilterExpr::Function {
-            name: "f".to_string(),
+            name: "f".into(),
             args: vec![FilterExpr::IsNull { column: col() }],
         });
         assert!(fn_cost > ranker.config().cost_model.function_call);
@@ -710,7 +706,7 @@ mod tests {
     fn test_range_selectivity_with_statistics() {
         let mut stats = TableStats::new("t".to_string(), 1000);
         stats.add_column(ColumnStats {
-            name: "age".to_string(),
+            name: "age".into(),
             ndv: 100,
             null_fraction: 0.2,
             min_value: Some(0.0),
@@ -718,17 +714,17 @@ mod tests {
         });
         let ranker = FilterRanker::with_defaults().with_stats(stats);
         let sel = ranker.estimate_selectivity(&FilterExpr::Between {
-            column: "age".to_string(),
+            column: "age".into(),
             lower: FilterValue::Int(0),
             upper: FilterValue::Int(50),
         });
         assert!((sel - 0.5).abs() < 0.05);
         let null_sel = ranker.estimate_selectivity(&FilterExpr::IsNull {
-            column: "age".to_string(),
+            column: "age".into(),
         });
         assert!((null_sel - 0.2).abs() < 0.0001);
         let not_null_sel = ranker.estimate_selectivity(&FilterExpr::IsNotNull {
-            column: "age".to_string(),
+            column: "age".into(),
         });
         assert!((not_null_sel - 0.8).abs() < 0.0001);
     }

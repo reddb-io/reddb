@@ -271,7 +271,7 @@ impl DeletePublication {
                 }
                 self.manager
                     .update(entity.clone())
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 self.published += 1;
                 postimages.push(entity);
             }
@@ -307,7 +307,7 @@ impl DeletePublication {
             }
             self.manager
                 .update(entity.clone())
-                .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.published += 1;
             #[cfg(test)]
             self.runtime.index_store_ref().mutation_test_hook(
@@ -366,13 +366,10 @@ impl DeletePublication {
                         self.stamp,
                     )
                 })?;
-            if current.xmin != original.xmin || current.logical_id() != original.logical_id() {
-                return Err(RedDBRuntime::conflict_error(
-                    &self.collection,
-                    original.logical_id(),
-                    current.xmin,
-                ));
-            }
+            crate::bail_if!(
+                current.xmin != original.xmin || current.logical_id() != original.logical_id(),
+                RedDBRuntime::conflict_error(&self.collection, original.logical_id(), current.xmin,)
+            );
             let original_xmax = self
                 .branch_epoch
                 .map_or(original.xmax, |epoch| original.branch_xmax(epoch));
@@ -380,13 +377,10 @@ impl DeletePublication {
                 .branch_epoch
                 .map_or(current.xmax, |epoch| current.branch_xmax(epoch));
             for xid in [original_xmax, current_xmax] {
-                if xid != 0 && xid != self.stamp && !snapshots.is_aborted(xid) {
-                    return Err(RedDBRuntime::conflict_error(
-                        &self.collection,
-                        original.logical_id(),
-                        xid,
-                    ));
-                }
+                crate::bail_if!(
+                    xid != 0 && xid != self.stamp && !snapshots.is_aborted(xid),
+                    RedDBRuntime::conflict_error(&self.collection, original.logical_id(), xid,)
+                );
             }
             if current_xmax != self.stamp {
                 if let Some(epoch) = self.branch_epoch {
@@ -394,9 +388,7 @@ impl DeletePublication {
                 } else {
                     current.set_xmax(self.stamp);
                 }
-                self.manager
-                    .update(current)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                self.manager.update(current).map_err(RedDBError::internal)?;
             }
         }
         Ok(())
@@ -467,9 +459,7 @@ impl DeletePublication {
                 let mut restored = original.clone();
                 restored.set_xmax(self.runtime.mark_before(original.xmax));
                 if let Err(error) = self.manager.update(restored) {
-                    failure.get_or_insert(RedDBError::Internal(format!(
-                        "delete rollback failed: {error}"
-                    )));
+                    failure.get_or_insert(crate::err!(Internal, "delete rollback failed: {error}"));
                 }
             }
         }

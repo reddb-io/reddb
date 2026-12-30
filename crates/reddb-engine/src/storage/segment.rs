@@ -1117,9 +1117,7 @@ impl GrowingSegment {
     where
         I: IntoIterator<Item = (&'a UnifiedEntity, &'a [String], Option<&'a Metadata>)>,
     {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
         let items: Vec<(&UnifiedEntity, &[String], Option<&Metadata>)> =
             items.into_iter().collect();
@@ -1128,9 +1126,10 @@ impl GrowingSegment {
         }
 
         for (entity, _, _) in &items {
-            if !self.has_live_entity(entity.id) {
-                return Err(SegmentError::NotFound(entity.id));
-            }
+            crate::bail_if!(
+                !self.has_live_entity(entity.id),
+                SegmentError::NotFound(entity.id)
+            );
         }
 
         for (entity, modified_columns, metadata) in items {
@@ -1321,9 +1320,7 @@ impl GrowingSegment {
     }
 
     pub fn delete_batch(&mut self, ids: &[EntityId]) -> Result<Vec<EntityId>, SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         Ok(self.force_delete_batch(ids))
     }
 
@@ -1535,12 +1532,11 @@ impl GrowingSegment {
         &mut self,
         entity: UnifiedEntity,
     ) -> Result<EntityId, SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
-        if self.entities.contains_key(&entity.id) {
-            return Err(SegmentError::AlreadyExists(entity.id));
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
+        crate::bail_if!(
+            self.entities.contains_key(&entity.id),
+            SegmentError::AlreadyExists(entity.id)
+        );
         let id = entity.id;
         self.adopt_entity(entity, None);
         self.last_write_at = current_unix_secs();
@@ -2647,9 +2643,7 @@ impl GrowingSegment {
         entities: Vec<UnifiedEntity>,
         preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
         let previous_len = self.live_entity_count();
         let has_deleted = !self.deleted.is_empty();
@@ -3216,9 +3210,10 @@ impl GrowingSegment {
         modified_columns: &[String],
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
-        if !self.has_live_entity(entity.id) {
-            return Err(SegmentError::NotFound(entity.id));
-        }
+        crate::bail_if!(
+            !self.has_live_entity(entity.id),
+            SegmentError::NotFound(entity.id)
+        );
         self.drop_sealed_zones_of_new_values(entity);
         self.apply_hot_update_with_metadata(entity, modified_columns, metadata)?;
         self.last_write_at = current_unix_secs();
@@ -3334,19 +3329,16 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn insert(&mut self, mut entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
         let id = entity.id;
         let was_deleted = self.deleted.contains_key(&id);
-        if !was_deleted && self.entities.contains_key(&id) {
-            return Err(SegmentError::AlreadyExists(id));
-        }
+        crate::bail_if!(
+            !was_deleted && self.entities.contains_key(&id),
+            SegmentError::AlreadyExists(id)
+        );
         if let Some(idx) = self.flat_index(id) {
-            if !was_deleted {
-                return Err(SegmentError::AlreadyExists(id));
-            }
+            crate::bail_if!(!was_deleted, SegmentError::AlreadyExists(id));
             self.deleted.remove(&id);
             self.invalidate_unique_key_lookup();
             self.mark_checkpoint_entity_dirty(id);
@@ -3422,9 +3414,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn update(&mut self, entity: UnifiedEntity) -> Result<(), SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
         self.apply_update_with_metadata(&entity, None)?;
         self.last_write_at = current_unix_secs();
@@ -3437,9 +3427,7 @@ impl UnifiedSegment for GrowingSegment {
         entity: UnifiedEntity,
         modified_columns: &[String],
     ) -> Result<(), SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
         self.apply_hot_update_with_metadata(&entity, modified_columns, None)?;
         self.last_write_at = current_unix_secs();
@@ -3447,9 +3435,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn delete(&mut self, id: EntityId) -> Result<bool, SegmentError> {
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         if let Some(idx) = self.flat_index(id) {
             self.tombstone_flat_entity(idx, id);
             return Ok(true);
@@ -3467,13 +3453,9 @@ impl UnifiedSegment for GrowingSegment {
 
     fn set_metadata(&mut self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.mark_checkpoint_entity_dirty(id);
-        if !self.state.is_writable() {
-            return Err(SegmentError::NotWritable);
-        }
+        crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
 
-        if !self.has_live_entity(id) {
-            return Err(SegmentError::NotFound(id));
-        }
+        crate::bail_if!(!self.has_live_entity(id), SegmentError::NotFound(id));
 
         self.metadata.set_all(id, &metadata);
         self.publish_count();
@@ -3481,9 +3463,10 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn seal(&mut self) -> Result<(), SegmentError> {
-        if self.state != SegmentState::Growing {
-            return Err(SegmentError::InvalidState(self.state));
-        }
+        crate::bail_if!(
+            self.state != SegmentState::Growing,
+            SegmentError::InvalidState(self.state)
+        );
 
         self.state = SegmentState::Sealing;
         self.rebuild_sealed_col_zones();

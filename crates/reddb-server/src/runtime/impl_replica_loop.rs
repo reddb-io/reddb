@@ -1657,7 +1657,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let writer = ReplicaHealthWriter::start(runtime.clone());
         {
             let _write = writer.write_lock.lock();
@@ -2554,15 +2554,15 @@ mod tests {
             );
         }
         assert_eq!(
-            replica.exec("KV GET bench.hits").result.records[0].get("value"),
+            replica.rows("KV GET bench.hits")[0].get("value"),
             Some(&Value::Integer(40))
         );
         assert_eq!(
-            replica.exec("KV GET bench.cas_key").result.records[0].get("value"),
+            replica.rows("KV GET bench.cas_key")[0].get("value"),
             Some(&Value::text("v10"))
         );
         assert_eq!(
-            replica.exec("KV GET bench.strict_key").result.records[0].get("value"),
+            replica.rows("KV GET bench.strict_key")[0].get("value"),
             Some(&Value::text("s-20"))
         );
         let p_list = primary.exec("KV LIST bench");
@@ -2574,10 +2574,10 @@ mod tests {
             .expect("");
         assert_eq!(promoted.term, 2);
         assert_eq!(
-            replica.exec("KV GET bench.hits").result.records[0].get("value"),
+            replica.rows("KV GET bench.hits")[0].get("value"),
             Some(&Value::Integer(40))
         );
-        assert_eq!(replica.exec("KV LIST bench").result.records.len(), 23);
+        assert_eq!(replica.rows("KV LIST bench").len(), 23);
 
         task.abort();
     }
@@ -2808,7 +2808,7 @@ mod tests {
 
     #[test]
     fn replication_health_persists_catchup_mode_for_operator_state() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.persist_replication_health_with_catchup_mode(
             "reclone_required",
             "no usable basebackup is available",
@@ -2833,7 +2833,7 @@ mod tests {
 
     #[test]
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
         runtime
             .inner
@@ -2851,7 +2851,7 @@ mod tests {
 
     #[test]
     fn reconnecting_replica_retains_the_last_observed_primary_frontier() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.persist_replication_health("healthy", "", Some(42), Some(7));
 
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
@@ -2896,7 +2896,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2918,7 +2918,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2941,7 +2941,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2969,7 +2969,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2994,7 +2994,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({

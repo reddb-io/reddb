@@ -203,12 +203,13 @@ pub struct EmbeddedRdbOpen {
 
 impl EmbeddedRdbOpen {
     pub fn check_wal(&self) -> RdbFileResult<()> {
-        if self.wal_damaged_at.is_some() {
-            return Err(RdbFileError::ZoneUnrecoverable {
+        crate::bail_if!(
+            self.wal_damaged_at.is_some(),
+            RdbFileError::ZoneUnrecoverable {
                 zone: "wal",
                 path: self.path.clone(),
-            });
-        }
+            }
+        );
         Ok(())
     }
 }
@@ -256,12 +257,13 @@ impl EmbeddedRdbArtifact {
         .collect();
         superblocks.sort_by_key(|superblock| std::cmp::Reverse(superblock.generation));
 
-        if superblocks.is_empty() {
-            return Err(RdbFileError::ZoneUnrecoverable {
+        crate::bail_if!(
+            superblocks.is_empty(),
+            RdbFileError::ZoneUnrecoverable {
                 zone: "superblock",
                 path: path.to_path_buf(),
-            });
-        }
+            }
+        );
 
         for selected_superblock in superblocks {
             let mut manifest = read_manifest(file, selected_superblock).map_err(|_| {
@@ -284,15 +286,15 @@ impl EmbeddedRdbArtifact {
                             wal_damaged_at: None,
                         };
                         sync_open_with_v3_wal(file, &mut probe)?;
-                        if probe.manifest.wal_live_bytes > 0
-                            || probe.ignored_wal_tail.is_some()
-                            || probe.wal_damaged_at.is_some()
-                        {
-                            return Err(RdbFileError::ZoneUnrecoverable {
+                        crate::bail_if!(
+                            probe.manifest.wal_live_bytes > 0
+                                || probe.ignored_wal_tail.is_some()
+                                || probe.wal_damaged_at.is_some(),
+                            RdbFileError::ZoneUnrecoverable {
                                 zone: "snapshot",
                                 path: path.to_path_buf(),
-                            });
-                        }
+                            }
+                        );
                         continue;
                     }
                 }
@@ -359,34 +361,36 @@ fn read_manifest(
     file: &mut impl VfsFile,
     superblock: EmbeddedRdbSuperblock,
 ) -> RdbFileResult<EmbeddedRdbManifest> {
-    if superblock.manifest_len < CHECKSUM_LEN as u64
-        || superblock.manifest_len > MANIFEST_REGION_BYTES
-    {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        superblock.manifest_len < CHECKSUM_LEN as u64
+            || superblock.manifest_len > MANIFEST_REGION_BYTES,
+        RdbFileError::InvalidOperation(format!(
             "invalid embedded manifest length {}",
             superblock.manifest_len
-        )));
-    }
-    if !matches!(
-        superblock.manifest_offset,
-        EMBEDDED_RDB_MANIFEST_0_OFFSET | EMBEDDED_RDB_MANIFEST_1_OFFSET
-    ) {
-        return Err(RdbFileError::InvalidOperation(format!(
+        ))
+    );
+    crate::bail_if!(
+        !matches!(
+            superblock.manifest_offset,
+            EMBEDDED_RDB_MANIFEST_0_OFFSET | EMBEDDED_RDB_MANIFEST_1_OFFSET
+        ),
+        RdbFileError::InvalidOperation(format!(
             "superblock names a manifest offset outside the zone: {}",
             superblock.manifest_offset
-        )));
-    }
+        ))
+    );
 
     let mut bytes = vec![0u8; superblock.manifest_len as usize];
     file.seek(SeekFrom::Start(superblock.manifest_offset))?;
     file.read_exact(&mut bytes)?;
     let checksum = trailer_checksum(&bytes);
-    if checksum != superblock.manifest_checksum {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        checksum != superblock.manifest_checksum,
+        RdbFileError::InvalidOperation(format!(
             "embedded manifest checksum mismatch: stored {:#010x}, computed {:#010x}",
             superblock.manifest_checksum, checksum
-        )));
-    }
+        ))
+    );
     decode_manifest(&bytes)
 }
 
@@ -505,17 +509,17 @@ fn wal_region_start_checked(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<u64>
         .checked_add(open.manifest.wal_region_bytes)
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded wal end overflow".into()))?;
     let append_boundary = open.manifest.wal_recovery_boundary;
-    if append_boundary < wal_start || append_boundary > wal_end {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "invalid embedded wal boundary {append_boundary}"
-        )));
-    }
-    if open.manifest.wal_live_bytes > open.manifest.wal_region_bytes {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        append_boundary < wal_start || append_boundary > wal_end,
+        RdbFileError::InvalidOperation(format!("invalid embedded wal boundary {append_boundary}"))
+    );
+    crate::bail_if!(
+        open.manifest.wal_live_bytes > open.manifest.wal_region_bytes,
+        RdbFileError::InvalidOperation(format!(
             "invalid embedded wal live bytes {}",
             open.manifest.wal_live_bytes
-        )));
-    }
+        ))
+    );
     if open.manifest.wal_region_bytes == 0 {
         return Ok(None);
     }
@@ -814,21 +818,21 @@ fn wal_append_relative(open: &EmbeddedRdbOpen) -> RdbFileResult<u64> {
 fn wal_live_start_relative(open: &EmbeddedRdbOpen) -> RdbFileResult<u64> {
     let append = wal_append_relative(open)?;
     let region = open.manifest.wal_region_bytes;
-    if region == 0 {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded wal region is empty".into(),
-        ));
-    }
+    crate::bail_if!(
+        region == 0,
+        RdbFileError::InvalidOperation("embedded wal region is empty".into(),)
+    );
     Ok((append + region - (open.manifest.wal_live_bytes % region)) % region)
 }
 
 fn wal_boundary_after_live_bytes(open: &EmbeddedRdbOpen, live_bytes: u64) -> RdbFileResult<u64> {
-    if live_bytes > open.manifest.wal_region_bytes {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        live_bytes > open.manifest.wal_region_bytes,
+        RdbFileError::InvalidOperation(format!(
             "embedded wal live bytes {live_bytes} exceed region size {}",
             open.manifest.wal_region_bytes
-        )));
-    }
+        ))
+    );
     let start = if open.manifest.wal_live_bytes == 0 {
         wal_append_relative(open)?
     } else {
@@ -1085,38 +1089,35 @@ fn encode_superblock(superblock: EmbeddedRdbSuperblock) -> RdbFileResult<Vec<u8>
 }
 
 fn decode_superblock(copy_index: u8, bytes: &[u8]) -> RdbFileResult<EmbeddedRdbSuperblock> {
-    if bytes.len() != EMBEDDED_RDB_SUPERBLOCK_SIZE as usize {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid embedded superblock size".into(),
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() != EMBEDDED_RDB_SUPERBLOCK_SIZE as usize,
+        RdbFileError::InvalidOperation("invalid embedded superblock size".into(),)
+    );
     let checksum_offset = bytes.len() - CHECKSUM_LEN;
     let stored_checksum = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed_checksum = crc32(&bytes[..checksum_offset]);
-    if stored_checksum != computed_checksum {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded superblock checksum mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        stored_checksum != computed_checksum,
+        RdbFileError::InvalidOperation("embedded superblock checksum mismatch".into(),)
+    );
 
     let mut cursor = 0usize;
-    if take_bytes(bytes, &mut cursor, SUPERBLOCK_MAGIC.len())? != SUPERBLOCK_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid embedded superblock magic".into(),
-        ));
-    }
+    crate::bail_if!(
+        take_bytes(bytes, &mut cursor, SUPERBLOCK_MAGIC.len())? != SUPERBLOCK_MAGIC,
+        RdbFileError::InvalidOperation("invalid embedded superblock magic".into(),)
+    );
     let version = take_u32(bytes, &mut cursor)?;
-    if version != SUPERBLOCK_VERSION && version != LEGACY_SUPERBLOCK_VERSION {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        version != SUPERBLOCK_VERSION && version != LEGACY_SUPERBLOCK_VERSION,
+        RdbFileError::InvalidOperation(format!(
             "unsupported embedded superblock version {version}"
-        )));
-    }
+        ))
+    );
     let stored_copy_index = take_u8(bytes, &mut cursor)?;
-    if stored_copy_index != copy_index {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded superblock copy index mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        stored_copy_index != copy_index,
+        RdbFileError::InvalidOperation("embedded superblock copy index mismatch".into(),)
+    );
 
     let generation = take_u64(bytes, &mut cursor)?;
     let format_version = take_u32(bytes, &mut cursor)?;
@@ -1177,24 +1178,21 @@ fn decode_manifest(bytes: &[u8]) -> RdbFileResult<EmbeddedRdbManifest> {
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded manifest too short".into()))?;
     let stored_checksum = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed_checksum = crc32(&bytes[..checksum_offset]);
-    if stored_checksum != computed_checksum {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded manifest checksum mismatch".into(),
-        ));
-    }
+    crate::bail_if!(
+        stored_checksum != computed_checksum,
+        RdbFileError::InvalidOperation("embedded manifest checksum mismatch".into(),)
+    );
 
     let mut cursor = 0usize;
-    if take_bytes(bytes, &mut cursor, MANIFEST_MAGIC.len())? != MANIFEST_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid embedded manifest magic".into(),
-        ));
-    }
+    crate::bail_if!(
+        take_bytes(bytes, &mut cursor, MANIFEST_MAGIC.len())? != MANIFEST_MAGIC,
+        RdbFileError::InvalidOperation("invalid embedded manifest magic".into(),)
+    );
     let version = take_u32(bytes, &mut cursor)?;
-    if version != MANIFEST_VERSION && version != LEGACY_MANIFEST_VERSION {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "unsupported embedded manifest version {version}"
-        )));
-    }
+    crate::bail_if!(
+        version != MANIFEST_VERSION && version != LEGACY_MANIFEST_VERSION,
+        RdbFileError::InvalidOperation(format!("unsupported embedded manifest version {version}"))
+    );
     let wal_region_offset = take_u64(bytes, &mut cursor)?;
     let wal_region_bytes = take_u64(bytes, &mut cursor)?;
     let wal_recovery_boundary = take_u64(bytes, &mut cursor)?;
@@ -1289,11 +1287,10 @@ fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> RdbFileRes
     let end = cursor.checked_add(len).ok_or_else(|| {
         RdbFileError::InvalidOperation("embedded artifact cursor overflow".into())
     })?;
-    if end > bytes.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded artifact truncated".into(),
-        ));
-    }
+    crate::bail_if!(
+        end > bytes.len(),
+        RdbFileError::InvalidOperation("embedded artifact truncated".into(),)
+    );
     let value = &bytes[*cursor..end];
     *cursor = end;
     Ok(value)
@@ -1654,32 +1651,32 @@ fn append_file(
     snapshot_validated: bool,
     skip_readback: bool,
 ) -> RdbFileResult<PublishedAppend> {
-    if wal_scan.valid_bytes != open.manifest.wal_live_bytes || wal_scan.corrupt_tail_detected {
-        return Err(RdbFileError::ZoneUnrecoverable {
+    crate::bail_if!(
+        wal_scan.valid_bytes != open.manifest.wal_live_bytes || wal_scan.corrupt_tail_detected,
+        RdbFileError::ZoneUnrecoverable {
             zone: "wal",
             path: path.to_path_buf(),
-        });
-    }
+        }
+    );
     let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)?;
     let free_bytes = open
         .manifest
         .wal_region_bytes
         .checked_sub(wal_scan.valid_bytes)
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded wal live bytes overflow".into()))?;
-    if encoded_len > free_bytes {
-        return Err(RdbFileError::InvalidOperation(
-            "embedded wal region full".into(),
-        ));
-    }
-    if !skip_readback
-        && !snapshot_validated
-        && read_valid_snapshot_reference(file, &open.manifest)?.is_none()
-    {
-        return Err(RdbFileError::ZoneUnrecoverable {
+    crate::bail_if!(
+        encoded_len > free_bytes,
+        RdbFileError::InvalidOperation("embedded wal region full".into(),)
+    );
+    crate::bail_if!(
+        !skip_readback
+            && !snapshot_validated
+            && read_valid_snapshot_reference(file, &open.manifest)?.is_none(),
+        RdbFileError::ZoneUnrecoverable {
             zone: "snapshot",
             path: path.to_path_buf(),
-        });
-    }
+        }
+    );
     let base_generation = open.selected_superblock.generation;
     let mut sequence = wal_scan.next_sequence;
     let mut previous_frame_crc = wal_scan.previous_frame_crc;
@@ -1746,17 +1743,17 @@ fn read_snapshot_file(
     file.seek(SeekFrom::Start(open.manifest.snapshot_offset))?;
     file.read_exact(&mut bytes)?;
     let checksum = crc32(&bytes);
-    if checksum != open.manifest.snapshot_checksum {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        checksum != open.manifest.snapshot_checksum,
+        RdbFileError::InvalidOperation(format!(
             "embedded snapshot checksum mismatch: stored {:#010x}, computed {:#010x}",
             open.manifest.snapshot_checksum, checksum
-        )));
-    }
-    if bytes.len() >= SNAPSHOT_MAGIC.len() && &bytes[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid embedded snapshot magic".into(),
-        ));
-    }
+        ))
+    );
+    crate::bail_if!(
+        bytes.len() >= SNAPSHOT_MAGIC.len() && &bytes[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC,
+        RdbFileError::InvalidOperation("invalid embedded snapshot magic".into(),)
+    );
     Ok(Some(bytes))
 }
 

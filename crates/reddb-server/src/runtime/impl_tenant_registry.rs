@@ -107,9 +107,7 @@ impl RedDBRuntime {
                     }
                 }
             }
-            return Err(RedDBError::Internal(format!(
-                "invalid row security marker: {key}"
-            )));
+            crate::bail!(Internal, "invalid row security marker: {key}");
         }
         let tables = self.inner.rls_requires_policy.read().clone();
         for table in tables {
@@ -146,16 +144,18 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let (parsed, _) =
             reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
-                RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "failed to re-parse materialized-view source for {}: {err}",
                     descriptor.name
-                ))
+                )
             })?;
         let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "materialized-view source for {} did not re-parse as CREATE VIEW",
                 descriptor.name
-            )));
+            );
         };
         let view_name = create.name.clone();
         self.inner
@@ -178,9 +178,7 @@ impl RedDBRuntime {
         self.note_altered_view(&view_name);
         self.ensure_materialized_view_backing(&view_name)
             .map_err(|err| {
-                RedDBError::Query(format!(
-                    "failed to rehydrate backing collection for materialized view {view_name}: {err}"
-                ))
+                crate::err!(Query, "failed to rehydrate backing collection for materialized view {view_name}: {err}")
             })
     }
 
@@ -229,7 +227,7 @@ impl RedDBRuntime {
             span: Span::synthetic(),
         };
         let rhs = Expr::FunctionCall {
-            name: "CURRENT_TENANT".to_string(),
+            name: "CURRENT_TENANT".into(),
             args: Vec::new(),
             span: Span::synthetic(),
         };
@@ -241,7 +239,7 @@ impl RedDBRuntime {
 
         let policy = CreatePolicyQuery {
             source_sql: None,
-            name: "__tenant_iso".to_string(),
+            name: "__tenant_iso".into(),
             table: table.to_string(),
             action: None,
             role: None,

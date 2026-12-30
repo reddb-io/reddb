@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn binary_encoding_preserves_projected_schema_overflow_and_heterogeneous_rows() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let schema = Arc::new(vec![Arc::from("a"), Arc::from("b"), Arc::from("a")]);
         let first = UnifiedRecord::from_columnar(
             schema.clone(),
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn binary_metadata_admission_counts_schema_names_not_available_values() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let schema = Arc::new(vec![Arc::from("a"), Arc::from("b")]);
         for count in [0, 1, 2, 3] {
             let mut result = fixture();

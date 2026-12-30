@@ -195,8 +195,7 @@ impl Cluster {
         for (coord, rt) in cluster.coords.iter().zip(&cluster.runtimes) {
             coord.apply_catalog_event(event.clone());
             let _local = LocalExecGuard::enter();
-            rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
-                .unwrap();
+            rt.exec(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"));
         }
 
         let _ = cluster.sups[0].run_election_round().await;
@@ -218,10 +217,7 @@ impl Cluster {
     fn ids(&self, node: usize) -> BTreeSet<i64> {
         let _local = LocalExecGuard::enter();
         self.runtimes[node]
-            .execute_query(&format!("SELECT id FROM {TABLE}"))
-            .unwrap()
-            .result
-            .records
+            .rows(&format!("SELECT id FROM {TABLE}"))
             .iter()
             .map(|record| match record.get("id") {
                 Some(Value::Integer(id)) => *id,
@@ -297,7 +293,7 @@ fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
     let sql = format!("INSERT INTO {TABLE} (id) VALUES ({id})");
     coord
         .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
-        .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
+        .map(|result| assert!(result.is_some()))
 }
 
 #[derive(Clone, Copy)]
@@ -340,7 +336,7 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
             cluster.insert(id).await.unwrap();
             confirmed.insert(id);
         }
-        assert!(cluster.settle().await, "the first rows did not arrive");
+        assert!(cluster.settle().await);
         for _ in 0..2 {
             cluster.sups[0].broadcast_heartbeat_once().await;
         }

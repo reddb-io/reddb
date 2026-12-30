@@ -13,11 +13,10 @@ struct PointReadsOnly {
 impl CollectionRead for PointReadsOnly {
     fn get_record(&self, id: EntityId, _: usize) -> Result<Option<EncodedRecord>, StoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        if self.fail.load(Ordering::Relaxed) {
-            return Err(StoreError::Serialization(
-                "injected point-read failure".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.fail.load(Ordering::Relaxed),
+            StoreError::Serialization("injected point-read failure".into(),)
+        );
         Ok(self.rows.get(&id).map(|bytes| EncodedRecord {
             id,
             bytes: bytes.clone(),
@@ -74,7 +73,7 @@ fn open(options: &RedDBOptions) -> RedDBRuntime {
 
 #[test]
 fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
-    let runtime = RedDBRuntime::in_memory().expect("");
+    let runtime = RedDBRuntime::mem();
     let store = runtime.db().store();
     for id in 1..=200 {
         crate::runtime::impl_queue::record_queue_dedup(

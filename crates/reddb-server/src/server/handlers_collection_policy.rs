@@ -148,8 +148,7 @@ mod b155_tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let server =
-            RedDBServer::new(RedDBRuntime::in_memory().expect("")).with_auth(Arc::clone(&auth));
+        let server = RedDBServer::new(RedDBRuntime::mem()).with_auth(Arc::clone(&auth));
         for kind in ["table", "collection"] {
             let policy = format!(
                 r#"{{"id":"{kind}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}},{{"effect":"deny","actions":["select"],"resources":["{kind}:b155_kv"]}}]}}"#
@@ -179,7 +178,7 @@ mod b155_tests {
             ..AuthConfig::default()
         }));
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.set_auth_store(Arc::clone(&auth));
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
         for (user, more) in [

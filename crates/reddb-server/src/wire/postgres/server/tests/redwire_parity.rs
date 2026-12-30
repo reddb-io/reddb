@@ -49,10 +49,8 @@ async fn pg_execute(
 
 #[tokio::test]
 async fn writes_cross_both_protocols_and_mixed_result_formats_preserve_each_field() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
-    runtime.execute_query(
-        "CREATE TABLE cross_wire (id INTEGER PRIMARY KEY, title TEXT, active BOOLEAN, score INTEGER)",
-    ).unwrap();
+    let runtime = Arc::new(RedDBRuntime::mem());
+    runtime.exec("CREATE TABLE cross_wire (id INTEGER PRIMARY KEY, title TEXT, active BOOLEAN, score INTEGER)",);
     let (server, mut pg) = tokio::io::duplex(64 * 1024);
     let pg_task = tokio::spawn(handle_connection(
         server,

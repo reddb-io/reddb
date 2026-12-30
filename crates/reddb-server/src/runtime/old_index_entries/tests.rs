@@ -659,7 +659,7 @@ fn an_index_of_a_time_series_changes_no_answer() {
         let mut store = Store::new();
         store.options = store.options.with_bounded_disk_residency(false);
         let open = |store: &Store| match place {
-            "memory" => RedDBRuntime::in_memory().expect(""),
+            "memory" => RedDBRuntime::mem(),
             "a file" => store.open(),
             _ => RedDBRuntime::with_options(store.options.clone()).expect(""),
         };

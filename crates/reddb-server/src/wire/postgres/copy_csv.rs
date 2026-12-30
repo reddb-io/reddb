@@ -1548,7 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = std::sync::Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
@@ -1692,7 +1692,7 @@ mod tests {
 
     #[tokio::test]
     async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
+        let rt = std::sync::Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
         rt.exec(
             "INSERT INTO items (id, status, note) VALUES \

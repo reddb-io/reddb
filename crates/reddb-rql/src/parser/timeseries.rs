@@ -26,13 +26,10 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CHUNK_SIZE")? || self.consume_ident_ci("CHUNKSIZE")? {
                 chunk_size = Some(self.parse_integer()? as usize);
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("COLUMNAR")?,
+                    ParseError::expected(vec!["COLUMNAR"], self.peek(), self.position(),)
+                );
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -66,19 +63,21 @@ impl<'a> Parser<'a> {
         session_key: &mut Option<String>,
         session_gap_ms: &mut Option<u64>,
     ) -> Result<(), ParseError> {
-        if !self.consume_ident_ci("SESSION_KEY")? {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.consume_ident_ci("SESSION_KEY")?,
+            ParseError::new(
                 "expected SESSION_KEY after WITH on CREATE TIMESERIES".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let key = self.expect_ident()?;
-        if !self.consume_ident_ci("SESSION_GAP")? {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.consume_ident_ci("SESSION_GAP")?,
+            ParseError::new(
                 "WITH SESSION_KEY requires a paired SESSION_GAP <duration>".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let value = self.parse_float()?;
         let unit = self.parse_duration_unit()?;
         *session_key = Some(key);
@@ -201,13 +200,10 @@ impl<'a> Parser<'a> {
             path = format!("{path}.{next}");
         }
 
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(ParseError::expected(
-                vec!["SET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")?,
+            ParseError::expected(vec!["SET"], self.peek(), self.position(),)
+        );
 
         let mut set_role = None;
         let mut attempted_kind = None;
@@ -247,13 +243,10 @@ impl<'a> Parser<'a> {
             path = format!("{path}.{next}");
         }
 
-        if !self.consume(&Token::On)? {
-            return Err(ParseError::expected(
-                vec!["ON"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::On)?,
+            ParseError::expected(vec!["ON"], self.peek(), self.position(),)
+        );
 
         let mut metric_path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
@@ -318,13 +311,10 @@ impl<'a> Parser<'a> {
                 space_column = Some(self.expect_column_ident()?);
                 self.expect(Token::RParen)?;
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("COLUMNAR")?,
+                    ParseError::expected(vec!["COLUMNAR"], self.peek(), self.position(),)
+                );
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));

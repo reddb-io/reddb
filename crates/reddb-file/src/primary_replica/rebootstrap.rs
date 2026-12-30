@@ -69,11 +69,10 @@ pub fn read_rebootstrap_ready_marker(
     let marker_path = crate::layout::rebootstrap_ready_marker_path(data_path);
     let ready = decode_rebootstrap_ready_marker_json(&fs::read(marker_path)?)?;
     let expected_pending = crate::layout::rebootstrap_pending_path(data_path);
-    if ready.pending_path != expected_pending {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid rebootstrap pending_path".into(),
-        ));
-    }
+    crate::bail_if!(
+        ready.pending_path != expected_pending,
+        RdbFileError::InvalidOperation("invalid rebootstrap pending_path".into(),)
+    );
     Ok(ready)
 }
 
@@ -145,11 +144,10 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
 pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let data_path = data_path.as_ref();
     let previous_path = crate::layout::rebootstrap_previous_path(data_path);
-    if !previous_path.exists() {
-        return Err(RdbFileError::InvalidOperation(
-            "there is no previous database to put back".into(),
-        ));
-    }
+    crate::bail_if!(
+        !previous_path.exists(),
+        RdbFileError::InvalidOperation("there is no previous database to put back".into(),)
+    );
     for log in unified_wal_lanes(data_path) {
         remove_file_if_exists(&log)?;
     }

@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn health_json_reports_transport_listeners() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let mut options = ServerOptions::default();
         options.transport_readiness = TransportReadiness {
             active: vec![TransportListenerState {
@@ -1020,7 +1020,7 @@ mod b84_server_tests {
 
     #[test]
     fn b84_server_builder_clamps_policy_on_shrink_and_preserves_dedupe() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let server = RedDBServer::with_options(rt, ServerOptions::default())
             .with_http_limiter_cap(16)
             .with_http_execution_workers(6);

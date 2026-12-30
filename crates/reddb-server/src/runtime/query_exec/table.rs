@@ -4854,7 +4854,7 @@ fn try_execute_indexed_document_projection(
                 let entity_ids = idx_store
                     .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
                     .map_err(|err| {
-                        RedDBError::Internal(format!("unique hash index lookup failed: {err}"))
+                        crate::err!(Internal, "unique hash index lookup failed: {err}")
                     })?;
                 if entity_ids.is_empty()
                     && super::helpers::hash_column_literal_matches_declared_type(
@@ -4942,7 +4942,7 @@ fn try_execute_indexed_document_projection(
             let generation = idx_store.indexed_mutation_generation_for(&query.table);
             let entity_ids = idx_store
                 .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
-                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+                .map_err(|err| crate::err!(Internal, "hash index lookup failed: {err}"))?;
             if entity_ids.is_empty()
                 && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
                 && !idx_store.indexed_mutation_active_for(&query.table)
@@ -4980,9 +4980,7 @@ fn try_execute_indexed_document_projection(
                             .expect("invariant: validated IN hash keys")
                     }),
                 )
-                .map_err(|err| {
-                    RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
-                })?;
+                .map_err(|err| crate::err!(Internal, "hash IN index lookup failed: {err}"))?;
             let entity_ids_opt = match resident_ids {
                 Some(ids) => Some(ids),
                 None if values.len() <= keys_max => Some(super::helpers::hash_in_lookup_by_key(
@@ -5267,9 +5265,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     .ok_or_else(|| RedDBError::NotFound(context.query.table.clone()))?;
 
                 let filter = effective_filter.as_ref().ok_or_else(|| {
-                    RedDBError::Internal(
-                        "canonical filtered scan selected without a WHERE clause".into(),
-                    )
+                    RedDBError::internal("canonical filtered scan selected without a WHERE clause")
                 })?;
                 let table_name = context.table_name;
                 let table_alias = context.table_alias;
@@ -6020,7 +6016,7 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("")
+        RedDBRuntime::mem()
     }
 
     #[test]
@@ -6258,9 +6254,7 @@ mod tests {
         let observe = |sql: &str| {
             runtime.invalidate_result_cache();
             runtime
-                .exec(sql)
-                .result
-                .records
+                .rows(sql)
                 .iter()
                 .map(|row| {
                     row.iter_fields()
@@ -6650,8 +6644,8 @@ mod tests {
             usize::MAX,
             |entity| {
                 if entity.id.raw() == 1_000_003 {
-                    Err(crate::RedDBError::Internal(
-                        "injected indexed predicate failure".into(),
+                    Err(crate::RedDBError::internal(
+                        "injected indexed predicate failure",
                     ))
                 } else {
                     Ok(true)
@@ -7258,10 +7252,7 @@ mod tests {
             "CREATE INDEX aliased_events_tier ON aliased_events (body.service.tier)",
         );
         let aliased = runtime
-            .execute_query(
-                "SELECT body.level AS severity FROM aliased_events AS body WHERE body.service.tier = 'edge'",
-            )
-            .expect("");
+            .exec("SELECT body.level AS severity FROM aliased_events AS body WHERE body.service.tier = 'edge'",);
         assert_eq!(aliased.result.records.len(), 1);
         assert_eq!(
             aliased.result.records[0].get("severity"),
@@ -7770,7 +7761,7 @@ mod tests {
             assert!(seen.len() == next - 1 || (!enabled && seen.len() == next));
             assert_eq!(seen, (1..=seen.len() as i64).collect::<Vec<_>>());
         }
-        assert_eq!(runtime.exec(sql).result.records.len(), 5);
+        assert_eq!(runtime.rows(sql).len(), 5);
     }
 
     fn check_indexed_read_retries_after_publication() {
@@ -7846,7 +7837,7 @@ mod tests {
             super::try_indexed_table_query(&db, &query, store, context.clone())
                 .map(|rows| rows.unwrap().len())
         };
-        let rows = || runtime.exec(sql).result.records.len();
+        let rows = || runtime.rows(sql).len();
 
         transaction("BEGIN");
         assert_eq!(by_index(&snapshot().0), Some(1));
@@ -7945,7 +7936,7 @@ mod tests {
             ] {
                 let found = by_key(sql, context);
                 assert!(found.is_none() || found == old);
-                let rows = runtime.exec(sql).result.records;
+                let rows = runtime.rows(sql);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].get("marker"), Some(&Value::text("old")));
             }
@@ -7972,7 +7963,7 @@ mod tests {
             "SELECT * FROM items WHERE id = 3",
             "SELECT * FROM items WHERE code = 'b'",
         ] {
-            assert!(runtime.exec(sql).result.records.is_empty());
+            assert!(runtime.rows(sql).is_empty());
         }
         transaction("BEGIN");
         transaction("UPDATE items SET marker = 'open' WHERE id = 2");
@@ -8054,7 +8045,7 @@ mod tests {
         for (id, expected) in [(1, None), (2, None), (3, row(30)), (9, row(20))] {
             let sql = format!("SELECT * FROM items WHERE id = {id}");
             assert_eq!(number_by_key(&runtime, &sql), expected);
-            let rows = runtime.exec(&sql).result.records;
+            let rows = runtime.rows(&sql);
             assert_eq!(rows.len(), usize::from(expected.is_some()));
         }
     }
@@ -8095,7 +8086,7 @@ mod tests {
             for table in ["plain", "session"] {
                 for (id, expected) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
                     let sql = format!("SELECT * FROM {table} WHERE id = {id}");
-                    let rows = runtime.exec(&sql).result.records;
+                    let rows = runtime.rows(&sql);
                     assert_eq!(rows.len(), expected);
                 }
             }
@@ -8148,7 +8139,7 @@ mod tests {
             set_current_auth_identity("alice".into(), crate::auth::Role::Read);
             for (id, expected) in [(1, 1), (2, 0), (3, 0)] {
                 let sql = format!("SELECT * FROM notes WHERE id = {id}");
-                let rows = runtime.exec(&sql).result.records;
+                let rows = runtime.rows(&sql);
                 assert_eq!(rows.len(), expected);
             }
             clear_current_auth_identity();
@@ -8426,7 +8417,7 @@ mod tests {
 
     #[test]
     fn parameterized_between_and_in_use_indexes_and_match_literal_results() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE page_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
         );
@@ -8593,7 +8584,7 @@ mod tests {
             let sql = format!(
                 "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {device} ORDER BY ts {order} LIMIT 10"
             );
-            let records = rt.exec(&sql).result.records;
+            let records = rt.rows(&sql);
             assert_eq!(records.len(), 10);
             let mut rows = (device..2600).step_by(16).collect::<Vec<_>>();
             if order.starts_with("DESC") {

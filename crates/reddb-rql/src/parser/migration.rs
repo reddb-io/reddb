@@ -57,13 +57,10 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_apply_migration(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("MIGRATION")? {
-            return Err(ParseError::expected(
-                vec!["MIGRATION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("MIGRATION")?,
+            ParseError::expected(vec!["MIGRATION"], self.peek(), self.position(),)
+        );
 
         let target = if self.consume(&Token::Star)? {
             ApplyMigrationTarget::All
@@ -72,13 +69,10 @@ impl<'a> Parser<'a> {
             ApplyMigrationTarget::Named(name)
         };
         let for_tenant = if self.consume(&Token::For)? {
-            if !self.consume_ident_ci("TENANT")? {
-                return Err(ParseError::expected(
-                    vec!["TENANT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("TENANT")?,
+                ParseError::expected(vec!["TENANT"], self.peek(), self.position(),)
+            );
             Some(self.expect_string_or_ident()?)
         } else {
             None

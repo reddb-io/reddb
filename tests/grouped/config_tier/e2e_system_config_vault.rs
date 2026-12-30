@@ -80,13 +80,10 @@ fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) 
 fn bootstrap_creates_protected_system_config_and_vault_collections() {
     let (_path, rt) = runtime("system_config_vault_bootstrap");
 
-    let rows = rt
-        .exec(
-            "SELECT name, model, profile, internal FROM red.collections \
+    let rows = rt.rows(
+        "SELECT name, model, profile, internal FROM red.collections \
              WHERE name IN ('red.config', 'red.vault') ORDER BY name",
-        )
-        .result
-        .records;
+    );
 
     assert_eq!(rows.len(), 2);
     assert_eq!(text(&rows[0], "name"), "red.config");

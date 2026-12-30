@@ -184,13 +184,10 @@ impl<'a> Parser<'a> {
                 limit = Some(n as u32);
             } else if !return_assignments && self.consume(&Token::Return)? {
                 let target = self.expect_ident_or_keyword()?;
-                if !target.eq_ignore_ascii_case("assignments") {
-                    return Err(ParseError::expected(
-                        vec!["ASSIGNMENTS"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !target.eq_ignore_ascii_case("assignments"),
+                    ParseError::expected(vec!["ASSIGNMENTS"], self.peek(), self.position(),)
+                );
                 return_assignments = true;
             } else {
                 break;

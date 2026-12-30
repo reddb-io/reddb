@@ -163,11 +163,10 @@ fn reject_unresolvable_as_of(expr: &QueryExpr) -> RedDBResult<()> {
     if table.as_of.is_none() {
         return Ok(());
     }
-    Err(RedDBError::InvalidOperation(
+    Err(RedDBError::invalid_op(
         "AS OF cannot be resolved from a pre-parsed expression — \
          execute the statement text (execute_query / execute_prepared_query / \
-         execute_query_with_params) so the historical snapshot is resolved"
-            .to_string(),
+         execute_query_with_params) so the historical snapshot is resolved",
     ))
 }
 
@@ -612,11 +611,10 @@ impl StatementExecutionFrame {
         if !has_with_prefix(query) {
             return Ok(None);
         }
-        let parsed =
-            reddb_rql::parser::parse(query).map_err(|err| RedDBError::Query(err.to_string()))?;
+        let parsed = reddb_rql::parser::parse(query).map_err(RedDBError::query)?;
         if parsed.with_clause.is_some() {
-            let rewritten = crate::storage::query::executors::inline_ctes(parsed)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let rewritten =
+                crate::storage::query::executors::inline_ctes(parsed).map_err(RedDBError::query)?;
             return Ok(Some(rewritten));
         }
         Ok(None)
@@ -628,9 +626,10 @@ impl StatementExecutionFrame {
         query: &str,
     ) -> RedDBResult<PreparedStatement> {
         let mode = detect_mode(query);
-        if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".into()));
-        }
+        crate::bail_if!(
+            matches!(mode, QueryMode::Unknown),
+            RedDBError::query("unable to detect query mode")
+        );
         let first_word = split_command_word(query).0;
         let is_keyed_dsl =
             first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
@@ -1125,16 +1124,15 @@ impl RedDBRuntime {
     ) -> RedDBResult<(Snapshot, Option<Xid>, SnapshotRetentionGuard)> {
         match peek_top_level_as_of_with_table(query) {
             Some((spec, Some(table))) => {
-                if !table.starts_with("red_")
-                    && !table.starts_with("red.")
-                    && !self.vcs_is_versioned(&table)?
-                {
-                    return Err(RedDBError::InvalidConfig(format!(
-                        "AS OF requires a versioned collection — \
+                crate::bail_if!(
+                    !table.starts_with("red_")
+                        && !table.starts_with("red.")
+                        && !self.vcs_is_versioned(&table)?,
+                    InvalidConfig,
+                    "AS OF requires a versioned collection — \
                          `{table}` has not opted in. \
                          Call vcs.set_versioned(\"{table}\", true) first."
-                    )));
-                }
+                );
                 let snapshot = self.vcs_resolve_snapshot(spec)?;
                 let xid = snapshot.xid;
                 let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);

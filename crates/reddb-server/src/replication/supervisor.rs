@@ -4086,7 +4086,7 @@ mod tests {
                 FailoverProfile::AGGRESSIVE,
             )
             .with_mode(SupervisorMode::ShardedCluster);
-            SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg)
+            SupervisorNode::new_data(RedDBRuntime::mem(), cfg)
         };
         let (leader, owner) = (node("a"), node("b"));
         let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&owner));
@@ -4641,7 +4641,7 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         )
         .with_mode(SupervisorMode::ShardedCluster);
-        let node = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
+        let node = SupervisorNode::new_data(RedDBRuntime::mem(), cfg);
         node.tracker.lock().cluster_lease_deadline = None;
         let may_write_after = |lease_clock_ms| {
             let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
@@ -4677,7 +4677,7 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         )
         .with_mode(SupervisorMode::ShardedCluster);
-        let sup = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
+        let sup = SupervisorNode::new_data(RedDBRuntime::mem(), cfg);
         let mut reply = SupervisorHeartbeatReply {
             accepted: true,
             peer_id: "b".into(),
@@ -5406,7 +5406,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_dynamic_peer_clears_peer_channel_and_tracker_state() {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         let cfg = SupervisorConfig::from_failover_profile(
             "node-1",
             "http://127.0.0.1:56101",

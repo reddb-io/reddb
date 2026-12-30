@@ -27,10 +27,7 @@ fn tree_node_spec(input: crate::application::TreeNodeInput) -> RedDBResult<TreeN
             let value = json
                 .get(&key)
                 .ok_or_else(|| {
-                    crate::RedDBError::Query(format!(
-                        "failed to convert tree metadata field '{}'",
-                        key
-                    ))
+                    crate::err!(Query, "failed to convert tree metadata field '{}'", key)
                 })
                 .and_then(crate::application::entity::json_to_storage_value)?;
             Ok((key, value))

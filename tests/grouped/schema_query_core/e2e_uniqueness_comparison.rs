@@ -33,10 +33,7 @@ fn insert_uniqueness_preserves_keys_nulls_and_update_exclusion() {
         rows.result.records[0].get("payload"),
         Some(&Value::text("new"))
     );
-    assert_eq!(
-        runtime.exec("SELECT * FROM accounts").result.records.len(),
-        3
-    );
+    assert_eq!(runtime.rows("SELECT * FROM accounts").len(), 3);
 }
 
 #[test]

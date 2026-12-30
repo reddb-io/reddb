@@ -142,7 +142,7 @@ fn configured_transport_builder() -> tonic::transport::Server {
 impl Default for GrpcServerOptions {
     fn default() -> Self {
         Self {
-            bind_addr: "127.0.0.1:55055".to_string(),
+            bind_addr: "127.0.0.1:55055".into(),
             tls: None,
         }
     }
@@ -173,12 +173,12 @@ impl RedDBGrpcServer {
 
         let auth_store = if db_options.auth.vault_enabled {
             let pager = runtime.db().store().pager().cloned().ok_or_else(|| {
-                crate::api::RedDBError::Internal(
-                    "vault requires a paged database (persistent mode)".into(),
+                crate::api::RedDBError::internal(
+                    "vault requires a paged database (persistent mode)",
                 )
             })?;
             let store = AuthStore::with_vault(db_options.auth.clone(), pager)
-                .map_err(|e| crate::api::RedDBError::Internal(e.to_string()))?;
+                .map_err(crate::api::RedDBError::internal)?;
             Arc::new(store)
         } else {
             Arc::new(AuthStore::new(db_options.auth.clone()))
@@ -534,9 +534,10 @@ fn execute_grpc_query_request(
     params: Vec<QueryValue>,
     commit_policy: Option<crate::replication::CommitPolicy>,
 ) -> Result<crate::runtime::OwnedQueryResult, Status> {
-    if query.trim().is_empty() {
-        return Err(Status::invalid_argument("query field cannot be empty"));
-    }
+    crate::bail_if!(
+        query.trim().is_empty(),
+        Status::invalid_argument("query field cannot be empty")
+    );
     let auth_enabled = runtime.auth_store().is_some_and(|store| store.is_enabled());
     let _identity = GrpcIdentityGuard::install(identity, auth_enabled);
 
@@ -840,7 +841,7 @@ mod grpc_query_value_tests {
         let reply = RedDb::query(
             &service,
             Request::new(QueryRequest {
-                query: "SELECT id, name FROM p WHERE id = $1 AND name = $2".to_string(),
+                query: "SELECT id, name FROM p WHERE id = $1 AND name = $2".into(),
                 entity_types: Vec::new(),
                 capabilities: Vec::new(),
                 params: grpc_param_values(),
@@ -863,7 +864,7 @@ mod grpc_query_value_tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::runtime::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
@@ -920,7 +921,7 @@ mod grpc_query_value_tests {
             };
             let query = client
                 .query(authorized(QueryRequest {
-                    query: "SELECT note FROM b172".to_string(),
+                    query: "SELECT note FROM b172".into(),
                     ..Default::default()
                 }))
                 .await;
@@ -942,7 +943,7 @@ mod grpc_query_value_tests {
         let reply = RedDb::create_row_typed(
             &service,
             Request::new(TypedCreateRowRequest {
-                collection: "typed_users".to_string(),
+                collection: "typed_users".into(),
                 fields: vec![
                     mutation_field("id", Kind::IntValue(7)),
                     mutation_field("name", Kind::TextValue("Ada".to_string())),
@@ -979,7 +980,7 @@ mod grpc_query_value_tests {
         let duplicate = RedDb::create_row_typed(
             &service,
             Request::new(TypedCreateRowRequest {
-                collection: "typed_rejects".to_string(),
+                collection: "typed_rejects".into(),
                 fields: vec![
                     mutation_field("id", Kind::IntValue(1)),
                     mutation_field("id", Kind::IntValue(2)),
@@ -995,9 +996,9 @@ mod grpc_query_value_tests {
         let missing_kind = RedDb::create_row_typed(
             &service,
             Request::new(TypedCreateRowRequest {
-                collection: "typed_rejects".to_string(),
+                collection: "typed_rejects".into(),
                 fields: vec![proto::MutationField {
-                    name: "id".to_string(),
+                    name: "id".into(),
                     value: Some(QueryValue { kind: None }),
                 }],
             }),
@@ -1021,7 +1022,7 @@ mod grpc_query_value_tests {
         let prepared = RedDb::prepare_query(
             &plain_listener,
             Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
+                query: "SELECT 7 AS value".into(),
             }),
         )
         .await
@@ -1059,7 +1060,7 @@ mod grpc_query_value_tests {
         let prepared = RedDb::prepare_query(
             &service,
             Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
+                query: "SELECT 7 AS value".into(),
             }),
         )
         .await
@@ -1086,7 +1087,7 @@ mod grpc_query_value_tests {
         let prepared = RedDb::prepare_query(
             &service,
             Request::new(PrepareQueryRequest {
-                query: "SELECT 7 AS value".to_string(),
+                query: "SELECT 7 AS value".into(),
             }),
         )
         .await
@@ -1098,7 +1099,7 @@ mod grpc_query_value_tests {
         let prepare_error = RedDb::prepare_query(
             &service,
             Request::new(PrepareQueryRequest {
-                query: "SELECT 1".to_string(),
+                query: "SELECT 1".into(),
             }),
         )
         .await
@@ -1196,9 +1197,9 @@ mod grpc_query_value_tests {
         let error = RedDb::patch_entity(
             &service,
             Request::new(UpdateEntityRequest {
-                collection: "patched".to_string(),
+                collection: "patched".into(),
                 id: page.items[0].id.raw(),
-                payload_json: r#"{"fields":{"name":"new"}}"#.to_string(),
+                payload_json: r#"{"fields":{"name":"new"}}"#.into(),
             }),
         )
         .await
@@ -1284,9 +1285,9 @@ mod grpc_query_value_tests {
         let error = RedDb::patch_entity(
             &service,
             Request::new(UpdateEntityRequest {
-                collection: "patched".to_string(),
+                collection: "patched".into(),
                 id: page.items[0].id.raw(),
-                payload_json: r#"{"name":"new","ttl":"30m"}"#.to_string(),
+                payload_json: r#"{"name":"new","ttl":"30m"}"#.into(),
             }),
         )
         .await
@@ -1309,7 +1310,7 @@ mod grpc_query_value_tests {
         runtime.exec("CREATE TABLE grpc_request_policy (id INTEGER)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let mut request = Request::new(QueryRequest {
-            query: "INSERT INTO grpc_request_policy (id) VALUES (1)".to_string(),
+            query: "INSERT INTO grpc_request_policy (id) VALUES (1)".into(),
             entity_types: Vec::new(),
             capabilities: Vec::new(),
             params: Vec::new(),
@@ -1370,7 +1371,7 @@ mod grpc_query_value_tests {
         let open = reddb_wire::replication::WalStreamOpen {
             since_lsn: 0,
             max_count: 1,
-            replica_id: Some("replica-a".to_string()),
+            replica_id: Some("replica-a".into()),
             installed_snapshot_token: None,
             term: 5,
             await_data: false,
@@ -1483,7 +1484,7 @@ mod grpc_ask_query_reply_tests {
         result.push(record);
 
         RuntimeQueryResult {
-            query: "ASK 'why did deploy fail?'".to_string(),
+            query: "ASK 'why did deploy fail?'".into(),
             mode: QueryMode::Sql,
             statement: "ask",
             engine: "runtime-ai",
@@ -1549,17 +1550,13 @@ mod grpc_ask_query_reply_tests {
         result.push(record);
 
         let reply = query_reply(
-            RuntimeQueryResult {
-                query: "SELECT 'plain select' AS answer".to_string(),
-                mode: QueryMode::Sql,
-                statement: "select",
-                engine: "runtime-sql",
+            RuntimeQueryResult::select(
+                "SELECT 'plain select' AS answer".to_string(),
+                QueryMode::Sql,
+                "select",
+                "runtime-sql",
                 result,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            },
+            ),
             &None,
             &None,
         );
@@ -1587,17 +1584,13 @@ mod grpc_ask_query_reply_tests {
         result.push(record);
 
         let reply = query_reply(
-            RuntimeQueryResult {
-                query: "LIST KV proj AS JSON".to_string(),
-                mode: QueryMode::Sql,
-                statement: "kv_list_json",
-                engine: "kv",
+            RuntimeQueryResult::select(
+                "LIST KV proj AS JSON".to_string(),
+                QueryMode::Sql,
+                "kv_list_json",
+                "kv",
                 result,
-                affected_rows: 0,
-                statement_type: "select",
-                bookmark: None,
-                notice: None,
-            },
+            ),
             &None,
             &None,
         );

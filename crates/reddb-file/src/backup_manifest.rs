@@ -735,9 +735,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    if !value.len().is_multiple_of(2) {
-        return Err("odd-length hex string");
-    }
+    crate::bail_if!(!value.len().is_multiple_of(2), "odd-length hex string");
 
     let mut out = Vec::with_capacity(value.len() / 2);
     let bytes = value.as_bytes();

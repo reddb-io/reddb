@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn sql_resident_skip_scan_2col_eq_range_in_and_nulls() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE orders (region TEXT, created_at INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_region_created ON orders (region, created_at) USING BTREE");
         let mut expected_250 = Vec::new();
@@ -1841,7 +1841,7 @@ mod tests {
 
     #[test]
     fn sql_resident_skip_scan_3col_intermediate_skip_and_explain() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE events (tenant TEXT, kind TEXT, ts INTEGER, val INTEGER)");
         runtime.exec("CREATE INDEX idx_tkt ON events (tenant, kind, ts) USING BTREE");
 
@@ -1906,7 +1906,7 @@ mod tests {
 
     #[test]
     fn sql_resident_skip_scan_high_cardinality_guardrail_and_mvcc_precedence() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE high_card (uid TEXT, bucket INTEGER)");
         runtime.exec("CREATE INDEX idx_uid_bucket ON high_card (uid, bucket) USING BTREE");
         for i in 0..600i64 {
@@ -1921,10 +1921,7 @@ mod tests {
         assert!(find_plan_node(&explain.logical_plan.root, "index_skip_scan").is_none());
         assert!(find_plan_node(&explain.logical_plan.root, "table_scan").is_some());
         let _ = take_last_resident_skip_scan_stats();
-        let rows = runtime
-            .exec("SELECT bucket FROM high_card WHERE bucket = 5")
-            .result
-            .records;
+        let rows = runtime.rows("SELECT bucket FROM high_card WHERE bucket = 5");
         assert_eq!(rows.len(), 60);
         assert!(take_last_resident_skip_scan_stats().is_none());
         runtime.exec("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)");
@@ -2108,8 +2105,8 @@ mod tests {
             )
             .expect("");
         idx_store.register(RegisteredIndex {
-            name: "idx_a_kind".to_string(),
-            collection: "ev".to_string(),
+            name: "idx_a_kind".into(),
+            collection: "ev".into(),
             columns: vec!["aggregate_kind".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,
@@ -2125,8 +2122,8 @@ mod tests {
             )
             .expect("");
         idx_store.register(RegisteredIndex {
-            name: "idx_z_stream".to_string(),
-            collection: "ev".to_string(),
+            name: "idx_z_stream".into(),
+            collection: "ev".into(),
             columns: vec!["stream_id".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,

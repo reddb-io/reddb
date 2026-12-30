@@ -91,7 +91,7 @@ impl Pair {
     }
 
     fn in_memory() -> Self {
-        Self::new(|| RedDBRuntime::in_memory().expect(""))
+        Self::new(|| RedDBRuntime::mem())
     }
 
     fn setup(&self, caller: Option<Caller>, sql: &str) {

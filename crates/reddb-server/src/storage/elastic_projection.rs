@@ -1923,8 +1923,8 @@ impl ElasticSqlProjectionCache {
                                 continue;
                             }
                             let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
-                                return Err(RedDBError::Internal(
-                                    "elastic projection group key decode failed".into(),
+                                return Err(RedDBError::internal(
+                                    "elastic projection group key decode failed",
                                 ));
                             };
                             if let Some(st) = local.get_mut(&gkey) {
@@ -1948,9 +1948,7 @@ impl ElasticSqlProjectionCache {
                 .into_iter()
                 .map(|h| {
                     h.join().unwrap_or_else(|_| {
-                        Err(RedDBError::Internal(
-                            "elastic projection worker panicked".into(),
-                        ))
+                        Err(RedDBError::internal("elastic projection worker panicked"))
                     })
                 })
                 .collect()

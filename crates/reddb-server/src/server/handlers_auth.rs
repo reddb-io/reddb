@@ -134,18 +134,20 @@ pub(crate) fn create_api_key_for(
         AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
         AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
         AccountCaller::Request(Some(c)) => {
-            if UserId::from_parts(c.id.tenant.as_deref(), username) != c.id {
-                return Err((
+            crate::bail_if!(
+                UserId::from_parts(c.id.tenant.as_deref(), username) != c.id,
+                (
                     403,
                     "admin role required to create API keys for other users".to_string(),
-                ));
-            }
-            if role > c.role {
-                return Err((
+                )
+            );
+            crate::bail_if!(
+                role > c.role,
+                (
                     403,
                     "API key role cannot exceed the caller's role".to_string(),
-                ));
-            }
+                )
+            );
             c.id.tenant.clone()
         }
         AccountCaller::Request(None) if auth_store.is_enabled() => {
@@ -259,9 +261,8 @@ impl RedDBServer {
         headers: &std::collections::BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         if let Err(reason) = admit_network_bootstrap(login_peer(headers), |name| {
             headers.get(name).map(String::as_str)
@@ -274,13 +275,11 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
 
         match auth_store.bootstrap(&username, &password) {
@@ -301,9 +300,8 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_admin_create_user(&self, body: Vec<u8>) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
@@ -311,23 +309,18 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
         let tenant_id = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -356,9 +349,8 @@ impl RedDBServer {
         body: Vec<u8>,
         source: Option<std::net::IpAddr>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
@@ -366,13 +358,11 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let tenant_id = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -529,9 +519,8 @@ impl RedDBServer {
         body: Vec<u8>,
         tenant_path_override: Option<&str>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
@@ -539,23 +528,18 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -583,9 +567,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         query: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let tenant = match query.get("tenant").map(|s| s.as_str()) {
             None => None,
@@ -651,9 +634,8 @@ impl RedDBServer {
         tenant_path_override: Option<&str>,
         username: &str,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
@@ -674,9 +656,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
@@ -684,20 +665,16 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
         let name = json_string_field(&payload, "name").unwrap_or_else(|| "unnamed".to_string());
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
 
         let expires_at = match api_key_deadline(&payload) {
@@ -736,9 +713,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         key: &str,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         if auth_store.is_enabled() {
@@ -762,9 +738,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {
@@ -772,17 +747,14 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let old_password = match json_string_field(&payload, "old_password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'old_password' field"),
+        let Some(old_password) = json_string_field(&payload, "old_password") else {
+            return json_error(400, "missing 'old_password' field");
         };
-        let new_password = match json_string_field(&payload, "new_password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'new_password' field"),
+        let Some(new_password) = json_string_field(&payload, "new_password") else {
+            return json_error(400, "missing 'new_password' field");
         };
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -897,9 +869,8 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
@@ -975,9 +946,8 @@ impl RedDBServer {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
@@ -1048,9 +1018,8 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
 
         let payload = match parse_json_body(&body) {

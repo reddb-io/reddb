@@ -33,17 +33,11 @@ fn expressions_insert_update_index_and_reopen() {
         assert_eq!(value(&runtime, "total"), Value::Integer(20));
         assert_eq!(value(&runtime, "final_total"), Value::Integer(21));
         assert_eq!(
-            runtime
-                .exec("SELECT * FROM orders WHERE total = 20")
-                .result
-                .records
-                .len(),
+            runtime.rows("SELECT * FROM orders WHERE total = 20").len(),
             1
         );
         assert!(runtime
-            .exec("SELECT * FROM orders WHERE total = 15")
-            .result
-            .records
+            .rows("SELECT * FROM orders WHERE total = 15")
             .is_empty());
         assert!(runtime
             .execute_query("UPDATE orders SET quantity = 30 WHERE id = 1")
@@ -91,11 +85,7 @@ fn expressions_check_null_bulk_and_statement_rollback() {
     assert!(runtime
         .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, -1)")
         .is_err());
-    assert!(runtime
-        .exec("SELECT * FROM orders")
-        .result
-        .records
-        .is_empty());
+    assert!(runtime.rows("SELECT * FROM orders").is_empty());
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 10)");
     assert!(runtime
         .execute_query("UPDATE orders SET quantity = quantity + 10")
@@ -125,9 +115,7 @@ fn expressions_explicit_transaction_rollback_and_generated_uniqueness() {
         .is_err());
     assert_eq!(
         runtime
-            .exec("SELECT * FROM unique_totals WHERE derived = 4")
-            .result
-            .records
+            .rows("SELECT * FROM unique_totals WHERE derived = 4")
             .len(),
         1
     );
@@ -200,7 +188,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
             suppress_events: false
         })
         .is_err());
-    assert_eq!(runtime.exec("SELECT * FROM orders").result.records.len(), 1);
+    assert_eq!(runtime.rows("SELECT * FROM orders").len(), 1);
 }
 
 #[test]
@@ -341,17 +329,11 @@ fn expressions_savepoint_restores_repeated_versions_and_index_candidates() {
     runtime.exec("ROLLBACK TO SAVEPOINT inner_write");
     assert_eq!(value(&runtime, "total"), Value::Integer(15));
     assert_eq!(
-        runtime
-            .exec("SELECT * FROM orders WHERE total = 15")
-            .result
-            .records
-            .len(),
+        runtime.rows("SELECT * FROM orders WHERE total = 15").len(),
         1
     );
     assert!(runtime
-        .exec("SELECT * FROM orders WHERE total = 24")
-        .result
-        .records
+        .rows("SELECT * FROM orders WHERE total = 24")
         .is_empty());
     runtime.exec("ROLLBACK");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));

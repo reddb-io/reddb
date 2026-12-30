@@ -146,9 +146,10 @@ fn parse_uuid(input: &str) -> Result<[u8; 16], String> {
         }
         _ => return Err("invalid UUID".into()),
     };
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid UUID".into());
-    }
+    crate::bail_if!(
+        !hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid UUID".into()
+    );
     u128::from_str_radix(hex, 16)
         .map(u128::to_be_bytes)
         .map_err(|_| "invalid UUID".into())
@@ -164,9 +165,7 @@ fn parse_mac_addr(input: &str) -> Result<[u8; 6], String> {
         }
         *byte = u8::from_str_radix(part, 16).map_err(|_| "invalid MAC address")?;
     }
-    if parts.next().is_some() {
-        return Err("invalid MAC address".into());
-    }
+    crate::bail_if!(parts.next().is_some(), "invalid MAC address".into());
     Ok(bytes)
 }
 
@@ -196,9 +195,10 @@ fn parse_signed_integer(input: &str) -> Result<i64, String> {
 
 fn parse_color(input: &str) -> Result<Value, String> {
     let hex = input.trim_start_matches('#');
-    if hex.len() != 6 {
-        return Err("color must be 6 hex digits (e.g., #FF5733)".into());
-    }
+    crate::bail_if!(
+        hex.len() != 6,
+        "color must be 6 hex digits (e.g., #FF5733)".into()
+    );
     let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "invalid red component")?;
     let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "invalid green component")?;
     let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "invalid blue component")?;
@@ -207,16 +207,19 @@ fn parse_color(input: &str) -> Result<Value, String> {
 
 fn parse_email(input: &str) -> Result<Value, String> {
     let lower = input.trim().to_lowercase();
-    if !lower.contains('@') || !lower.contains('.') {
-        return Err("invalid email format".into());
-    }
+    crate::bail_if!(
+        !lower.contains('@') || !lower.contains('.'),
+        "invalid email format".into()
+    );
     let parts: Vec<&str> = lower.split('@').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return Err("invalid email".into());
-    }
-    if !parts[1].contains('.') {
-        return Err("email domain must have a dot".into());
-    }
+    crate::bail_if!(
+        parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty(),
+        "invalid email".into()
+    );
+    crate::bail_if!(
+        !parts[1].contains('.'),
+        "email domain must have a dot".into()
+    );
     Ok(Value::Email(lower))
 }
 
@@ -233,74 +236,66 @@ fn parse_url(input: &str) -> Result<Value, String> {
 
 fn parse_phone(input: &str) -> Result<Value, String> {
     let digits: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 7 || digits.len() > 15 {
-        return Err("phone must have 7-15 digits".into());
-    }
+    crate::bail_if!(
+        digits.len() < 7 || digits.len() > 15,
+        "phone must have 7-15 digits".into()
+    );
     let num = digits.parse::<u64>().map_err(|e| e.to_string())?;
     Ok(Value::Phone(num))
 }
 
 fn parse_semver(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split('.').collect();
-    if parts.len() != 3 {
-        return Err("semver must be X.Y.Z".into());
-    }
+    crate::bail_if!(parts.len() != 3, "semver must be X.Y.Z".into());
     let major: u32 = parts[0].parse().map_err(|_| "invalid major")?;
     let minor: u32 = parts[1].parse().map_err(|_| "invalid minor")?;
     let patch: u32 = parts[2].parse().map_err(|_| "invalid patch")?;
-    if major > 999 || minor > 999 || patch > 999 {
-        return Err("version components must be 0-999".into());
-    }
+    crate::bail_if!(
+        major > 999 || minor > 999 || patch > 999,
+        "version components must be 0-999".into()
+    );
     Ok(Value::Semver(major * 1_000_000 + minor * 1_000 + patch))
 }
 
 fn parse_cidr(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split('/').collect();
-    if parts.len() != 2 {
-        return Err("CIDR must be IP/prefix (e.g., 10.0.0.0/8)".into());
-    }
+    crate::bail_if!(
+        parts.len() != 2,
+        "CIDR must be IP/prefix (e.g., 10.0.0.0/8)".into()
+    );
     let ip_parts: Vec<u8> = parts[0]
         .split('.')
         .map(|s| s.parse::<u8>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "invalid IP")?;
-    if ip_parts.len() != 4 {
-        return Err("IPv4 must have 4 octets".into());
-    }
+    crate::bail_if!(ip_parts.len() != 4, "IPv4 must have 4 octets".into());
     let ip = ((ip_parts[0] as u32) << 24)
         | ((ip_parts[1] as u32) << 16)
         | ((ip_parts[2] as u32) << 8)
         | (ip_parts[3] as u32);
     let prefix: u8 = parts[1].parse().map_err(|_| "invalid prefix")?;
-    if prefix > 32 {
-        return Err("prefix must be 0-32".into());
-    }
+    crate::bail_if!(prefix > 32, "prefix must be 0-32".into());
     Ok(Value::Cidr(ip, prefix))
 }
 
 fn parse_date(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split('-').collect();
-    if parts.len() != 3 {
-        return Err("date must be YYYY-MM-DD".into());
-    }
+    crate::bail_if!(parts.len() != 3, "date must be YYYY-MM-DD".into());
     let year: i32 = parts[0].parse().map_err(|_| "invalid year")?;
     let month: u32 = parts[1].parse().map_err(|_| "invalid month")?;
     let day: u32 = parts[2].parse().map_err(|_| "invalid day")?;
-    if !(1..=12).contains(&month) {
-        return Err("month must be 1-12".into());
-    }
-    if !(1..=31).contains(&day) {
-        return Err("day must be 1-31".into());
-    }
+    crate::bail_if!(!(1..=12).contains(&month), "month must be 1-12".into());
+    crate::bail_if!(!(1..=31).contains(&day), "day must be 1-31".into());
     let days = civil_days(year, month, day);
     Ok(Value::Date(days))
 }
 
 fn parse_time(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return Err("time must be HH:MM or HH:MM:SS".into());
-    }
+    crate::bail_if!(
+        parts.len() < 2 || parts.len() > 3,
+        "time must be HH:MM or HH:MM:SS".into()
+    );
     let h: u32 = parts[0].parse().map_err(|_| "invalid hour")?;
     let m: u32 = parts[1].parse().map_err(|_| "invalid minute")?;
     let s: u32 = if parts.len() == 3 {
@@ -308,9 +303,7 @@ fn parse_time(input: &str) -> Result<Value, String> {
     } else {
         0
     };
-    if h > 23 || m > 59 || s > 59 {
-        return Err("invalid time".into());
-    }
+    crate::bail_if!(h > 23 || m > 59 || s > 59, "invalid time".into());
     Ok(Value::Time((h * 3600 + m * 60 + s) * 1000))
 }
 
@@ -321,12 +314,10 @@ fn parse_decimal(input: &str) -> Result<Value, String> {
 
 fn parse_fixed_scale_decimal(input: &str, scale: u8) -> Result<i64, String> {
     let (negative, whole, frac) = parse_decimal_parts(input)?;
-    if frac.len() > scale as usize {
-        return Err(format!(
-            "decimal supports at most {} fractional digits",
-            scale
-        ));
-    }
+    crate::bail_if!(
+        frac.len() > scale as usize,
+        format!("decimal supports at most {} fractional digits", scale)
+    );
     let mut digits = String::new();
     digits.push_str(whole);
     digits.push_str(frac);
@@ -348,9 +339,7 @@ fn parse_normalized_decimal(input: &str) -> Result<(i64, u8), String> {
 
 fn parse_decimal_parts(input: &str) -> Result<(bool, &str, &str), String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("invalid decimal".into());
-    }
+    crate::bail_if!(trimmed.is_empty(), "invalid decimal".into());
 
     let (negative, body) = match trimmed.as_bytes()[0] {
         b'+' => (false, &trimmed[1..]),
@@ -358,18 +347,21 @@ fn parse_decimal_parts(input: &str) -> Result<(bool, &str, &str), String> {
         _ => (false, trimmed),
     };
 
-    if body.is_empty() || body.matches('.').count() > 1 {
-        return Err("invalid decimal".into());
-    }
+    crate::bail_if!(
+        body.is_empty() || body.matches('.').count() > 1,
+        "invalid decimal".into()
+    );
 
     let (whole_raw, frac) = body.split_once('.').unwrap_or((body, ""));
     let whole = if whole_raw.is_empty() { "0" } else { whole_raw };
-    if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid decimal".into());
-    }
-    if whole == "0" && frac.is_empty() && whole_raw.is_empty() {
-        return Err("invalid decimal".into());
-    }
+    crate::bail_if!(
+        !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()),
+        "invalid decimal".into()
+    );
+    crate::bail_if!(
+        whole == "0" && frac.is_empty() && whole_raw.is_empty(),
+        "invalid decimal".into()
+    );
     Ok((negative, whole, frac))
 }
 
@@ -540,9 +532,10 @@ fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
 
 fn parse_iso_datetime_ms(input: &str) -> Result<i64, String> {
     let parts = jiff::fmt::temporal::Pieces::parse(input.trim()).map_err(|e| e.to_string())?;
-    if parts.time_zone_annotation().is_some() {
-        return Err("timestamp requires a numeric offset or UTC".into());
-    }
+    crate::bail_if!(
+        parts.time_zone_annotation().is_some(),
+        "timestamp requires a numeric offset or UTC".into()
+    );
     let datetime = parts
         .date()
         .to_datetime(parts.time().ok_or("timestamp has no time")?);
@@ -569,17 +562,16 @@ fn parse_ipv6(input: &str) -> Result<Value, String> {
 
 fn parse_subnet(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split('/').collect();
-    if parts.len() != 2 {
-        return Err("subnet must be IP/MASK or IP/PREFIX".into());
-    }
+    crate::bail_if!(
+        parts.len() != 2,
+        "subnet must be IP/MASK or IP/PREFIX".into()
+    );
     let ip = parse_ipv4_to_u32(parts[0])?;
     let mask = if parts[1].contains('.') {
         parse_ipv4_to_u32(parts[1])?
     } else {
         let prefix: u8 = parts[1].parse().map_err(|_| "invalid prefix")?;
-        if prefix > 32 {
-            return Err("prefix must be 0-32".into());
-        }
+        crate::bail_if!(prefix > 32, "prefix must be 0-32".into());
         if prefix == 0 {
             0u32
         } else {
@@ -602,9 +594,10 @@ fn parse_latitude(input: &str) -> Result<Value, String> {
         .trim()
         .parse()
         .map_err(|_| "invalid latitude".to_string())?;
-    if !(-90.0..=90.0).contains(&lat) {
-        return Err("latitude must be -90 to 90".into());
-    }
+    crate::bail_if!(
+        !(-90.0..=90.0).contains(&lat),
+        "latitude must be -90 to 90".into()
+    );
     Ok(Value::Latitude((lat * 1_000_000.0) as i32))
 }
 
@@ -613,17 +606,16 @@ fn parse_longitude(input: &str) -> Result<Value, String> {
         .trim()
         .parse()
         .map_err(|_| "invalid longitude".to_string())?;
-    if !(-180.0..=180.0).contains(&lon) {
-        return Err("longitude must be -180 to 180".into());
-    }
+    crate::bail_if!(
+        !(-180.0..=180.0).contains(&lon),
+        "longitude must be -180 to 180".into()
+    );
     Ok(Value::Longitude((lon * 1_000_000.0) as i32))
 }
 
 fn parse_geopoint(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.split(',').collect();
-    if parts.len() != 2 {
-        return Err("geopoint must be 'lat,lon'".into());
-    }
+    crate::bail_if!(parts.len() != 2, "geopoint must be 'lat,lon'".into());
     let lat: f64 = parts[0]
         .trim()
         .parse()
@@ -632,12 +624,14 @@ fn parse_geopoint(input: &str) -> Result<Value, String> {
         .trim()
         .parse()
         .map_err(|_| "invalid longitude".to_string())?;
-    if !(-90.0..=90.0).contains(&lat) {
-        return Err("latitude must be -90 to 90".into());
-    }
-    if !(-180.0..=180.0).contains(&lon) {
-        return Err("longitude must be -180 to 180".into());
-    }
+    crate::bail_if!(
+        !(-90.0..=90.0).contains(&lat),
+        "latitude must be -90 to 90".into()
+    );
+    crate::bail_if!(
+        !(-180.0..=180.0).contains(&lon),
+        "longitude must be -180 to 180".into()
+    );
     Ok(Value::GeoPoint(
         (lat * 1_000_000.0) as i32,
         (lon * 1_000_000.0) as i32,
@@ -646,46 +640,50 @@ fn parse_geopoint(input: &str) -> Result<Value, String> {
 
 fn parse_country2(input: &str) -> Result<Value, String> {
     let upper = input.trim().to_uppercase();
-    if upper.len() != 2 || !upper.chars().all(|c| c.is_ascii_uppercase()) {
-        return Err("country code must be 2 uppercase letters (ISO 3166-1 alpha-2)".into());
-    }
+    crate::bail_if!(
+        upper.len() != 2 || !upper.chars().all(|c| c.is_ascii_uppercase()),
+        "country code must be 2 uppercase letters (ISO 3166-1 alpha-2)".into()
+    );
     let bytes = upper.as_bytes();
     Ok(Value::Country2([bytes[0], bytes[1]]))
 }
 
 fn parse_country3(input: &str) -> Result<Value, String> {
     let upper = input.trim().to_uppercase();
-    if upper.len() != 3 || !upper.chars().all(|c| c.is_ascii_uppercase()) {
-        return Err("country code must be 3 uppercase letters (ISO 3166-1 alpha-3)".into());
-    }
+    crate::bail_if!(
+        upper.len() != 3 || !upper.chars().all(|c| c.is_ascii_uppercase()),
+        "country code must be 3 uppercase letters (ISO 3166-1 alpha-3)".into()
+    );
     let bytes = upper.as_bytes();
     Ok(Value::Country3([bytes[0], bytes[1], bytes[2]]))
 }
 
 fn parse_lang2(input: &str) -> Result<Value, String> {
     let lower = input.trim().to_lowercase();
-    if lower.len() != 2 || !lower.chars().all(|c| c.is_ascii_lowercase()) {
-        return Err("language code must be 2 lowercase letters (ISO 639-1)".into());
-    }
+    crate::bail_if!(
+        lower.len() != 2 || !lower.chars().all(|c| c.is_ascii_lowercase()),
+        "language code must be 2 lowercase letters (ISO 639-1)".into()
+    );
     let bytes = lower.as_bytes();
     Ok(Value::Lang2([bytes[0], bytes[1]]))
 }
 
 fn parse_lang5(input: &str) -> Result<Value, String> {
     let trimmed = input.trim();
-    if trimmed.len() != 5 {
-        return Err("language tag must be 5 chars (e.g., pt-BR)".into());
-    }
+    crate::bail_if!(
+        trimmed.len() != 5,
+        "language tag must be 5 chars (e.g., pt-BR)".into()
+    );
     let bytes = trimmed.as_bytes();
-    if bytes[2] != b'-' {
-        return Err("language tag format: xx-XX".into());
-    }
-    if !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase() {
-        return Err("language subtag must be lowercase".into());
-    }
-    if !bytes[3].is_ascii_uppercase() || !bytes[4].is_ascii_uppercase() {
-        return Err("region subtag must be uppercase".into());
-    }
+    crate::bail_if!(bytes[2] != b'-', "language tag format: xx-XX".into());
+    crate::bail_if!(
+        !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase(),
+        "language subtag must be lowercase".into()
+    );
+    crate::bail_if!(
+        !bytes[3].is_ascii_uppercase() || !bytes[4].is_ascii_uppercase(),
+        "region subtag must be uppercase".into()
+    );
     Ok(Value::Lang5([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
     ]))
@@ -693,9 +691,10 @@ fn parse_lang5(input: &str) -> Result<Value, String> {
 
 fn parse_currency(input: &str) -> Result<Value, String> {
     let upper = input.trim().to_uppercase();
-    if upper.len() != 3 || !upper.chars().all(|c| c.is_ascii_uppercase()) {
-        return Err("currency must be 3 uppercase letters (ISO 4217)".into());
-    }
+    crate::bail_if!(
+        upper.len() != 3 || !upper.chars().all(|c| c.is_ascii_uppercase()),
+        "currency must be 3 uppercase letters (ISO 4217)".into()
+    );
     let bytes = upper.as_bytes();
     Ok(Value::Currency([bytes[0], bytes[1], bytes[2]]))
 }
@@ -706,17 +705,19 @@ fn parse_asset_code(input: &str) -> Result<Value, String> {
 
 fn parse_money(input: &str) -> Result<Value, String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("money must be '<ASSET> <AMOUNT>' or '<AMOUNT> <ASSET>'".into());
-    }
+    crate::bail_if!(
+        trimmed.is_empty(),
+        "money must be '<ASSET> <AMOUNT>' or '<AMOUNT> <ASSET>'".into()
+    );
 
     let (left, right) = if let Some((a, b)) = trimmed.split_once(':') {
         (a.trim(), b.trim())
     } else {
         let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-        if parts.len() != 2 {
-            return Err("money must be '<ASSET> <AMOUNT>' or '<AMOUNT> <ASSET>'".into());
-        }
+        crate::bail_if!(
+            parts.len() != 2,
+            "money must be '<ASSET> <AMOUNT>' or '<AMOUNT> <ASSET>'".into()
+        );
         (parts[0], parts[1])
     };
 
@@ -741,17 +742,19 @@ fn normalize_asset_code(input: &str) -> Result<String, String> {
     let valid_chars = normalized
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
-    if !valid_len || !valid_chars {
-        return Err("asset code must be 2-16 ASCII chars using A-Z, 0-9, '-', '_' or '.'".into());
-    }
+    crate::bail_if!(
+        !valid_len || !valid_chars,
+        "asset code must be 2-16 ASCII chars using A-Z, 0-9, '-', '_' or '.'".into()
+    );
     Ok(normalized)
 }
 
 fn parse_color_alpha(input: &str) -> Result<Value, String> {
     let hex = input.trim().trim_start_matches('#');
-    if hex.len() != 8 {
-        return Err("color+alpha must be 8 hex digits (#RRGGBBAA)".into());
-    }
+    crate::bail_if!(
+        hex.len() != 8,
+        "color+alpha must be 8 hex digits (#RRGGBBAA)".into()
+    );
     let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "invalid red")?;
     let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "invalid green")?;
     let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "invalid blue")?;
@@ -784,17 +787,13 @@ fn parse_vector(input: &str) -> Result<Value, String> {
 
 fn parse_key_ref(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Err("key ref must be 'collection:key'".into());
-    }
+    crate::bail_if!(parts.len() != 2, "key ref must be 'collection:key'".into());
     Ok(Value::key_ref(parts[0], parts[1]))
 }
 
 fn parse_doc_ref(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.splitn(2, '#').collect();
-    if parts.len() != 2 {
-        return Err("doc ref must be 'collection#id'".into());
-    }
+    crate::bail_if!(parts.len() != 2, "doc ref must be 'collection#id'".into());
     let id: u64 = parts[1].parse().map_err(|_| "invalid doc id")?;
     Ok(Value::DocRef(parts[0].into(), id))
 }
@@ -806,9 +805,7 @@ fn parse_ipv4_to_u32(input: &str) -> Result<u32, String> {
         .map(|s| s.parse::<u8>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "invalid IPv4".to_string())?;
-    if parts.len() != 4 {
-        return Err("IPv4 must have 4 octets".into());
-    }
+    crate::bail_if!(parts.len() != 4, "IPv4 must have 4 octets".into());
     Ok(((parts[0] as u32) << 24)
         | ((parts[1] as u32) << 16)
         | ((parts[2] as u32) << 8)

@@ -248,9 +248,7 @@ fn check_invariants_on(
                 duplicate.map(|result| result.affected_rows)
             );
             let still: Vec<i64> = runtime
-                .exec(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
-                .result
-                .records
+                .rows(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
                 .iter()
                 .map(|row| integer(row.get(column)))
                 .collect();
@@ -1565,10 +1563,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
 
 fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
     let payload = "x".repeat(1_000);
-    let records = runtime
-        .exec("SELECT id, score, payload FROM side ORDER BY id")
-        .result
-        .records;
+    let records = runtime.rows("SELECT id, score, payload FROM side ORDER BY id");
     assert_eq!(records.len() as u64, rows);
     for (expected, row) in records.iter().enumerate() {
         assert_eq!(integer(row.get("id")), expected as i64);
@@ -1937,11 +1932,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     );
     let lookups = spawn(
         Box::new(|runtime| {
-            let found = runtime
-                .exec("SELECT grp FROM wide WHERE id = 30001")
-                .result
-                .records
-                .len();
+            let found = runtime.rows("SELECT grp FROM wide WHERE id = 30001").len();
             assert_eq!(found, 1);
         }),
         Duration::from_millis(5),

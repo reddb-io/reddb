@@ -109,7 +109,7 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
         .expect("");
     rt.exec("BEGIN ISOLATION LEVEL SNAPSHOT");
     let query = "VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 3";
-    assert_eq!(rt.exec(query).result.records.len(), 1);
+    assert_eq!(rt.rows(query).len(), 1);
 
     set_current_connection_id(99811);
     rt.exec("BEGIN");
@@ -248,7 +248,7 @@ fn vector_rolled_back_inserts_stay_hidden_after_reopen() {
         ] {
             rt.exec(sql);
         }
-        assert_eq!(rt.exec(query).result.records.len(), 1);
+        assert_eq!(rt.rows(query).len(), 1);
         rt.flush().expect("");
     }
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");

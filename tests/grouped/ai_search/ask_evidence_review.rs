@@ -130,7 +130,7 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     );
     let before = stub.request_count();
     let rejected = |query: &str| {
-        let error = rt.execute_query(query).expect_err("must reject");
+        let error = rt.exec_err(query);
         assert!(error.to_string().contains("budget_usd"));
     };
     rejected(&format!("{ASK} PLAN BUDGET 0"));
@@ -181,9 +181,7 @@ fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
         r#"SET CONFIG ai.ask.pricing = '{"openai/synth-main":{"input":0.001,"output":1000}}'"#,
     );
     let query = "ASK 'Summarize travelers named Alice' STRICT OFF CACHE TTL '5m'";
-    let error = rt
-        .execute_query(&format!("{query} BUDGET 0.004010"))
-        .expect_err("the planner has spent the available output budget");
+    let error = rt.exec_err(&format!("{query} BUDGET 0.004010"));
     assert!(error.to_string().contains("budget_usd"));
     assert_eq!(stub.chat_bodies().len(), 1);
 

@@ -38,10 +38,7 @@ fn mvcc_releases_committed_update_and_delete_keys() {
         .is_err());
     runtime.exec("DELETE FROM records WHERE id=2");
     insert(&runtime, 2).expect("");
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        2
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 2);
 }
 
 #[test]
@@ -90,11 +87,7 @@ fn mvcc_key_conflicts_include_invisible_writers_and_future_commits() {
     insert(&runtime, 1).expect("");
     set_current_connection_id(227805);
     runtime.exec("BEGIN");
-    assert!(runtime
-        .exec("SELECT * FROM records")
-        .result
-        .records
-        .is_empty());
+    assert!(runtime.rows("SELECT * FROM records").is_empty());
     assert!(insert(&runtime, 1).is_err());
     set_current_connection_id(227804);
     runtime.exec("ROLLBACK");
@@ -140,10 +133,7 @@ fn mvcc_concurrent_key_admission_has_one_winner() {
         });
         assert_eq!(outcomes.iter().filter(|success| **success).count(), 1);
     }
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        32
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 32);
 }
 
 #[test]
@@ -171,10 +161,7 @@ fn mvcc_reused_keys_survive_reopen() {
     assert!(insert(&runtime, 2).is_err());
     insert(&runtime, 3).expect("");
     insert(&runtime, 4).expect("");
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        4
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 4);
 }
 
 #[test]
@@ -210,9 +197,7 @@ fn mvcc_concurrent_unique_update_and_insert_have_one_winner() {
         assert_eq!(successes, 1);
         assert_eq!(
             runtime
-                .exec(&format!("SELECT * FROM records WHERE email='shared-{key}'"))
-                .result
-                .records
+                .rows(&format!("SELECT * FROM records WHERE email='shared-{key}'"))
                 .len(),
             1
         );
@@ -240,10 +225,7 @@ fn mvcc_on_conflict_reuses_history_and_rejects_active_writer() {
     runtime.exec("ROLLBACK");
     set_current_connection_id(227815);
     assert_eq!(runtime.exec(pending).affected_rows, 1);
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        3
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 3);
 }
 
 #[test]
@@ -292,8 +274,5 @@ fn mvcc_typed_single_and_batch_share_unique_admission() {
         });
         assert_eq!(outcomes.iter().filter(|success| **success).count(), 1);
     }
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        32
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 32);
 }

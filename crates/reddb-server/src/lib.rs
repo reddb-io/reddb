@@ -88,6 +88,33 @@ macro_rules! json_map {
     }};
 }
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+    ($cond:expr, $variant:ident, $($arg:tt)+) => {
+        if $cond {
+            return Err($crate::api::RedDBError::$variant(format!($($arg)+)));
+        }
+    };
+}
+#[allow(unused_macros)]
+macro_rules! bail {
+    ($variant:ident, $($arg:tt)+) => {
+        return Err($crate::api::RedDBError::$variant(format!($($arg)+)))
+    };
+}
+#[allow(unused_macros)]
+macro_rules! err {
+    ($variant:ident, $($arg:tt)+) => {
+        $crate::api::RedDBError::$variant(format!($($arg)+))
+    };
+}
+pub(crate) use {bail, bail_if, err};
+
 pub mod prelude {
     pub use crate::api::{
         Capability, CapabilitySet, CatalogService, CatalogSnapshot, CollectionStats, DataOps,
@@ -200,21 +227,17 @@ pub use crate::storage::*;
 fn ran_with_test_env(vars: &[(&str, &str)]) -> bool {
     const CHILD: &str = "REDDB_ISOLATED_ENV_TEST";
     let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
+    let name = thread.name().expect("");
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return false;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let output = std::process::Command::new(std::env::current_exe().expect(""))
         .args(["--exact", name])
         .env(CHILD, name)
         .envs(vars.iter().copied())
         .output()
-        .expect("run isolated environment test");
+        .expect("");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success() && stdout.contains("1 passed"));
     true
 }

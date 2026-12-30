@@ -210,7 +210,7 @@ fn wrap_plan_as_hypertable_chunk_prune(
         "hypertable time predicate prunes chunk scan bounds".to_string(),
     );
     *node = crate::storage::query::planner::CanonicalLogicalNode {
-        operator: "hypertable_chunk_prune".to_string(),
+        operator: "hypertable_chunk_prune".into(),
         source: Some(table.to_string()),
         details,
         estimated_rows: child.estimated_rows,
@@ -388,22 +388,22 @@ fn explain_h3_cover_is_enumerable(lat: f64, lon: f64, radius_km: f64, resolution
 impl RedDBRuntime {
     pub fn explain_query(&self, query: &str) -> RedDBResult<RuntimeQueryExplain> {
         let mode = detect_mode(query);
-        if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".into()));
-        }
+        crate::bail_if!(
+            matches!(mode, QueryMode::Unknown),
+            RedDBError::query("unable to detect query mode")
+        );
         let (expr, cte_names) = if super::impl_core::has_with_prefix(query) {
-            let parsed =
-                reddb_rql::parser::parse(query).map_err(|e| RedDBError::Query(e.to_string()))?;
+            let parsed = reddb_rql::parser::parse(query).map_err(RedDBError::query)?;
             let names = parsed
                 .with_clause
                 .as_ref()
                 .map(|w| w.ctes.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
                 .unwrap_or_default();
-            let inlined = crate::storage::query::executors::inline_ctes(parsed)
-                .map_err(|e| RedDBError::Query(e.to_string()))?;
+            let inlined =
+                crate::storage::query::executors::inline_ctes(parsed).map_err(RedDBError::query)?;
             (inlined, names)
         } else {
-            let expr = parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
+            let expr = parse_multi(query).map_err(RedDBError::query)?;
             (expr, Vec::new())
         };
         self.explain_query_expr(query, mode, expr, cte_names)
@@ -418,23 +418,24 @@ impl RedDBRuntime {
             return self.explain_query(query);
         }
         let mode = detect_mode(query);
-        if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".into()));
-        }
+        crate::bail_if!(
+            matches!(mode, QueryMode::Unknown),
+            RedDBError::query("unable to detect query mode")
+        );
         let (expr, vectors, cte_names) = if super::impl_core::has_with_prefix(query) {
-            let (parsed, vectors) = reddb_rql::parser::parse_for_binding(query)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let (parsed, vectors) =
+                reddb_rql::parser::parse_for_binding(query).map_err(RedDBError::query)?;
             let names = parsed
                 .with_clause
                 .as_ref()
                 .map(|w| w.ctes.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
                 .unwrap_or_default();
-            let inlined = crate::storage::query::executors::inline_ctes(parsed)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let inlined =
+                crate::storage::query::executors::inline_ctes(parsed).map_err(RedDBError::query)?;
             (inlined, vectors, names)
         } else {
-            let (expr, vectors) = reddb_rql::modes::parse_multi_for_binding(query)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let (expr, vectors) =
+                reddb_rql::modes::parse_multi_for_binding(query).map_err(RedDBError::query)?;
             (expr, vectors, Vec::new())
         };
         let bound = crate::storage::query::user_params::bind_with_vectors(&expr, &vectors, params)
@@ -456,7 +457,7 @@ impl RedDBRuntime {
         cte_names: Vec<String>,
     ) -> RedDBResult<RuntimeQueryExplain> {
         self.check_plan_privilege(&expr)
-            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
         let statement = query_expr_name(&expr);
         let mut planner = QueryPlanner::with_stats_provider(Arc::new(
             crate::storage::query::planner::stats_provider::CatalogStatsProvider::from_db(
@@ -932,9 +933,7 @@ impl RedDBRuntime {
         if self.search_collection_visible(collection) {
             Ok(())
         } else {
-            Err(RedDBError::Query(format!(
-                "permission denied: system collection `{collection}` is not searchable by this caller"
-            )))
+            Err(crate::err!(Query, "permission denied: system collection `{collection}` is not searchable by this caller"))
         }
     }
 
@@ -1044,29 +1043,29 @@ impl RedDBRuntime {
                 .collect();
         }
 
-        if vectors.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "collection '{collection}' does not contain vector entities"
-            )));
-        }
+        crate::bail_if!(
+            vectors.is_empty(),
+            Query,
+            "collection '{collection}' does not contain vector entities"
+        );
 
         let dimension = vectors[0].1.len();
-        if vector.len() != dimension {
-            return Err(RedDBError::Query(format!(
-                "query vector dimension mismatch: expected {dimension}, got {}",
-                vector.len()
-            )));
-        }
+        crate::bail_if!(
+            vector.len() != dimension,
+            Query,
+            "query vector dimension mismatch: expected {dimension}, got {}",
+            vector.len()
+        );
 
         let consistent: Vec<(u64, Vec<f32>)> = vectors
             .into_iter()
             .filter(|(_, item)| item.len() == dimension)
             .collect();
-        if consistent.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "collection '{collection}' does not contain consistent vector dimensions"
-            )));
-        }
+        crate::bail_if!(
+            consistent.is_empty(),
+            Query,
+            "collection '{collection}' does not contain consistent vector dimensions"
+        );
 
         let probes = n_probes.unwrap_or_else(|| (n_lists.max(1) / 10).max(1));
         let mut ivf = IvfIndex::new(IvfConfig::new(dimension, n_lists.max(1)).with_probes(probes));
@@ -1229,11 +1228,10 @@ impl RedDBRuntime {
         let view = self.read_view()?;
         let started = std::time::Instant::now();
         let query = query.trim().to_string();
-        if query.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'query' cannot be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            query.is_empty(),
+            RedDBError::query("field 'query' cannot be empty")
+        );
 
         let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
@@ -1361,16 +1359,14 @@ impl RedDBRuntime {
         let index = index.trim().to_string();
         let value = value.trim().to_string();
 
-        if index.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'index' cannot be empty".to_string(),
-            ));
-        }
-        if value.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'value' cannot be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            index.is_empty(),
+            RedDBError::query("field 'index' cannot be empty")
+        );
+        crate::bail_if!(
+            value.is_empty(),
+            RedDBError::query("field 'value' cannot be empty")
+        );
 
         let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections.clone());
@@ -1468,7 +1464,7 @@ impl RedDBRuntime {
                 matches: Vec::new(),
                 scanned: 0,
                 execution_time_us: started.elapsed().as_micros() as u64,
-                explanation: "Text search: no searchable collection in scope".to_string(),
+                explanation: "Text search: no searchable collection in scope".into(),
             });
         }
         let store = self.inner.db.snapshot().store();
@@ -1552,12 +1548,12 @@ impl RedDBRuntime {
                 result.matches.truncate(limit);
             }
         }
-        if saw_a_row && !unknown_fields.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "none of the searched rows has the field `{}`",
-                unknown_fields.join("` or `")
-            )));
-        }
+        crate::bail_if!(
+            saw_a_row && !unknown_fields.is_empty(),
+            Query,
+            "none of the searched rows has the field `{}`",
+            unknown_fields.join("` or `")
+        );
         result.execution_time_us = started.elapsed().as_micros() as u64;
         for item in &mut result.matches {
             item.components.text_relevance = Some(item.score);
@@ -1675,11 +1671,10 @@ impl RedDBRuntime {
         let do_reindex = input.reindex.unwrap_or(true);
         let min_score = input.min_score.unwrap_or(0.0).max(0.0);
         let query = input.query.trim().to_string();
-        if query.is_empty() {
-            return Err(RedDBError::Query(
-                "field 'query' cannot be empty".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            query.is_empty(),
+            RedDBError::query("field 'query' cannot be empty")
+        );
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.snapshot().store();
@@ -1757,7 +1752,7 @@ impl RedDBRuntime {
                             entity,
                             hit.score,
                             DiscoveryMethod::Indexed {
-                                field: "_token".to_string(),
+                                field: "_token".into(),
                             },
                             hit.collection,
                         ));
@@ -2074,25 +2069,24 @@ impl RedDBRuntime {
         let Some(token) = &ask.thread else {
             return self.execute_ask_turn(raw_query, ask, &ask.question, credential, stream_emit);
         };
-        if ask.plan_only || ask.explain || ask.stream {
-            return Err(RedDBError::Query(
-                "ASK THREAD requires a completed non-streaming turn".into(),
-            ));
-        }
+        crate::bail_if!(
+            ask.plan_only || ask.explain || ask.stream,
+            RedDBError::query("ASK THREAD requires a completed non-streaming turn")
+        );
         let scope = self.ai_scope();
-        if scope.auth_principal.is_none()
-            && (self
-                .inner
-                .auth_store
-                .read()
-                .as_ref()
-                .is_some_and(|store| store.is_enabled())
-                || self.oauth_validator().is_some())
-        {
-            return Err(RedDBError::Query(
-                "permission denied: ASK conversation requires an authenticated principal".into(),
-            ));
-        }
+        crate::bail_if!(
+            scope.auth_principal.is_none()
+                && (self
+                    .inner
+                    .auth_store
+                    .read()
+                    .as_ref()
+                    .is_some_and(|store| store.is_enabled())
+                    || self.oauth_validator().is_some()),
+            RedDBError::query(
+                "permission denied: ASK conversation requires an authenticated principal"
+            )
+        );
         let history = self.inner.ask_threads.open(token, &scope, &ask.question)?;
         crate::runtime::ask_progress::stage("preparing");
         let question = history.prompt(&ask.question);
@@ -2351,11 +2345,11 @@ impl RedDBRuntime {
                 let mut on_stream_token = |token: &str| -> RedDBResult<()> {
                     streamed_answer.push_str(token);
                     let completion_tokens_so_far = estimate_prompt_tokens(&streamed_answer);
-                    if ask.budget_microusd.is_some()
-                        && completion_tokens_so_far > reservation.max_output
-                    {
-                        return Err(spend.exhausted());
-                    }
+                    crate::bail_if!(
+                        ask.budget_microusd.is_some()
+                            && completion_tokens_so_far > reservation.max_output,
+                        spend.exhausted()
+                    );
                     let elapsed_ms = duration_millis_u32(provider_started.elapsed());
                     let cost_usd_so_far =
                         estimate_ask_cost_usd(prompt_tokens_for_stream, completion_tokens_so_far);
@@ -2477,7 +2471,7 @@ impl RedDBRuntime {
                             mode_warning.as_ref(),
                         );
                         return Err(RedDBError::Validation {
-                            message: "ASK citation validation failed after retry".to_string(),
+                            message: "ASK citation validation failed after retry".into(),
                             validation,
                         });
                     }
@@ -2633,17 +2627,13 @@ impl RedDBRuntime {
         record.set("validation", Value::Json(validation_bytes));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn ask_retrieval_scope(&self) -> crate::runtime::statement_frame::EffectiveScope {
@@ -2799,9 +2789,7 @@ impl RedDBRuntime {
                     Ok(response) => response,
                     Err(error) => {
                         let attempt = ask_attempt_error_from_reddb(&error);
-                        if !attempt.is_retryable() {
-                            return Err(error);
-                        }
+                        crate::bail_if!(!attempt.is_retryable(), error);
                         failed.push((name.to_string(), attempt));
                         continue;
                     }
@@ -2877,8 +2865,8 @@ impl RedDBRuntime {
         };
 
         match route.routing {
-            ask_planner::PlanRouting::UseTool { .. } => Err(RedDBError::Internal(
-                "ASK planner returned an unexecuted metadata tool".to_string(),
+            ask_planner::PlanRouting::UseTool { .. } => Err(RedDBError::internal(
+                "ASK planner returned an unexecuted metadata tool",
             )),
             ask_planner::PlanRouting::Unsupported { .. } if slice.is_empty() => {
                 Ok(PlannerPrepass::Handled(Box::new(
@@ -3051,8 +3039,8 @@ impl RedDBRuntime {
             &mut sources_flat_json,
             &mut source_urns,
         )?;
-        let sources_flat_bytes = crate::json::to_vec(&sources_flat_json)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let sources_flat_bytes =
+            crate::json::to_vec(&sources_flat_json).map_err(RedDBError::internal)?;
         drop(sources_flat_json);
         let sources_count = source_urns.len();
         let citations_json =
@@ -3184,17 +3172,13 @@ impl RedDBRuntime {
         record.set("validation", Value::Json(validation_bytes));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn execute_planner_candidate(
@@ -3206,7 +3190,7 @@ impl RedDBRuntime {
         let call = crate::runtime::agent_tools::RedToolCall::Query {
             rql: candidate_rql.to_string(),
             params: candidate_params.to_vec(),
-            purpose: "Execute the ASK final validation query".to_string(),
+            purpose: "Execute the ASK final validation query".into(),
             phase: crate::runtime::agent_tools::QueryPhase::Final,
         };
         crate::runtime::agent_tools::RedToolExecutor::new(
@@ -3223,17 +3207,16 @@ impl RedDBRuntime {
         call: &crate::runtime::ai::ask_planner::PlannerToolCall,
         observation_limit: usize,
     ) -> RedDBResult<String> {
-        if matches!(
-            call,
-            crate::runtime::agent_tools::RedToolCall::Query {
-                phase: crate::runtime::ai::ask_planner::QueryPhase::Final,
-                ..
-            }
-        ) {
-            return Err(RedDBError::Internal(
-                "ASK final query reached the exploratory tool executor".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            matches!(
+                call,
+                crate::runtime::agent_tools::RedToolCall::Query {
+                    phase: crate::runtime::ai::ask_planner::QueryPhase::Final,
+                    ..
+                }
+            ),
+            RedDBError::internal("ASK final query reached the exploratory tool executor")
+        );
         let result = crate::runtime::agent_tools::RedToolExecutor::new(
             self,
             scope,
@@ -3365,7 +3348,7 @@ impl RedDBRuntime {
                         mode_warning.as_ref(),
                     );
                     return Err(RedDBError::Validation {
-                        message: "ASK citation validation failed after retry".to_string(),
+                        message: "ASK citation validation failed after retry".into(),
                         validation,
                     });
                 }
@@ -3470,17 +3453,13 @@ impl RedDBRuntime {
         record.set("rationale", Value::text(plan.rationale.clone()));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn build_planner_refusal_result(
@@ -3533,17 +3512,13 @@ impl RedDBRuntime {
         record.set("candidate_type", Value::text(statement_type.to_string()));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn build_suggestion_envelope_result(
@@ -3630,17 +3605,13 @@ impl RedDBRuntime {
         record.set("executed", Value::Boolean(false));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn build_no_matching_sources_result(
@@ -3691,17 +3662,13 @@ impl RedDBRuntime {
         record.set("refined", Value::Boolean(true));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn build_budget_exhausted_result(
@@ -3782,17 +3749,13 @@ impl RedDBRuntime {
         record.set("reserved_final_step", Value::Boolean(reserved_final_step));
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn plan_route_over_slice(
@@ -3863,7 +3826,7 @@ impl RedDBRuntime {
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
         let provider_name = provider_names
             .first()
-            .ok_or_else(|| RedDBError::Query("ASK provider list is empty".into()))?;
+            .ok_or_else(|| RedDBError::query("ASK provider list is empty"))?;
         let provider = crate::ai::parse_provider(provider_name)?;
         crate::runtime::ai::provider_gate::enforce(self, &provider)?;
         let provider_token = provider.token().to_string();
@@ -3966,17 +3929,13 @@ impl RedDBRuntime {
         }
         result.push(record);
 
-        Ok(RuntimeQueryResult {
-            query: raw_query.to_string(),
-            mode: QueryMode::Sql,
-            statement: "explain_ask",
-            engine: "runtime-ai",
+        Ok(RuntimeQueryResult::select(
+            raw_query.to_string(),
+            QueryMode::Sql,
+            "explain_ask",
+            "runtime-ai",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     fn ask_cost_guard_settings(&self) -> crate::runtime::ai::cost_guard::Settings {
@@ -4335,16 +4294,16 @@ impl RedDBRuntime {
         let command = payload
             .get("command")
             .and_then(crate::json::Value::as_str)
-            .ok_or_else(|| RedDBError::Query("missing primary-sync command".into()))?;
+            .ok_or_else(|| RedDBError::query("missing primary-sync command"))?;
         if command == "ask.cache_put.v1" {
             self.apply_ask_cache_put_payload(payload)?;
             return Ok(crate::json!({"ok": true, "command": command}));
         }
-        if command != "ask.side_effects.v1" {
-            return Err(RedDBError::Query(format!(
-                "unsupported primary-sync command: {command}"
-            )));
-        }
+        crate::bail_if!(
+            command != "ask.side_effects.v1",
+            Query,
+            "unsupported primary-sync command: {command}"
+        );
 
         if let Some(usage) = payload.get("usage") {
             let tenant_key = payload
@@ -4364,8 +4323,8 @@ impl RedDBRuntime {
 
         if let Some(audit_row) = payload.get("audit_row") {
             let Some(row) = audit_row.as_object() else {
-                return Err(RedDBError::Query(
-                    "ask.side_effects.v1 audit_row must be an object".to_string(),
+                return Err(RedDBError::query(
+                    "ask.side_effects.v1 audit_row must be an object",
                 ));
             };
             self.insert_ask_audit_json_row(row.clone())?;
@@ -4378,19 +4337,15 @@ impl RedDBRuntime {
         let cache_entry = payload
             .get("cache_entry")
             .and_then(crate::json::Value::as_object)
-            .ok_or_else(|| {
-                RedDBError::Query("ask.cache_put.v1 cache_entry must be an object".into())
-            })?;
+            .ok_or_else(|| RedDBError::query("ask.cache_put.v1 cache_entry must be an object"))?;
         let key = cache_entry
             .get("key")
             .and_then(crate::json::Value::as_str)
-            .ok_or_else(|| RedDBError::Query("ask.cache_put.v1 key must be a string".into()))?;
+            .ok_or_else(|| RedDBError::query("ask.cache_put.v1 key must be a string"))?;
         let ttl_ms = cache_entry
             .get("ttl_ms")
             .and_then(crate::json::Value::as_u64)
-            .ok_or_else(|| {
-                RedDBError::Query("ask.cache_put.v1 ttl_ms must be an integer".into())
-            })?;
+            .ok_or_else(|| RedDBError::query("ask.cache_put.v1 ttl_ms must be an integer"))?;
         let max_entries = cache_entry
             .get("max_entries")
             .and_then(crate::json::Value::as_u64)
@@ -4409,7 +4364,7 @@ impl RedDBRuntime {
         }
         let payload = cache_entry
             .get("payload")
-            .ok_or_else(|| RedDBError::Query("ask.cache_put.v1 payload is required".into()))?;
+            .ok_or_else(|| RedDBError::query("ask.cache_put.v1 payload is required"))?;
         let bytes = payload.to_string_compact().into_bytes();
         self.put_ask_answer_cache_payload(
             key,
@@ -4436,12 +4391,12 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .save_collection_contract(ask_audit_collection_contract())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.inner
                 .db
                 .snapshot()
                 .persist_metadata()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
@@ -4511,7 +4466,7 @@ impl RedDBRuntime {
                     }),
                 ),
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 
@@ -4550,24 +4505,23 @@ impl RedDBRuntime {
 
     #[cfg(target_family = "wasm")]
     fn forward_ask_side_effects_to_primary(&self, _payload: crate::json::Value) -> RedDBResult<()> {
-        Err(crate::RedDBError::InvalidConfig(
-            "ASK forwarding requires a server transport".into(),
+        Err(crate::RedDBError::invalid_config(
+            "ASK forwarding requires a server transport",
         ))
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn forward_ask_side_effects_to_primary(&self, payload: crate::json::Value) -> RedDBResult<()> {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
-            RedDBError::Internal("ASK primary-sync requested outside replica role".into())
+            RedDBError::internal("ASK primary-sync requested outside replica role")
         })?;
-        let payload_json = crate::json::to_string(&payload)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let payload_json = crate::json::to_string(&payload).map_err(RedDBError::internal)?;
         let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()
-            .map_err(|err| RedDBError::InvalidConfig(err.to_string()))?;
+            .map_err(RedDBError::invalid_config)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let send = async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
             use crate::grpc::proto::JsonPayloadRequest;
@@ -4575,9 +4529,10 @@ impl RedDBRuntime {
             let mut client = RedDbClient::connect(endpoint.clone())
                 .await
                 .map_err(|err| {
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "ask_primary_sync_unavailable: connect {endpoint}: {err}"
-                    ))
+                    )
                 })?;
             client
                 .submit_ask_side_effects(auth.request(JsonPayloadRequest { payload_json }))
@@ -4589,8 +4544,8 @@ impl RedDBRuntime {
             tokio::time::timeout(std::time::Duration::from_secs(5), send)
                 .await
                 .unwrap_or_else(|_| {
-                    Err(RedDBError::Query(
-                        "ask_primary_sync_unavailable: no answer within 5 seconds".to_string(),
+                    Err(RedDBError::query(
+                        "ask_primary_sync_unavailable: no answer within 5 seconds",
                     ))
                 })
         })
@@ -4629,7 +4584,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .store()
                 .delete(ASK_AUDIT_COLLECTION, id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
@@ -4822,11 +4777,12 @@ fn ask_cache_mode(
         }
         reddb_rql::ast::AskCacheClause::CacheTtl(ttl) => {
             let duration = crate::runtime::ai::answer_cache_key::parse_ttl(ttl).map_err(|err| {
-                RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "invalid ASK CACHE TTL '{}': {}",
                     ttl,
                     ask_cache_ttl_error(err)
-                ))
+                )
             })?;
             Ok(crate::runtime::ai::answer_cache_key::Mode::Cache(duration))
         }
@@ -5017,7 +4973,7 @@ fn ask_failover_exhausted_to_error(
     use crate::runtime::ai::provider_failover::AttemptError;
 
     if let Some((provider, AttemptError::NonRetryable(message))) = exhausted.attempts.last() {
-        return RedDBError::Query(format!("ASK provider {provider} failed: {message}"));
+        return crate::err!(Query, "ASK provider {provider} failed: {message}");
     }
 
     let attempts = exhausted
@@ -5026,7 +4982,7 @@ fn ask_failover_exhausted_to_error(
         .map(|(provider, err)| format!("{provider}: {err}"))
         .collect::<Vec<_>>()
         .join("; ");
-    RedDBError::Query(format!("ask_provider_failover_exhausted: {attempts}"))
+    crate::err!(Query, "ask_provider_failover_exhausted: {attempts}")
 }
 
 fn config_u32(value: u64) -> u32 {
@@ -5155,9 +5111,7 @@ fn ask_usage_from_json(
         .get("estimated_cost_usd")
         .and_then(crate::json::Value::as_f64)
         .ok_or_else(|| {
-            RedDBError::Query(
-                "ask.side_effects.v1 usage.estimated_cost_usd must be a number".to_string(),
-            )
+            RedDBError::query("ask.side_effects.v1 usage.estimated_cost_usd must be a number")
         })?;
     Ok(crate::runtime::ai::cost_guard::Usage {
         prompt_tokens,
@@ -5173,9 +5127,10 @@ fn json_u32(value: &crate::json::Value, field: &str) -> RedDBResult<u32> {
         .get(field)
         .and_then(crate::json::Value::as_u64)
         .ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "ask.side_effects.v1 usage.{field} must be an integer"
-            ))
+            )
         })?;
     Ok(raw.min(u64::from(u32::MAX)) as u32)
 }
@@ -5220,7 +5175,7 @@ fn ask_primary_refusal(status: tonic::Status) -> RedDBError {
     if status.code() == tonic::Code::ResourceExhausted && status.message().contains(daily_limit) {
         return RedDBError::QuotaExceeded(status.message().to_string());
     }
-    RedDBError::Query(format!("ask_primary_sync_unavailable: {status}"))
+    crate::err!(Query, "ask_primary_sync_unavailable: {status}")
 }
 
 fn cost_guard_rejection_to_error(
@@ -5232,10 +5187,11 @@ fn cost_guard_rejection_to_error(
         413 => "payload",
         _ => "rate",
     };
-    RedDBError::QuotaExceeded(format!(
+    crate::err!(
+        QuotaExceeded,
         "quota_exceeded:{bucket}:{}:{detail}",
         limit.field_name()
-    ))
+    )
 }
 
 fn flatten_ask_chat(
@@ -5693,12 +5649,13 @@ fn planner_sources_from_rows(
     let mut urns = Vec::new();
     let mut bytes = 2usize;
     let check_size = |size: usize| {
-        if size > max_bytes {
-            return Err(cost_guard_rejection_to_error(
+        crate::bail_if!(
+            size > max_bytes,
+            cost_guard_rejection_to_error(
                 crate::runtime::ai::cost_guard::LimitKind::SourcesBytes,
                 format!("sources payload exceeds max_sources_bytes={max_bytes}"),
-            ));
-        }
+            )
+        );
         Ok(())
     };
     check_size(bytes)?;
@@ -6077,17 +6034,17 @@ fn explain_retrieval_plan(
     let top_k = row_cap.min(u32::MAX as usize) as u32;
     vec![
         crate::runtime::ai::explain_plan_builder::BucketPlan {
-            bucket: "bm25".to_string(),
+            bucket: "bm25".into(),
             top_k,
             min_score: 0.0,
         },
         crate::runtime::ai::explain_plan_builder::BucketPlan {
-            bucket: "vector".to_string(),
+            bucket: "vector".into(),
             top_k,
             min_score: min_score.unwrap_or(0.0),
         },
         crate::runtime::ai::explain_plan_builder::BucketPlan {
-            bucket: "graph".to_string(),
+            bucket: "graph".into(),
             top_k,
             min_score: 0.0,
         },
@@ -6273,7 +6230,7 @@ mod planner_scope_tests {
 
     #[test]
     fn exploratory_and_final_queries_reinstall_the_ask_callers_scope() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec(
             "CREATE TABLE travelers (id TEXT PRIMARY KEY, name TEXT, owner TEXT, \
                  tenant_id TEXT)",
@@ -6300,9 +6257,9 @@ mod planner_scope_tests {
             .execute_ask_planner_tool(
                 &scope,
                 &PlannerToolCall::Query {
-                    rql: "SELECT id, name FROM travelers WHERE id <> $1".to_string(),
+                    rql: "SELECT id, name FROM travelers WHERE id <> $1".into(),
                     params: vec![crate::json::Value::String("none".into())],
-                    purpose: "resolve the visible traveler".to_string(),
+                    purpose: "resolve the visible traveler".into(),
                     phase: QueryPhase::Explore,
                 },
                 PLANNER_TOOL_OBSERVATION_BYTES_MAX,
@@ -6333,7 +6290,7 @@ mod planner_scope_tests {
 
     #[test]
     fn planner_metadata_tool_keeps_model_input_in_a_bind_parameter() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec(
             "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT, \
                  tenant_id TEXT) TENANT BY (tenant_id)",
@@ -6348,7 +6305,7 @@ mod planner_scope_tests {
             .execute_ask_planner_tool(
                 &scope,
                 &PlannerToolCall::FindField {
-                    field: "passport_number' OR name = 'arrived_at".to_string(),
+                    field: "passport_number' OR name = 'arrived_at".into(),
                 },
                 PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
@@ -6362,7 +6319,7 @@ mod planner_scope_tests {
 
     #[test]
     fn ask_executor_rejects_a_mutation_even_after_argument_parsing() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE protected (id INTEGER PRIMARY KEY)");
         let scope = runtime.ai_scope();
 
@@ -6370,9 +6327,9 @@ mod planner_scope_tests {
             .execute_ask_planner_tool(
                 &scope,
                 &PlannerToolCall::Query {
-                    rql: "DROP TABLE protected".to_string(),
+                    rql: "DROP TABLE protected".into(),
                     params: Vec::new(),
-                    purpose: "attempt a mutation".to_string(),
+                    purpose: "attempt a mutation".into(),
                     phase: QueryPhase::Explore,
                 },
                 PLANNER_TOOL_OBSERVATION_BYTES_MAX,
@@ -6499,14 +6456,14 @@ mod render_prompt_tests {
         FilteredRow {
             collection: collection.to_string(),
             entity,
-            matched_literal: "FDD-12313".to_string(),
-            matched_column: Some("notes".to_string()),
+            matched_literal: "FDD-12313".into(),
+            matched_column: Some("notes".into()),
         }
     }
 
     fn make_ctx(filtered: Vec<FilteredRow>) -> AskContext {
         AskContext {
-            question: "passport FDD-12313".to_string(),
+            question: "passport FDD-12313".into(),
             tokens: TokenSet {
                 keywords: vec!["passport".into()],
                 literals: vec!["FDD-12313".into()],
@@ -6730,30 +6687,30 @@ mod citation_wedge_tests {
             }),
         );
         let row = FilteredRow {
-            collection: "incidents".to_string(),
+            collection: "incidents".into(),
             entity,
-            matched_literal: "FDD-1".to_string(),
-            matched_column: Some("body".to_string()),
+            matched_literal: "FDD-1".into(),
+            matched_column: Some("body".into()),
         };
         let hit = VectorHit {
-            collection: "docs".to_string(),
+            collection: "docs".into(),
             entity_id: 9,
             score: 0.5,
         };
         let text_hit = TextHit {
-            collection: "articles".to_string(),
+            collection: "articles".into(),
             entity_id: 5,
             score: 1.2,
         };
         let graph_hit = GraphHit {
-            collection: "topology".to_string(),
+            collection: "topology".into(),
             entity_id: 7,
             score: 0.7,
             depth: 1,
             kind: GraphHitKind::Node,
         };
         let ctx = AskContext {
-            question: "q?".to_string(),
+            question: "q?".into(),
             tokens: TokenSet {
                 keywords: vec!["q".into()],
                 literals: vec!["FDD-1".into()],
@@ -6876,7 +6833,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_daily_cost_state_is_per_tenant_and_resets_at_utc_midnight() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let rt = crate::runtime::RedDBRuntime::mem();
         let settings = crate::runtime::ai::cost_guard::Settings {
             daily_cost_cap_usd: Some(0.000_020),
             ..Default::default()
@@ -6943,7 +6900,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn a_paid_reply_survives_a_higher_prompt_count_from_the_provider() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let rt = crate::runtime::RedDBRuntime::mem();
         let settings = crate::runtime::ai::cost_guard::Settings {
             daily_cost_cap_usd: Some(0.000_020),
             ..Default::default()
@@ -7075,7 +7032,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn an_answer_from_before_a_change_of_rights_is_not_kept() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let rt = crate::runtime::RedDBRuntime::mem();
         rt.exec("CREATE TABLE incidents (id INT, note TEXT)");
         let put = |definitions: u64| {
             rt.put_ask_answer_cache_payload(
@@ -7136,7 +7093,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn table_cache_invalidation_clears_ask_answer_cache() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
+        let rt = crate::runtime::RedDBRuntime::mem();
         let payload = ask_cache_put_payload_for_test();
 
         rt.apply_primary_ask_side_effects_payload(&payload)
@@ -7254,7 +7211,7 @@ mod citation_wedge_tests {
         use std::collections::HashMap;
 
         let ctx = AskContext {
-            question: "which incident matters?".to_string(),
+            question: "which incident matters?".into(),
             tokens: TokenSet {
                 keywords: vec!["incident".into()],
                 literals: Vec::new(),
@@ -7321,7 +7278,7 @@ mod citation_wedge_tests {
         use std::collections::HashMap;
 
         let ctx = AskContext {
-            question: "why?".to_string(),
+            question: "why?".into(),
             tokens: TokenSet {
                 keywords: vec!["why".into()],
                 literals: Vec::new(),
@@ -7835,7 +7792,7 @@ mod search_scan_tests {
 
     #[test]
     fn b188_text_search_applies_row_policies_to_graph_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         insert_every_model(&runtime);
         let search = |types: Option<&[&str]>, limit| {
             let found = runtime
@@ -7995,7 +7952,7 @@ mod search_scan_tests {
     #[test]
     fn b945_a_search_finds_all_it_can_behind_uncommitted_rows() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         execute(&runtime, "CREATE TABLE people (name TEXT)");
         set_current_connection_id(7);
         execute(&runtime, "BEGIN");
@@ -8067,7 +8024,7 @@ mod search_scan_tests {
     #[test]
     fn b344_text_search_looks_inside_documents() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE DOCUMENT papers",
@@ -8091,7 +8048,7 @@ mod search_scan_tests {
     #[test]
     fn b846_every_search_applies_row_policies_to_documents_saved_as_text() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE DOCUMENT papers",
@@ -8165,7 +8122,7 @@ mod search_scan_tests {
 
     #[test]
     fn b833_fuzzy_text_search_finds_words_with_wrong_letters() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for query in [
             "CREATE TABLE words (name TEXT)",
             "INSERT INTO words (name) VALUES ('Machine-Learning, part 1'), ('machine tools'), ('hay')",
@@ -8226,7 +8183,7 @@ mod search_scan_tests {
     #[test]
     fn b834_text_search_looks_only_in_the_named_fields() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE TABLE books (title TEXT, notes TEXT, isbn TEXT)",
@@ -8257,7 +8214,7 @@ mod search_scan_tests {
 
     #[test]
     fn b834_a_field_that_no_row_has_is_an_error() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for query in [
             "CREATE TABLE books (title TEXT, isbn TEXT)",
             "INSERT INTO books (title) VALUES ('red fox')",
@@ -8312,7 +8269,7 @@ mod search_scan_tests {
 
     #[test]
     fn b188_text_search_applies_row_policies_to_time_series_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for query in [
             "CREATE TIMESERIES readings",
             "INSERT INTO readings (metric, value, timestamp) VALUES ('needle', 1, 1000)",

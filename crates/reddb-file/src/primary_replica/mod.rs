@@ -203,11 +203,12 @@ fn verify_checksum(bytes: &[u8], artifact: &str) -> RdbFileResult<()> {
     };
     let stored = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed = crc32(&bytes[..checksum_offset]);
-    if stored != computed {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        stored != computed,
+        RdbFileError::InvalidOperation(format!(
             "{artifact} checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
-        )));
-    }
+        ))
+    );
     Ok(())
 }
 
@@ -225,11 +226,10 @@ fn expect_magic(
     artifact: &str,
 ) -> RdbFileResult<()> {
     let actual = take_bytes(bytes, cursor, payload_end, magic.len())?;
-    if actual != magic {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "invalid {artifact} magic"
-        )));
-    }
+    crate::bail_if!(
+        actual != magic,
+        RdbFileError::InvalidOperation(format!("invalid {artifact} magic"))
+    );
     Ok(())
 }
 
@@ -283,11 +283,10 @@ fn take_bytes<'a>(
     let end = cursor
         .checked_add(len)
         .ok_or_else(|| RdbFileError::InvalidOperation("primary-replica cursor overflow".into()))?;
-    if end > payload_end {
-        return Err(RdbFileError::InvalidOperation(
-            "primary-replica artifact truncated".into(),
-        ));
-    }
+    crate::bail_if!(
+        end > payload_end,
+        RdbFileError::InvalidOperation("primary-replica artifact truncated".into(),)
+    );
     let value = &bytes[*cursor..end];
     *cursor = end;
     Ok(value)
@@ -371,11 +370,10 @@ fn reject_trailing_bytes(
     payload_end: usize,
     artifact: &str,
 ) -> RdbFileResult<()> {
-    if cursor != payload_end || payload_end + CHECKSUM_LEN != bytes.len() {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "{artifact} has trailing bytes"
-        )));
-    }
+    crate::bail_if!(
+        cursor != payload_end || payload_end + CHECKSUM_LEN != bytes.len(),
+        RdbFileError::InvalidOperation(format!("{artifact} has trailing bytes"))
+    );
     Ok(())
 }
 

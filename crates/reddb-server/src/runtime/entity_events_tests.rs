@@ -50,7 +50,7 @@ fn field<'a>(event: &'a JsonValue, side: &str, name: &str) -> Option<&'a JsonVal
 }
 
 fn table(definition: &[&str], events: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("");
+    let rt = RedDBRuntime::mem();
     run(&rt, "CREATE QUEUE q");
     for sql in definition {
         run(&rt, sql);

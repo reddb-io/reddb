@@ -28,9 +28,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let db = self.db();
         let Some(path) = db.path() else {
-            return Err(RedDBError::InvalidOperation(
-                "SCRUB requires a persistent store".to_string(),
-            ));
+            return Err(RedDBError::invalid_op("SCRUB requires a persistent store"));
         };
         let max_objects = if background {
             budget.unwrap_or(1).max(1) as usize
@@ -43,7 +41,7 @@ impl RedDBRuntime {
             0
         };
         let report = reddb_file::scrub_embedded_store(path, start_cursor, max_objects)
-            .map_err(|err| RedDBError::Internal(format!("SCRUB failed: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "SCRUB failed: {err}"))?;
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -75,21 +73,17 @@ impl RedDBRuntime {
         }
 
         let result = scrub_result_rows(&report);
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
             mode,
-            statement: if background {
+            if background {
                 "scrub_background"
             } else {
                 "scrub"
             },
-            engine: "runtime-scrub",
+            "runtime-scrub",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn scrub_stats_snapshot(&self) -> ScrubStatsSnapshot {

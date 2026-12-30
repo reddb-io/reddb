@@ -113,7 +113,7 @@ mod tests {
             warnings: vec![CitationWarning {
                 kind: CitationWarningKind::Malformed,
                 span: 0..4,
-                detail: "empty marker body".to_string(),
+                detail: "empty marker body".into(),
             }],
         }
     }
@@ -128,7 +128,7 @@ mod tests {
             warnings: vec![CitationWarning {
                 kind: CitationWarningKind::OutOfRange,
                 span: 0..4,
-                detail: "marker [^9] references source #9 but only 2 sources available".to_string(),
+                detail: "marker [^9] references source #9 but only 2 sources available".into(),
             }],
         }
     }
@@ -145,8 +145,7 @@ mod tests {
                 CitationWarning {
                     kind: CitationWarningKind::OutOfRange,
                     span: 4..8,
-                    detail: "marker [^7] references source #7 but only 1 sources available"
-                        .to_string(),
+                    detail: "marker [^7] references source #7 but only 1 sources available".into(),
                 },
             ],
         }

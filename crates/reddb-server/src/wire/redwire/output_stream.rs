@@ -50,13 +50,9 @@ impl StreamRegistry {
     }
 
     pub async fn register(&self, stream_id: u16) -> Result<oneshot::Receiver<()>, RegisterError> {
-        if stream_id == 0 {
-            return Err(RegisterError::ReservedStreamId);
-        }
+        crate::bail_if!(stream_id == 0, RegisterError::ReservedStreamId);
         let mut guard = self.inner.lock().await;
-        if guard.contains_key(&stream_id) {
-            return Err(RegisterError::StreamInUse);
-        }
+        crate::bail_if!(guard.contains_key(&stream_id), RegisterError::StreamInUse);
         let (tx, rx) = oneshot::channel();
         guard.insert(stream_id, tx);
         Ok(rx)
@@ -169,15 +165,14 @@ pub async fn run_output_stream(
             return;
         }
     };
-    let ack = match reddb_wire::redwire::stream::build_open_ack_frame(
+    let Ok(ack) = reddb_wire::redwire::stream::build_open_ack_frame(
         correlation_id,
         stream_id,
         lease.id,
         lease.snapshot_lsn,
         false,
-    ) {
-        Ok(f) => f,
-        Err(_) => return,
+    ) else {
+        return;
     };
     if send.send_frame(ack).await.is_err() {
         return;
@@ -372,9 +367,10 @@ impl FrameTx {
         correlation_id: u64,
     ) -> std::io::Result<()> {
         use reddb_wire::redwire::builder::BorrowedLegacyReply;
-        if *self.failure.borrow() {
-            return Err(std::io::Error::other("redwire: write channel failed"));
-        }
+        crate::bail_if!(
+            *self.failure.borrow(),
+            std::io::Error::other("redwire: write channel failed")
+        );
         let capacity = BorrowedLegacyReply::new(&response, correlation_id)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?
             .encoded_len();
@@ -397,9 +393,10 @@ impl FrameTx {
 
     async fn send_frame_inner(&self, mut frame: Frame) -> std::io::Result<()> {
         use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
-        if *self.failure.borrow() {
-            return Err(std::io::Error::other("redwire: write channel failed"));
-        }
+        crate::bail_if!(
+            *self.failure.borrow(),
+            std::io::Error::other("redwire: write channel failed")
+        );
         frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
         let capacity = frame
             .payload

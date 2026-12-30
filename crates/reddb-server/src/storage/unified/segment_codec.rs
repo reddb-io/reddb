@@ -105,23 +105,17 @@ pub fn encode_bytes(codecs: &[ColumnCodec], raw: &[u8]) -> CodecResult<Vec<u8>> 
 }
 
 pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
-    if buf.len() < 2 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(buf.len() < 2, CodecError::Truncated);
     let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
     let mut cursor = 2;
     let mut codecs: Vec<ColumnCodec> = Vec::with_capacity(count);
     for _ in 0..count {
-        if cursor >= buf.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor >= buf.len(), CodecError::Truncated);
         let tag = buf[cursor];
         cursor += 1;
         let codec = match tag {
             2 => {
-                if cursor + 4 > buf.len() {
-                    return Err(CodecError::Truncated);
-                }
+                crate::bail_if!(cursor + 4 > buf.len(), CodecError::Truncated);
                 let level = i32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap());
                 cursor += 4;
                 ColumnCodec::Zstd { level }
@@ -145,23 +139,17 @@ pub fn decode_bytes(buf: &[u8]) -> CodecResult<Vec<u8>> {
 }
 
 pub fn decode_bytes_to_u64(buf: &[u8]) -> CodecResult<Option<Vec<u64>>> {
-    if buf.len() < 2 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(buf.len() < 2, CodecError::Truncated);
     let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
     let mut cursor = 2;
     let mut codecs: Vec<ColumnCodec> = Vec::with_capacity(count);
     for _ in 0..count {
-        if cursor >= buf.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor >= buf.len(), CodecError::Truncated);
         let tag = buf[cursor];
         cursor += 1;
         let codec = match tag {
             2 => {
-                if cursor + 4 > buf.len() {
-                    return Err(CodecError::Truncated);
-                }
+                crate::bail_if!(cursor + 4 > buf.len(), CodecError::Truncated);
                 let level = i32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap());
                 cursor += 4;
                 ColumnCodec::Zstd { level }
@@ -191,14 +179,10 @@ pub fn decode_bytes_to_u64(buf: &[u8]) -> CodecResult<Option<Vec<u64>>> {
 }
 
 fn decode_numeric_to_u64(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u64>> {
-    if data.len() < 4 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(data.len() < 4, CodecError::Truncated);
     let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
     let payload = &data[4..];
-    if payload.len() < count * 8 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(payload.len() < count * 8, CodecError::Truncated);
     let mut out = Vec::with_capacity(count);
     match codec {
         ColumnCodec::Delta | ColumnCodec::DoubleDelta => {
@@ -246,9 +230,10 @@ fn apply_encode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
         }
         ColumnCodec::Zstd { level } => Ok(zstd_compress_at_inner(data, *level)),
         ColumnCodec::Delta | ColumnCodec::DoubleDelta => {
-            if !data.len().is_multiple_of(8) {
-                return Err(CodecError::InvalidPayload("delta expects i64 stream"));
-            }
+            crate::bail_if!(
+                !data.len().is_multiple_of(8),
+                CodecError::InvalidPayload("delta expects i64 stream")
+            );
             let values: Vec<u64> = data
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
@@ -262,9 +247,10 @@ fn apply_encode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
             Ok(out)
         }
         ColumnCodec::Xor => {
-            if !data.len().is_multiple_of(8) {
-                return Err(CodecError::InvalidPayload("xor expects f64 stream"));
-            }
+            crate::bail_if!(
+                !data.len().is_multiple_of(8),
+                CodecError::InvalidPayload("xor expects f64 stream")
+            );
             let values: Vec<f64> = data
                 .chunks_exact(8)
                 .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
@@ -292,10 +278,11 @@ pub(crate) fn numeric_residuals(
     }
     let payload = apply_decode(&ColumnCodec::Lz4, &stream[4..])?;
     let count = payload.first_chunk::<4>().ok_or(CodecError::Truncated)?;
-    if u32::from_le_bytes(*count) as usize != rows || rows.checked_mul(8) != Some(payload.len() - 4)
-    {
-        return Err(CodecError::InvalidPayload("numeric row count mismatch"));
-    }
+    crate::bail_if!(
+        u32::from_le_bytes(*count) as usize != rows
+            || rows.checked_mul(8) != Some(payload.len() - 4),
+        CodecError::InvalidPayload("numeric row count mismatch")
+    );
     Ok(Some(payload))
 }
 
@@ -303,9 +290,7 @@ fn apply_decode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
     match codec {
         ColumnCodec::None => Ok(data.to_vec()),
         ColumnCodec::Lz4 => {
-            if data.len() < 4 {
-                return Err(CodecError::Truncated);
-            }
+            crate::bail_if!(data.len() < 4, CodecError::Truncated);
             let raw_len = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
             lz4_flex::decompress(&data[4..], raw_len)
                 .map_err(|e| CodecError::Backend(e.to_string()))
@@ -314,14 +299,10 @@ fn apply_decode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
             zstd_decompress(data).ok_or(CodecError::InvalidPayload("zstd payload malformed"))
         }
         ColumnCodec::Delta | ColumnCodec::DoubleDelta => {
-            if data.len() < 4 {
-                return Err(CodecError::Truncated);
-            }
+            crate::bail_if!(data.len() < 4, CodecError::Truncated);
             let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
             let payload = &data[4..];
-            if payload.len() < count * 8 {
-                return Err(CodecError::Truncated);
-            }
+            crate::bail_if!(payload.len() < count * 8, CodecError::Truncated);
             let mut out = Vec::with_capacity(count * 8);
             if count > 0 {
                 let mut chunks = payload.chunks_exact(8);
@@ -343,14 +324,10 @@ fn apply_decode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
             Ok(out)
         }
         ColumnCodec::Xor => {
-            if data.len() < 4 {
-                return Err(CodecError::Truncated);
-            }
+            crate::bail_if!(data.len() < 4, CodecError::Truncated);
             let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
             let payload = &data[4..];
-            if payload.len() < count * 8 {
-                return Err(CodecError::Truncated);
-            }
+            crate::bail_if!(payload.len() < count * 8, CodecError::Truncated);
             let mut out = Vec::with_capacity(count * 8);
             if count > 0 {
                 let mut chunks = payload.chunks_exact(8);
@@ -373,22 +350,16 @@ fn zstd_compress_at_inner(data: &[u8], level: i32) -> Vec<u8> {
 }
 
 fn encode_dict(data: &[u8]) -> CodecResult<Vec<u8>> {
-    if data.len() < 4 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(data.len() < 4, CodecError::Truncated);
     let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
     let mut cursor = 4usize;
     let mut dict: Vec<Vec<u8>> = Vec::new();
     let mut indexes: Vec<u32> = Vec::with_capacity(count);
     for _ in 0..count {
-        if cursor + 2 > data.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor + 2 > data.len(), CodecError::Truncated);
         let len = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap()) as usize;
         cursor += 2;
-        if cursor + len > data.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor + len > data.len(), CodecError::Truncated);
         let slice = &data[cursor..cursor + len];
         cursor += len;
         let idx = match dict.iter().position(|v| v == slice) {
@@ -414,40 +385,31 @@ fn encode_dict(data: &[u8]) -> CodecResult<Vec<u8>> {
 }
 
 fn decode_dict(data: &[u8]) -> CodecResult<Vec<u8>> {
-    if data.len() < 4 {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(data.len() < 4, CodecError::Truncated);
     let dict_count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
     let mut cursor = 4usize;
     let mut dict: Vec<Vec<u8>> = Vec::with_capacity(dict_count);
     for _ in 0..dict_count {
-        if cursor + 2 > data.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor + 2 > data.len(), CodecError::Truncated);
         let len = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap()) as usize;
         cursor += 2;
-        if cursor + len > data.len() {
-            return Err(CodecError::Truncated);
-        }
+        crate::bail_if!(cursor + len > data.len(), CodecError::Truncated);
         dict.push(data[cursor..cursor + len].to_vec());
         cursor += len;
     }
-    if cursor + 4 > data.len() {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(cursor + 4 > data.len(), CodecError::Truncated);
     let idx_count = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
     cursor += 4;
-    if cursor + idx_count * 4 > data.len() {
-        return Err(CodecError::Truncated);
-    }
+    crate::bail_if!(cursor + idx_count * 4 > data.len(), CodecError::Truncated);
     let mut out = Vec::new();
     out.extend_from_slice(&(idx_count as u32).to_le_bytes());
     for i in 0..idx_count {
         let idx = u32::from_le_bytes(data[cursor + i * 4..cursor + i * 4 + 4].try_into().unwrap())
             as usize;
-        if idx >= dict.len() {
-            return Err(CodecError::InvalidPayload("dict index out of range"));
-        }
+        crate::bail_if!(
+            idx >= dict.len(),
+            CodecError::InvalidPayload("dict index out of range")
+        );
         let entry = &dict[idx];
         out.extend_from_slice(&(entry.len() as u16).to_le_bytes());
         out.extend_from_slice(entry);

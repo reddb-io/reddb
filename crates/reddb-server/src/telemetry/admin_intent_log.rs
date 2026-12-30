@@ -211,9 +211,7 @@ fn build_record(
 fn serialize_record(record: &Map<String, JsonValue>) -> Result<String, IntentLogError> {
     let line = JsonValue::Object(record.clone()).to_string_compact();
     let bytes = line.len();
-    if bytes > MAX_RECORD_BYTES {
-        return Err(IntentLogError::TooLarge { bytes });
-    }
+    crate::bail_if!(bytes > MAX_RECORD_BYTES, IntentLogError::TooLarge { bytes });
     Ok(line)
 }
 
@@ -321,9 +319,8 @@ impl AdminIntentLog {
     }
 
     fn scan_intents_internal(&self) -> Vec<UnfinishedIntent> {
-        let content = match std::fs::read_to_string(&self.path) {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
+        let Ok(content) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
         };
 
         struct ScanEntry {

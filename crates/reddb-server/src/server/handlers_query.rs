@@ -1188,59 +1188,57 @@ impl RedDBServer {
                 crate::server::output_stream::write_chunk(writer, bytes)
             };
 
-            let commit_chunk = |runtime: &crate::runtime::RedDBRuntime,
-                                rows: &mut Vec<Vec<crate::json::Value>>,
-                                committed_rid: &mut u64,
-                                row_count: &mut u64,
-                                chunk_seq: &mut u64,
-                                committed_ranges: &mut Vec<
-                crate::runtime::integrity_tombstone::TombstoneRange,
-            >|
-             -> Result<(), (String, String)> {
-                if rows.is_empty() {
-                    return Ok(());
-                }
-                let mut sql = match build_insert_sql(&target, &columns, rows) {
-                    Ok(sql) => sql,
-                    Err(message) => return Err(("invalid_row".to_string(), message)),
-                };
-                if verify_mode.is_enabled() {
-                    sql.push_str(" RETURNING rid");
-                }
-                match runtime.execute_client_query_under_commit_policy(&sql) {
-                    Ok(result) => {
-                        *row_count += rows.len() as u64;
-                        *committed_rid = runtime.cdc_current_lsn();
-                        *chunk_seq += 1;
-                        if verify_mode.is_enabled() {
-                            if result.result.records.len() != rows.len()
+            let commit_chunk =
+                |runtime: &crate::runtime::RedDBRuntime,
+                 rows: &mut Vec<Vec<crate::json::Value>>,
+                 committed_rid: &mut u64,
+                 row_count: &mut u64,
+                 chunk_seq: &mut u64,
+                 committed_ranges: &mut Vec<
+                    crate::runtime::integrity_tombstone::TombstoneRange,
+                >|
+                 -> Result<(), (String, String)> {
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    let mut sql = match build_insert_sql(&target, &columns, rows) {
+                        Ok(sql) => sql,
+                        Err(message) => return Err(("invalid_row".to_string(), message)),
+                    };
+                    if verify_mode.is_enabled() {
+                        sql.push_str(" RETURNING rid");
+                    }
+                    match runtime.execute_client_query_under_commit_policy(&sql) {
+                        Ok(result) => {
+                            *row_count += rows.len() as u64;
+                            *committed_rid = runtime.cdc_current_lsn();
+                            *chunk_seq += 1;
+                            if verify_mode.is_enabled() {
+                                crate::bail_if!(result.result.records.len() != rows.len()
                                 || result
                                     .result
                                     .records
                                     .iter()
-                                    .any(|record| record_rid(record).is_none())
-                            {
-                                return Err((
+                                    .any(|record| record_rid(record).is_none()), (
                                     "integrity_identity_unavailable".to_string(),
                                     "verified INSERT did not return every committed row identity"
                                         .to_string(),
                                 ));
+                                for record in &result.result.records {
+                                    let rid = record_rid(record)
+                                        .expect("invariant: returned identities validated above");
+                                    retain_integrity_rid(committed_ranges, &target, rid);
+                                }
                             }
-                            for record in &result.result.records {
-                                let rid = record_rid(record)
-                                    .expect("invariant: returned identities validated above");
-                                retain_integrity_rid(committed_ranges, &target, rid);
-                            }
+                            rows.clear();
+                            Ok(())
                         }
-                        rows.clear();
-                        Ok(())
+                        Err(err) => {
+                            let (_status, message) = map_runtime_error(&err);
+                            Err((ndjson_error_code(&err).to_string(), message))
+                        }
                     }
-                    Err(err) => {
-                        let (_status, message) = map_runtime_error(&err);
-                        Err((ndjson_error_code(&err).to_string(), message))
-                    }
-                }
-            };
+                };
 
             for (idx, raw) in lines.enumerate() {
                 if raw.is_empty() {
@@ -1473,7 +1471,7 @@ impl RedDBServer {
                 writer
                     .write_all(encoded.as_bytes())
                     .and_then(|_| writer.flush())
-                    .map_err(|err| crate::api::RedDBError::Query(err.to_string()))
+                    .map_err(crate::api::RedDBError::query)
             };
 
         match self
@@ -1498,7 +1496,7 @@ impl RedDBServer {
                 } else {
                     emit(crate::runtime::ai::sse_frame_encoder::Frame::Error {
                         code: 500,
-                        message: "ASK STREAM result missing ASK row".to_string(),
+                        message: "ASK STREAM result missing ASK row".into(),
                     })
                     .map_err(reddb_error_to_io)?;
                 }
@@ -1938,24 +1936,27 @@ pub(crate) fn parse_open_frame(line: &[u8]) -> Result<(String, Vec<String>), Str
         .and_then(crate::json::Value::as_str)
         .ok_or_else(|| "open.target missing or not a string".to_string())?
         .to_string();
-    if !is_safe_sql_identifier(&target) {
-        return Err(format!("open.target is not a safe identifier: {target}"));
-    }
+    crate::bail_if!(
+        !is_safe_sql_identifier(&target),
+        format!("open.target is not a safe identifier: {target}")
+    );
     let columns_v = open
         .get("columns")
         .and_then(crate::json::Value::as_array)
         .ok_or_else(|| "open.columns missing or not an array".to_string())?;
-    if columns_v.is_empty() {
-        return Err("open.columns must be a non-empty array".to_string());
-    }
+    crate::bail_if!(
+        columns_v.is_empty(),
+        "open.columns must be a non-empty array".to_string()
+    );
     let mut columns = Vec::with_capacity(columns_v.len());
     for c in columns_v {
         let name = c
             .as_str()
             .ok_or_else(|| "open.columns entry is not a string".to_string())?;
-        if !is_safe_sql_identifier(name) {
-            return Err(format!("column name is not a safe identifier: {name}"));
-        }
+        crate::bail_if!(
+            !is_safe_sql_identifier(name),
+            format!("column name is not a safe identifier: {name}")
+        );
         columns.push(name.to_string());
     }
     Ok((target, columns))
@@ -2066,9 +2067,10 @@ pub(crate) fn build_insert_sql(
     columns: &[String],
     rows: &[Vec<crate::json::Value>],
 ) -> Result<String, String> {
-    if rows.is_empty() {
-        return Err("cannot build INSERT for an empty chunk".to_string());
-    }
+    crate::bail_if!(
+        rows.is_empty(),
+        "cannot build INSERT for an empty chunk".to_string()
+    );
     let mut sql = String::with_capacity(64 + rows.len() * 32);
     sql.push_str("INSERT INTO ");
     sql.push_str(table);
@@ -2081,13 +2083,14 @@ pub(crate) fn build_insert_sql(
     }
     sql.push_str(") VALUES ");
     for (ri, row) in rows.iter().enumerate() {
-        if row.len() != columns.len() {
-            return Err(format!(
+        crate::bail_if!(
+            row.len() != columns.len(),
+            format!(
                 "row {ri} has {} values, expected {}",
                 row.len(),
                 columns.len()
-            ));
-        }
+            )
+        );
         if ri > 0 {
             sql.push_str(", ");
         }
@@ -2230,7 +2233,7 @@ fn ask_sse_response(result: &crate::runtime::RuntimeQueryResult) -> HttpResponse
             body: crate::runtime::ai::sse_frame_encoder::encode(
                 &crate::runtime::ai::sse_frame_encoder::Frame::Error {
                     code: 500,
-                    message: "ASK STREAM result missing ASK row".to_string(),
+                    message: "ASK STREAM result missing ASK row".into(),
                 },
             )
             .into_bytes()
@@ -2576,11 +2579,7 @@ mod tests {
         assert!(response.contains("integrity_failed"));
         assert!(!response.contains("integrity_tombstone_persistence_failed"));
         assert_eq!(store.get_collection("cold_ingest").expect("").count(), 1);
-        assert!(runtime
-            .exec("SELECT * FROM cold_ingest")
-            .result
-            .records
-            .is_empty());
+        assert!(runtime.rows("SELECT * FROM cold_ingest").is_empty());
         let persisted = crate::runtime::integrity_tombstone::load_ranges(&store).expect("");
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].table, "cold_ingest");
@@ -2695,15 +2694,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(runtime
-            .exec("SELECT * FROM cold_ingest")
-            .result
-            .records
-            .is_empty());
+        assert!(runtime.rows("SELECT * FROM cold_ingest").is_empty());
     }
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         RedDBServer::new(rt)
     }
 
@@ -2734,11 +2729,7 @@ mod tests {
                 let response = server.handle_query(body.as_bytes().to_vec());
                 assert_eq!(response.status, 400, "{method}: {}", body_str(&response));
                 assert!(body_str(&response).contains("duplicate key violates unique index"));
-                let rows = server
-                    .runtime
-                    .exec("SELECT id, payload FROM unique_http")
-                    .result
-                    .records;
+                let rows = server.runtime.rows("SELECT id, payload FROM unique_http");
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
                 assert_eq!(rows[0].get("payload"), Some(&Value::text("original")));
@@ -2767,9 +2758,9 @@ mod tests {
         let error = server
             .runtime
             .create_rows_batch_prevalidated_with_outputs(CreateRowsBatchInput {
-                collection: "unique_prevalidated".to_string(),
+                collection: "unique_prevalidated".into(),
                 rows: vec![CreateRowInput {
-                    collection: "unique_prevalidated".to_string(),
+                    collection: "unique_prevalidated".into(),
                     fields: vec![("id".to_string(), Value::Integer(1))],
                     ..Default::default()
                 }],
@@ -2858,22 +2849,14 @@ mod tests {
         assert_eq!(retried.status, 200);
         assert!(body_str(&retried).contains(&payload));
         assert_eq!(
-            runtime
-                .exec("SELECT COUNT(*) AS n FROM response_buffers")
-                .result
-                .records[0]
-                .get("n"),
+            runtime.rows("SELECT COUNT(*) AS n FROM response_buffers")[0].get("n"),
             Some(&Value::Integer(1))
         );
         drop(retried);
         if check_writes {
             runtime.exec_params(insert, &[competing_payload]);
             assert_eq!(
-                runtime
-                    .exec("SELECT COUNT(*) AS n FROM response_buffers")
-                    .result
-                    .records[0]
-                    .get("n"),
+                runtime.rows("SELECT COUNT(*) AS n FROM response_buffers")[0].get("n"),
                 Some(&Value::Integer(2))
             );
         }
@@ -4448,7 +4431,7 @@ mod tests {
 
     #[test]
     fn http_prepared_plan_cache_is_strictly_bounded() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let cache = HttpPreparedPlanCache::with_capacity(4);
         for i in 0..10 {
             let sql = format!("SELECT * FROM t_{i} WHERE a = $1 AND b = $2");
@@ -4488,8 +4471,8 @@ mod tests {
             "text/toon, application/json;q=0.8".to_string(),
         );
         let toon_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
+            method: "POST".into(),
+            path: "/v1/query".into(),
             query: std::collections::BTreeMap::new(),
             headers: toon_headers,
             body: select_body.clone(),
@@ -4508,8 +4491,8 @@ mod tests {
         toonl_headers.insert("content-type".to_string(), "application/json".to_string());
         toonl_headers.insert("accept".to_string(), "application/toonl".to_string());
         let toonl_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/query".to_string(),
+            method: "POST".into(),
+            path: "/query".into(),
             query: std::collections::BTreeMap::new(),
             headers: toonl_headers,
             body: select_body.clone(),
@@ -4535,8 +4518,8 @@ mod tests {
             h
         };
         let default_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
+            method: "POST".into(),
+            path: "/v1/query".into(),
             query: BTreeMap::new(),
             headers: json_headers(),
             body: br#"{"query":"SELECT 1 AS n"}"#.to_vec(),
@@ -4559,7 +4542,7 @@ mod tests {
 
         for path in ["/query", "/v1/query"] {
             let ok_resp = server.route(HttpRequest {
-                method: "POST".to_string(),
+                method: "POST".into(),
                 path: path.to_string(),
                 query: query.clone(),
                 headers: headers.clone(),
@@ -4577,8 +4560,8 @@ mod tests {
         let mut bad_headers = json_headers();
         bad_headers.insert("x-reddb-range-trace".to_string(), "not-a-bool".to_string());
         let bad_header_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
+            method: "POST".into(),
+            path: "/v1/query".into(),
             query: BTreeMap::new(),
             headers: bad_headers,
             body: br#"{"query":"SELECT 1"}"#.to_vec(),
@@ -4593,8 +4576,8 @@ mod tests {
         let mut bad_query = BTreeMap::new();
         bad_query.insert("range_trace".to_string(), "maybe".to_string());
         let bad_query_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/query".to_string(),
+            method: "POST".into(),
+            path: "/query".into(),
             query: bad_query,
             headers: json_headers(),
             body: br#"{"query":"SELECT 1"}"#.to_vec(),
@@ -4602,8 +4585,8 @@ mod tests {
         assert_eq!(bad_query_resp.status, 400, "{}", body_str(&bad_query_resp));
 
         let bad_fallback_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
+            method: "POST".into(),
+            path: "/v1/query".into(),
             query: BTreeMap::new(),
             headers: json_headers(),
             body: br#"{"query":"SELECT 1","causal_fallback":"silently_ignore"}"#.to_vec(),

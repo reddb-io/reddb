@@ -177,26 +177,27 @@ pub(super) fn describe_snapshot(
         .collections
         .into_iter()
         .any(|entry| entry.name == collection);
-    if !exists || !collection_is_visible(&collection, visible_collections) {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
-    }
+    crate::bail_if!(
+        !exists || !collection_is_visible(&collection, visible_collections),
+        Query,
+        "COLLECTION_NOT_FOUND: {collection}"
+    );
 
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
         .find(|contract| contract.name == collection)
     else {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
-        )));
+        );
     };
-    if contract.declared_columns.is_empty() {
-        return Err(RedDBError::Query(format!(
-            "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
-        )));
-    }
+    crate::bail_if!(
+        contract.declared_columns.is_empty(),
+        Query,
+        "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
+    );
 
     let schema = Arc::new(
         DESCRIBE_COLUMNS
@@ -240,9 +241,7 @@ fn describe_target_collection(query: &TableQuery) -> RedDBResult<String> {
             op: CompareOp::Eq,
             value: Value::Text(collection),
         }) if column == "collection" => Ok(collection.to_string()),
-        _ => Err(RedDBError::Query(
-            "DESCRIBE requires a collection name".to_string(),
-        )),
+        _ => Err(RedDBError::query("DESCRIBE requires a collection name")),
     }
 }
 
@@ -259,35 +258,34 @@ pub(super) fn show_create_snapshot(
         .into_iter()
         .find(|entry| entry.name == collection);
     let Some(catalog_entry) = catalog_entry else {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
+        crate::bail!(Query, "COLLECTION_NOT_FOUND: {collection}");
     };
-    if !collection_is_visible(&collection, visible_collections) {
-        return Err(RedDBError::Query(format!(
-            "COLLECTION_NOT_FOUND: {collection}"
-        )));
-    }
-    if catalog_entry.model != CollectionModel::TABLE {
-        return Err(RedDBError::Query(format!(
-            "NOT_APPLICABLE: SHOW CREATE TABLE {collection} is only supported for table collections"
-        )));
-    }
+    crate::bail_if!(
+        !collection_is_visible(&collection, visible_collections),
+        Query,
+        "COLLECTION_NOT_FOUND: {collection}"
+    );
+    crate::bail_if!(
+        catalog_entry.model != CollectionModel::TABLE,
+        Query,
+        "NOT_APPLICABLE: SHOW CREATE TABLE {collection} is only supported for table collections"
+    );
 
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
         .find(|contract| contract.name == collection)
     else {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
-        )));
+        );
     };
-    if contract.declared_columns.is_empty() && db.hypertables().get(&collection).is_none() {
-        return Err(RedDBError::Query(format!(
-            "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
-        )));
-    }
+    crate::bail_if!(
+        contract.declared_columns.is_empty() && db.hypertables().get(&collection).is_none(),
+        Query,
+        "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
+    );
     let ddl = runtime
         .table_definition(contract, runtime.caller_is_platform_admin())?
         .to_script();
@@ -310,9 +308,7 @@ fn show_create_target_collection(query: &TableQuery) -> RedDBResult<String> {
             op: CompareOp::Eq,
             value: Value::Text(collection),
         }) if column == "collection" => Ok(collection.to_string()),
-        _ => Err(RedDBError::Query(
-            "SHOW CREATE TABLE requires a table name".to_string(),
-        )),
+        _ => Err(RedDBError::query("SHOW CREATE TABLE requires a table name")),
     }
 }
 
@@ -615,9 +611,7 @@ fn scoped_entity_count(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<
         Some(Value::UnsignedInteger(count)) => Ok(Value::UnsignedInteger(*count)),
         Some(Value::Integer(count)) if *count >= 0 => Ok(Value::UnsignedInteger(*count as u64)),
         None if result.result.records.is_empty() => Ok(Value::UnsignedInteger(0)),
-        _ => Err(RedDBError::Internal(
-            "unexpected catalog COUNT(*) result".into(),
-        )),
+        _ => Err(RedDBError::internal("unexpected catalog COUNT(*) result")),
     }
 }
 

@@ -53,7 +53,7 @@ fn start_transaction_isolation_level_is_accepted() {
 }
 
 fn select_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn text_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -> String {

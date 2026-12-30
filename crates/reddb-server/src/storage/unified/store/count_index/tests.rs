@@ -243,11 +243,10 @@ fn count_parallel_decode_does_not_publish_failed_records() {
             entity: &UnifiedEntity,
             key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
         ) -> Result<Option<usize>, StoreError> {
-            if entity.id.raw() == 32 {
-                return Err(StoreError::Serialization(
-                    "injected projection failure".into(),
-                ));
-            }
+            crate::bail_if!(
+                entity.id.raw() == 32,
+                StoreError::Serialization("injected projection failure".into(),)
+            );
             VisibilityProjection { schema: None }.project(entity, key)
         }
     }

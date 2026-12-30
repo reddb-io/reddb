@@ -94,7 +94,7 @@ fn role(user: &str) -> Role {
 }
 
 fn one_server(auth: &Arc<AuthStore>) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     for (_, create) in TABLES {
         runtime.exec(create);
     }

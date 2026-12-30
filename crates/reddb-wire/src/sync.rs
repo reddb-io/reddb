@@ -33,27 +33,23 @@ fn body(row: &Value) -> Result<Option<&str>, &'static str> {
 
 pub fn reconcile_row(params: &Value) -> Result<RowStep<'_>, &'static str> {
     let drafts = token(params, "drafts")?;
-    if drafts.len() > 63
-        || !drafts.starts_with(|c: char| c.is_ascii_lowercase())
-        || !drafts
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err("invalid local draft table");
-    }
+    crate::bail_if!(
+        drafts.len() > 63
+            || !drafts.starts_with(|c: char| c.is_ascii_lowercase())
+            || !drafts
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid local draft table"
+    );
     let id = token(params, "id")?;
     let server = params.get("server").ok_or("missing server row")?;
-    if token(server, "id")? != id {
-        return Err("unexpected server row");
-    }
+    crate::bail_if!(token(server, "id")? != id, "unexpected server row");
     let revision = token(server, "revision")?;
     let remote_body = body(server)?;
     let expected = match params.get("draft").ok_or("missing draft")? {
         Value::Null => None,
         draft => {
-            if token(draft, "id")? != id {
-                return Err("unexpected local row");
-            }
+            crate::bail_if!(token(draft, "id")? != id, "unexpected local row");
             let base = token(draft, "base_rev")?;
             let local = token(draft, "revision")?;
             let local_body = body(draft)?;

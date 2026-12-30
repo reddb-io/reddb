@@ -225,9 +225,7 @@ fn geo_distance_select_signature(rt: &RedDBRuntime, query: &str) -> Vec<(i64, u6
 }
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
-    rt.exec(query)
-        .result
-        .records
+    rt.rows(query)
         .iter()
         .filter_map(|record| match record.get("op") {
             Some(Value::Text(op)) => Some(op.to_string()),
@@ -1288,9 +1286,7 @@ const GEOFENCE_VERB_POLYGON: &str =
     "POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))";
 
 fn int_ids(rt: &RedDBRuntime, query: &str) -> Vec<i64> {
-    rt.exec(query)
-        .result
-        .records
+    rt.rows(query)
         .iter()
         .map(|record| match record.get("id") {
             Some(Value::Integer(value)) => *value,
@@ -1300,9 +1296,7 @@ fn int_ids(rt: &RedDBRuntime, query: &str) -> Vec<i64> {
 }
 
 fn names(rt: &RedDBRuntime, query: &str) -> Vec<String> {
-    rt.exec(query)
-        .result
-        .records
+    rt.rows(query)
         .iter()
         .map(|record| text_field(record, "name").to_string())
         .collect()
@@ -1784,5 +1778,5 @@ fn retired_rtree_descriptors_are_dropped_on_load() {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     assert!(show_index(&rt, "places", "idx_legacy_spatial").is_none());
     assert!(show_index(&rt, "places", "idx_legacy_rtree").is_none());
-    assert!(rt.exec("SELECT * FROM places").result.records.len() == 3);
+    assert!(rt.rows("SELECT * FROM places").len() == 3);
 }

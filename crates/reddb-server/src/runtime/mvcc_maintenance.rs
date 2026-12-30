@@ -828,10 +828,7 @@ mod tests {
             runtime
         };
         let count = |runtime: &RedDBRuntime, filter: &str| {
-            runtime
-                .exec(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))
-                .result
-                .records[0]
+            runtime.rows(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))[0]
                 .get("n")
                 .unwrap()
                 .display_string()
@@ -1208,7 +1205,7 @@ mod tests {
     fn a_commit_walks_no_collection_it_wrote() {
         use crate::runtime::mvcc::set_current_connection_id;
         use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         for table in ["ledger", "audit"] {
             runtime.exec(&format!(
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
@@ -1529,18 +1526,14 @@ mod tests {
                 other => panic!("{phase} {other:?}"),
             };
             let walked = runtime
-                .exec("SELECT id, grp FROM wide")
-                .result
-                .records
+                .rows("SELECT id, grp FROM wide")
                 .iter()
                 .map(|record| (integer(record.get("id")), integer(record.get("grp"))))
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(&walked, model);
             for grp in [0, 1, 2, 3, 4, 7, 9] {
                 let mut indexed = runtime
-                    .exec(&format!("SELECT id FROM wide WHERE grp = {grp}"))
-                    .result
-                    .records
+                    .rows(&format!("SELECT id FROM wide WHERE grp = {grp}"))
                     .iter()
                     .map(|record| integer(record.get("id")))
                     .collect::<Vec<_>>();
@@ -1554,9 +1547,7 @@ mod tests {
             }
             for id in [5, 105, 205, 305, 405] {
                 let found = runtime
-                    .exec(&format!("SELECT grp FROM wide WHERE id = {id}"))
-                    .result
-                    .records
+                    .rows(&format!("SELECT grp FROM wide WHERE id = {id}"))
                     .first()
                     .map(|record| integer(record.get("grp")));
                 assert_eq!(found, model.get(&id).copied());
@@ -1642,23 +1633,17 @@ mod tests {
         id: i64,
     ) -> (usize, usize, Option<String>) {
         let walked = runtime
-            .exec("SELECT id, grp FROM wide")
-            .result
-            .records
+            .rows("SELECT id, grp FROM wide")
             .iter()
             .filter(|record| {
                 record.get("grp").map(|value| value.display_string()) == Some(grp.to_string())
             })
             .count();
         let indexed = runtime
-            .exec(&format!("SELECT id FROM wide WHERE grp = {grp}"))
-            .result
-            .records
+            .rows(&format!("SELECT id FROM wide WHERE grp = {grp}"))
             .len();
         let by_key = runtime
-            .exec(&format!("SELECT grp FROM wide WHERE id = {id}"))
-            .result
-            .records
+            .rows(&format!("SELECT grp FROM wide WHERE id = {id}"))
             .first()
             .and_then(|record| record.get("grp").map(|value| value.display_string()));
         (walked, indexed, by_key)
@@ -1710,10 +1695,7 @@ mod tests {
             runtime
         };
         let count = |runtime: &RedDBRuntime| {
-            runtime
-                .exec("SELECT COUNT(*) AS n FROM torn")
-                .result
-                .records[0]
+            runtime.rows("SELECT COUNT(*) AS n FROM torn")[0]
                 .get("n")
                 .expect("")
                 .display_string()
@@ -1792,10 +1774,7 @@ mod tests {
                 )
             });
             assert_eq!(count(&recovered), "2050");
-            let changed = recovered
-                .exec("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")
-                .result
-                .records[0]
+            let changed = recovered.rows("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")[0]
                 .get("n")
                 .unwrap()
                 .display_string();
@@ -1897,10 +1876,7 @@ mod tests {
             }
         };
         let count = |runtime: &RedDBRuntime| {
-            runtime
-                .exec("SELECT COUNT(*) AS n FROM crashed")
-                .result
-                .records[0]
+            runtime.rows("SELECT COUNT(*) AS n FROM crashed")[0]
                 .get("n")
                 .unwrap()
                 .display_string()

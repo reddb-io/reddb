@@ -164,9 +164,7 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             panic!();
         }
         let runtime = open(Path::new(&path)).expect("");
-        runtime
-            .execute_query("UPDATE records SET payload = 'committed' WHERE id = 1")
-            .expect("");
+        runtime.exec("UPDATE records SET payload = 'committed' WHERE id = 1");
         std::env::set_var(
             if phase == "before" {
                 "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION"
@@ -215,12 +213,8 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             let runtime = open(&path).expect("");
             assert_rows(&runtime, round != 0);
             if round == 0 {
-                runtime
-                    .execute_query("INSERT INTO records (id,payload) VALUES (1,'duplicate')")
-                    .expect_err("UNIQUE must survive publication recovery");
-                runtime
-                    .execute_query("INSERT INTO records (id,payload) VALUES (3,'progress')")
-                    .expect("");
+                runtime.exec_err("INSERT INTO records (id,payload) VALUES (1,'duplicate')");
+                runtime.exec("INSERT INTO records (id,payload) VALUES (3,'progress')");
             }
             runtime.graceful_shutdown(false).expect("");
             assert!(started.elapsed() < Duration::from_secs(60));

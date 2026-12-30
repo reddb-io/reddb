@@ -75,7 +75,7 @@ fn entity(collection: &str, id: u64, generation: u64) -> UnifiedEntity {
 }
 
 fn seed_with_config(path: &Path, config: UnifiedStoreConfig) {
-    let store = UnifiedStore::open_with_config(path, config).expect("seed configured profile");
+    let store = UnifiedStore::open_with_config(path, config).expect("");
     for collection in COLLECTIONS {
         store.create_collection(collection).unwrap();
         for id in 1..=ROWS {
@@ -117,15 +117,15 @@ fn verify(store: &UnifiedStore, generation: u64) {
             ROWS as usize
         );
         let trees = store.btree_indices.read();
-        let tree = trees.get(collection).expect("persisted tree");
+        let tree = trees.get(collection).expect("");
         let scan = tree
             .range(&1u64.to_be_bytes(), &ROWS.to_be_bytes())
             .unwrap();
-        assert_eq!(scan.len(), ROWS as usize, "leaf chain count: {collection}");
+        assert_eq!(scan.len(), ROWS as usize);
         for (offset, (key, value)) in scan.iter().enumerate() {
             let id = offset as u64 + 1;
             if collection == "keyed" {
-                let manager = store.get_collection(collection).expect("keyed collection");
+                let manager = store.get_collection(collection).expect("");
                 assert_eq!(
                     manager
                         .try_project_key_entity(
@@ -135,7 +135,7 @@ fn verify(store: &UnifiedStore, generation: u64) {
                             128 * 1024,
                             |entity| entity.id
                         )
-                        .expect("verified key index"),
+                        .expect(""),
                     Some(EntityId::new(id))
                 );
                 if generation > 0 {
@@ -148,35 +148,20 @@ fn verify(store: &UnifiedStore, generation: u64) {
                                 128 * 1024,
                                 |_| ()
                             )
-                            .expect("old key absence"),
-                        None,
-                        "an old index must not expose a replaced logical key"
+                            .expect(""),
+                        None
                     );
                 }
             }
-            assert_eq!(*key, id.to_be_bytes(), "leaf chain order: {collection}");
-            assert_eq!(
-                tree.get(key).unwrap().as_ref(),
-                Some(value),
-                "parent traversal disagrees with leaf chain: {collection} id={id}"
-            );
-            let actual = store
-                .get(collection, EntityId::new(id))
-                .expect("physical row");
-            let row = actual.data.as_row().expect("row payload");
+            assert_eq!(*key, id.to_be_bytes());
+            assert_eq!(tree.get(key).unwrap().as_ref(), Some(value));
+            let actual = store.get(collection, EntityId::new(id)).expect("");
+            let row = actual.data.as_row().expect("");
             let expected = Value::text(payload(collection, id, generation));
             if collection == "keyed" {
-                assert_eq!(
-                    row.get_field("key"),
-                    Some(&expected),
-                    "named payload: {collection} id={id} generation={generation}"
-                );
+                assert_eq!(row.get_field("key"), Some(&expected));
             } else {
-                assert_eq!(
-                    row.columns,
-                    [expected],
-                    "payload: {collection} id={id} generation={generation}"
-                );
+                assert_eq!(row.columns, [expected]);
             }
         }
     }
@@ -205,18 +190,9 @@ fn assert_plateau(baseline: Space, now: Space, context: &str) {
 
 fn assert_plateau_within(baseline: Space, now: Space, context: &str, pages: u64) {
     let slack = pages * crate::storage::engine::PAGE_SIZE as u64;
-    assert!(
-        now.data <= baseline.data + slack,
-        "{context}: data grows: {baseline:?} -> {now:?}"
-    );
-    assert!(
-        now.wal <= baseline.wal + slack,
-        "{context}: WAL grows: {baseline:?} -> {now:?}"
-    );
-    assert!(
-        now.allocated <= baseline.allocated + 128 * 1024,
-        "{context}: physical allocation grows: {baseline:?} -> {now:?}"
-    );
+    assert!(now.data <= baseline.data + slack);
+    assert!(now.wal <= baseline.wal + slack);
+    assert!(now.allocated <= baseline.allocated + 128 * 1024);
 }
 
 fn crash(
@@ -249,14 +225,7 @@ fn crash(
         .env(hook.0, "1")
         .output()
         .unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(hook.1),
-        "hook={} generation={generation} grouped={grouped}\nstdout={}\nstderr={}",
-        hook.0,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_eq!(output.status.code(), Some(hook.1));
 }
 
 #[test]
@@ -345,15 +314,8 @@ fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
                     eprintln!("{context} {sample:?}");
                     let scrub = crate::storage::compact::scrub_paged(&path)
                         .unwrap_or_else(|error| panic!("{context}: scrub: {error}"));
-                    assert!(
-                        scrub.trees.findings.is_empty(),
-                        "{context}: {:?}",
-                        scrub.trees.findings
-                    );
-                    assert_eq!(
-                        scrub.unclassified_pages, 0,
-                        "{context}: a page has no owner"
-                    );
+                    assert!(scrub.trees.findings.is_empty());
+                    assert_eq!(scrub.unclassified_pages, 0);
                     if round == 4 {
                         baseline = Some(sample);
                     }

@@ -192,22 +192,19 @@ impl<S: StorageStrategy> Database<S> {
             for contract in deserialize_collection_contracts(&bytes)
                 .map_err(|error| LocalReadError::Catalog(error.to_string()))?
             {
-                if contract
-                    .table_def
-                    .iter()
-                    .flat_map(|table| &table.constraints)
-                    .any(|key| key.constraint_type.is_foreign_key())
-                {
-                    return Err(LocalReadError::Unsupported(
-                        "foreign key databases require the server runtime",
-                    ));
-                }
+                crate::bail_if!(
+                    contract
+                        .table_def
+                        .iter()
+                        .flat_map(|table| &table.constraints)
+                        .any(|key| key.constraint_type.is_foreign_key()),
+                    LocalReadError::Unsupported("foreign key databases require the server runtime",)
+                );
                 let name = contract.name.clone();
-                if contracts.insert(name.clone(), contract).is_some() {
-                    return Err(LocalReadError::Catalog(format!(
-                        "duplicate collection contract: {name}"
-                    )));
-                }
+                crate::bail_if!(
+                    contracts.insert(name.clone(), contract).is_some(),
+                    LocalReadError::Catalog(format!("duplicate collection contract: {name}"))
+                );
             }
         }
         Ok(Self {
@@ -224,13 +221,12 @@ impl<S: StorageStrategy> Database<S> {
 
     fn catalog(&self) -> Result<ScalarResult> {
         self.check_healthy()?;
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.aborted)
-        {
-            return Err(query_error("transaction is aborted; ROLLBACK is required"));
-        }
+        crate::bail_if!(
+            self.transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.aborted),
+            query_error("transaction is aborted; ROLLBACK is required")
+        );
         let (_, contracts) = self.visible()?;
         let mut tables: Vec<_> = contracts.values().collect();
         tables.sort_by(|left, right| left.name.cmp(&right.name));
@@ -266,16 +262,16 @@ impl<S: StorageStrategy> Database<S> {
         scopes: &[ReadScope],
     ) -> Result<ScalarResult> {
         self.check_healthy()?;
-        if parameters.len() > MAX_QUERY_PARAMETERS || scopes.len() > 64 {
-            return Err(query_error("inspection arguments exceed their limit"));
-        }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.aborted)
-        {
-            return Err(query_error("transaction is aborted; ROLLBACK is required"));
-        }
+        crate::bail_if!(
+            parameters.len() > MAX_QUERY_PARAMETERS || scopes.len() > 64,
+            query_error("inspection arguments exceed their limit")
+        );
+        crate::bail_if!(
+            self.transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.aborted),
+            query_error("transaction is aborted; ROLLBACK is required")
+        );
         let statement = reddb_rql::parse_frontend(sql)
             .map_err(LocalReadError::Parse)?
             .into_query_expr();
@@ -287,9 +283,10 @@ impl<S: StorageStrategy> Database<S> {
             ));
         };
         let mut tables = HashSet::new();
-        if scopes.iter().any(|scope| !tables.insert(&scope.table)) {
-            return Err(query_error("duplicate inspection table scope"));
-        }
+        crate::bail_if!(
+            scopes.iter().any(|scope| !tables.insert(&scope.table)),
+            query_error("duplicate inspection table scope")
+        );
         let scope = scopes
             .iter()
             .find(|scope| scope.table == query.table)
@@ -307,16 +304,16 @@ impl<S: StorageStrategy> Database<S> {
         visit: &mut dyn FnMut(&[Value]) -> Result<bool>,
     ) -> Result<StreamQueryResult> {
         self.check_healthy()?;
-        if parameters.len() > MAX_QUERY_PARAMETERS {
-            return Err(query_error("local SQL accepts at most 65536 parameters"));
-        }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.aborted)
-        {
-            return Err(query_error("transaction is aborted; ROLLBACK is required"));
-        }
+        crate::bail_if!(
+            parameters.len() > MAX_QUERY_PARAMETERS,
+            query_error("local SQL accepts at most 65536 parameters")
+        );
+        crate::bail_if!(
+            self.transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.aborted),
+            query_error("transaction is aborted; ROLLBACK is required")
+        );
         let statement = reddb_rql::parse_frontend(sql)
             .map_err(LocalReadError::Parse)?
             .into_query_expr();
@@ -355,9 +352,10 @@ impl<S: StorageStrategy> Database<S> {
         mut insert_rows: Option<&mut InsertRowBuffers>,
     ) -> Result<ScalarResult> {
         self.check_healthy()?;
-        if parameters.len() > MAX_QUERY_PARAMETERS {
-            return Err(query_error("local SQL accepts at most 65536 parameters"));
-        }
+        crate::bail_if!(
+            parameters.len() > MAX_QUERY_PARAMETERS,
+            query_error("local SQL accepts at most 65536 parameters")
+        );
         let statement = match insert_rows.as_deref_mut() {
             Some(rows) => rows.parse_frontend(sql),
             None => reddb_rql::parse_frontend(sql),
@@ -371,18 +369,18 @@ impl<S: StorageStrategy> Database<S> {
             statement,
             QueryExpr::TransactionControl(TxnControl::Rollback)
         ) {
-            if self.transaction.take().is_none() {
-                return Err(query_error("no active transaction"));
-            }
+            crate::bail_if!(
+                self.transaction.take().is_none(),
+                query_error("no active transaction")
+            );
             return Ok(affected(0));
         }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.aborted)
-        {
-            return Err(query_error("transaction is aborted; ROLLBACK is required"));
-        }
+        crate::bail_if!(
+            self.transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.aborted),
+            query_error("transaction is aborted; ROLLBACK is required")
+        );
         match statement {
             QueryExpr::TransactionControl(control) => self.control(control),
             QueryExpr::Table(query) => {
@@ -398,9 +396,7 @@ impl<S: StorageStrategy> Database<S> {
                 }
                 let count = actions.len();
                 if let Some(transaction) = &mut self.transaction {
-                    if transaction.actions.len().checked_add(count).is_none_or(|count| count > super::local_read::LOCAL_READ_ROWS_MAX) {
-                        return Err(LocalReadError::ResourceLimit);
-                    }
+                    crate::bail_if!(transaction.actions.len().checked_add(count).is_none_or(|count| count > super::local_read::LOCAL_READ_ROWS_MAX), LocalReadError::ResourceLimit);
                     self.storage.apply_transaction(&transaction.store, &actions)?;
                     transaction.actions.extend(actions);
                 } else {
@@ -422,9 +418,7 @@ impl<S: StorageStrategy> Database<S> {
     fn control(&mut self, control: TxnControl) -> Result<ScalarResult> {
         match control {
             TxnControl::Begin(None) => {
-                if self.transaction.is_some() {
-                    return Err(query_error("a transaction is already active"));
-                }
+                crate::bail_if!(self.transaction.is_some(), query_error("a transaction is already active"));
                 self.transaction = Some(Transaction {
                     store: self.storage.begin_transaction()?,
                     contracts: self.contracts.clone(),

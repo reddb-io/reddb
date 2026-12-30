@@ -128,11 +128,11 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
                 .head_commit,
             Some(head)
         );
-        assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 1);
+        assert_eq!(runtime.rows("SELECT * FROM items").len(), 1);
         runtime.exec("UPDATE items SET code = 2");
         commit(&runtime);
         assert!(merge(&runtime).expect("").conflicts.is_empty());
-        assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 2);
+        assert_eq!(runtime.rows("SELECT * FROM items").len(), 2);
         clear_current_connection_id();
     }
 }

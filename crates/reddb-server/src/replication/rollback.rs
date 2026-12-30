@@ -40,12 +40,13 @@ pub struct RollbackPlan {
 
 impl RollbackPlan {
     pub fn compute(req: &RollbackRequest) -> Result<Self, RollbackError> {
-        if req.common_point < req.commit_watermark {
-            return Err(RollbackError::WatermarkViolation {
+        crate::bail_if!(
+            req.common_point < req.commit_watermark,
+            RollbackError::WatermarkViolation {
                 common_point: req.common_point,
                 commit_watermark: req.commit_watermark,
-            });
-        }
+            }
+        );
         Ok(Self {
             recover_to_lsn: req.common_point,
             local_frontier: req.local_frontier,
@@ -253,9 +254,7 @@ mod tests {
 
         fn persist_rollback_file(&mut self, tail: &DivergentTail) -> Result<String, String> {
             self.order.push("persist");
-            if self.persist_should_fail {
-                return Err("disk full".to_string());
-            }
+            crate::bail_if!(self.persist_should_fail, "disk full".to_string());
             self.persisted = Some(tail.clone());
             Ok(format!(
                 "/data/rollback/lsn-{}-{}.rbk",
@@ -265,9 +264,7 @@ mod tests {
 
         fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
             self.order.push("recover");
-            if self.recover_should_fail {
-                return Err("history truncated".to_string());
-            }
+            crate::bail_if!(self.recover_should_fail, "history truncated".to_string());
             self.recovered_to = Some(target_lsn);
             Ok(())
         }

@@ -45,13 +45,12 @@ pub(crate) fn serialize_document_body(body: &JsonValue, binary: bool) -> RedDBRe
             let refs: Vec<_> = typed.iter().map(|(key, value)| (*key, value)).collect();
             let mut out = Vec::new();
             document_body_codec::encode(&refs, &mut out).map_err(|err| {
-                RedDBError::Query(format!("failed to encode binary document body: {err}"))
+                crate::err!(Query, "failed to encode binary document body: {err}")
             })?;
             return Ok(out);
         }
     }
-    json_to_vec(body)
-        .map_err(|err| RedDBError::Query(format!("failed to serialize document body: {err}")))
+    json_to_vec(body).map_err(|err| crate::err!(Query, "failed to serialize document body: {err}"))
 }
 
 #[cfg(test)]

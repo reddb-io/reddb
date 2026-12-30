@@ -261,9 +261,8 @@ impl RedDBServer {
         rows: Vec<crate::application::CreateRowInput>,
         auto_embed_json: &JsonValue,
     ) -> HttpResponse {
-        let provider_str = match auto_embed_json.get("provider").and_then(JsonValue::as_str) {
-            Some(p) => p,
-            None => return json_error(400, "auto_embed.provider is required"),
+        let Some(provider_str) = auto_embed_json.get("provider").and_then(JsonValue::as_str) else {
+            return json_error(400, "auto_embed.provider is required");
         };
         let fields: Vec<String> = match auto_embed_json.get("fields").and_then(JsonValue::as_array)
         {
@@ -1134,8 +1133,8 @@ pub(crate) fn process_batch_insert(
         && runtime
             .connection_in_transaction(crate::runtime::execution_context::current_connection_id())
     {
-        return BatchOutcome::from_runtime_error(&crate::api::RedDBError::InvalidOperation(
-            "batch Idempotency-Key is autocommit-only".to_string(),
+        return BatchOutcome::from_runtime_error(&crate::api::RedDBError::invalid_op(
+            "batch Idempotency-Key is autocommit-only",
         ));
     }
     if let Some(key) = cache_key {
@@ -1404,7 +1403,7 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         RedDBServer::new(rt)
     }
 
@@ -1496,7 +1495,7 @@ mod tests {
         for route in ["/collections/prices/kv", "/v1/kv/prices"] {
             for (key, matches) in [("fare.%2A", true), ("fare.%252A", false)] {
                 let response = server.route(HttpRequest {
-                    method: "GET".to_string(),
+                    method: "GET".into(),
                     path: format!("{route}/{key}/watch"),
                     query: BTreeMap::from([("since_lsn".to_string(), "0".to_string())]),
                     headers: BTreeMap::new(),

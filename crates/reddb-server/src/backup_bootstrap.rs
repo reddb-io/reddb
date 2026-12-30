@@ -37,15 +37,16 @@ where
 {
     let credentials_file = env(CREDENTIALS_FILE_VAR).filter(|v| !v.trim().is_empty());
     if let Some(path) = &credentials_file {
-        if !std::path::Path::new(path).is_absolute() {
-            return Err(format!("{CREDENTIALS_FILE_VAR} must be an absolute path"));
-        }
-        if REQUIRED_VARS[3..]
-            .iter()
-            .any(|name| env(name).is_some_and(|v| !v.trim().is_empty()))
-        {
-            return Err("backup credentials file and static keys are mutually exclusive".into());
-        }
+        crate::bail_if!(
+            !std::path::Path::new(path).is_absolute(),
+            format!("{CREDENTIALS_FILE_VAR} must be an absolute path")
+        );
+        crate::bail_if!(
+            REQUIRED_VARS[3..]
+                .iter()
+                .any(|name| env(name).is_some_and(|v| !v.trim().is_empty())),
+            "backup credentials file and static keys are mutually exclusive".into()
+        );
     }
     let required_vars = if credentials_file.is_some() {
         &REQUIRED_VARS[..3]
@@ -114,11 +115,10 @@ where
     let parsed: i128 = trimmed
         .parse()
         .map_err(|_| format!("{PAUSE_ON_LAG_VAR} must be a non-negative integer; got {raw:?}"))?;
-    if parsed < 0 {
-        return Err(format!(
-            "{PAUSE_ON_LAG_VAR} must be >= 0; got {parsed} (negative not allowed)"
-        ));
-    }
+    crate::bail_if!(
+        parsed < 0,
+        format!("{PAUSE_ON_LAG_VAR} must be >= 0; got {parsed} (negative not allowed)")
+    );
     let as_u64 = u64::try_from(parsed)
         .map_err(|_| format!("{PAUSE_ON_LAG_VAR} exceeds u64 range; got {parsed}"))?;
     Ok(as_u64)
@@ -135,11 +135,10 @@ where
     let parsed: i128 = trimmed
         .parse()
         .map_err(|_| format!("{name} must be a positive integer; got {raw:?}"))?;
-    if parsed <= 0 {
-        return Err(format!(
-            "{name} must be > 0; got {parsed} (zero/negative not allowed)"
-        ));
-    }
+    crate::bail_if!(
+        parsed <= 0,
+        format!("{name} must be > 0; got {parsed} (zero/negative not allowed)")
+    );
     let as_u64 =
         u64::try_from(parsed).map_err(|_| format!("{name} exceeds u64 range; got {parsed}"))?;
     Ok(as_u64)

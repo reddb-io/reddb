@@ -730,9 +730,7 @@ mod linux_uring {
             for (idx_u64, res) in cqes {
                 let idx = idx_u64 as usize;
                 let expected = runs[idx].byte_len(page_size);
-                if res < 0 {
-                    return Err(io::Error::from_raw_os_error(-res));
-                }
+                crate::bail_if!(res < 0, io::Error::from_raw_os_error(-res));
                 let got = res as usize;
                 if got < expected {
                     let mut done = got;
@@ -754,12 +752,13 @@ mod linux_uring {
                             }
                             return Err(err);
                         }
-                        if n == 0 {
-                            return Err(io::Error::new(
+                        crate::bail_if!(
+                            n == 0,
+                            io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "unexpected EOF during io_uring coalesced page read",
-                            ));
-                        }
+                            )
+                        );
                         done += n as usize;
                     }
                 }
@@ -852,9 +851,7 @@ impl ReadStreamExecutor {
                 let off = run.byte_offset(page_size) as libc::off_t;
                 let len = run.byte_len(page_size) as libc::off_t;
                 let rc = unsafe { libc::posix_fadvise(fd, off, len, libc::POSIX_FADV_WILLNEED) };
-                if rc != 0 {
-                    return Err(io::Error::from_raw_os_error(rc));
-                }
+                crate::bail_if!(rc != 0, io::Error::from_raw_os_error(rc));
             }
             self.counters.record_runs(runs, false, false);
             Ok(())
@@ -947,12 +944,13 @@ impl ReadStreamExecutor {
                         }
                         return Err(err);
                     }
-                    if n == 0 {
-                        return Err(io::Error::new(
+                    crate::bail_if!(
+                        n == 0,
+                        io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected EOF during preadv coalesced page read",
-                        ));
-                    }
+                        )
+                    );
                     done += n as usize;
                 }
             }

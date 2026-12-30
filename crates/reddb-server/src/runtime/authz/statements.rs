@@ -20,9 +20,9 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let (gname, grole) = current_auth_identity()
-            .ok_or_else(|| RedDBError::Query("GRANT requires an authenticated principal".into()))?;
+            .ok_or_else(|| RedDBError::query("GRANT requires an authenticated principal"))?;
         let tenant = current_tenant();
         let granter = caller_account(&gname);
         let granter_role = grole;
@@ -31,17 +31,12 @@ impl RedDBRuntime {
             actions.push(Action::All);
         } else {
             for kw in &stmt.actions {
-                let a = Action::from_keyword(kw).ok_or_else(|| {
-                    RedDBError::Query(format!("unknown privilege keyword `{}`", kw))
-                })?;
+                let a = Action::from_keyword(kw)
+                    .ok_or_else(|| crate::err!(Query, "unknown privilege keyword `{}`", kw))?;
                 actions.push(a);
             }
         }
-        if stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask) {
-            return Err(RedDBError::Query(
-                "GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`".to_string(),
-            ));
-        }
+        crate::bail_if!(stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask), RedDBError::query("GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`"));
         let _answers = self.forget_answers_after();
         let applied = auth_store
             .as_one_change(|| {
@@ -100,7 +95,7 @@ impl RedDBRuntime {
                 }
                 Ok(applied)
             })
-            .map_err(|e| RedDBError::Query(e.to_string()));
+            .map_err(RedDBError::query);
 
         let applied = applied?;
         tracing::info!(
@@ -131,10 +126,9 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
-        let (gname, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("REVOKE requires an authenticated principal".into())
-        })?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
+        let (gname, grole) = current_auth_identity()
+            .ok_or_else(|| RedDBError::query("REVOKE requires an authenticated principal"))?;
         let granter = caller_account(&gname);
         let granter_role = grole;
         let tenant = current_tenant();
@@ -145,9 +139,8 @@ impl RedDBRuntime {
         } else {
             let mut parsed = Vec::with_capacity(stmt.actions.len());
             for kw in &stmt.actions {
-                let a = Action::from_keyword(kw).ok_or_else(|| {
-                    RedDBError::Query(format!("unknown privilege keyword `{}`", kw))
-                })?;
+                let a = Action::from_keyword(kw)
+                    .ok_or_else(|| crate::err!(Query, "unknown privilege keyword `{}`", kw))?;
                 parsed.push(a);
             }
             parsed
@@ -207,7 +200,7 @@ impl RedDBRuntime {
                 auth_store.delete_unattached_grant_policies(scope)?;
                 Ok(total_removed)
             })
-            .map_err(|e| RedDBError::Query(e.to_string()));
+            .map_err(RedDBError::query);
 
         let total_removed = total_removed?;
         Ok(RuntimeQueryResult::ok_message(
@@ -227,32 +220,27 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
 
-        let (_, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("CREATE USER requires an authenticated principal".into())
-        })?;
-        if grole != crate::auth::Role::Admin {
-            return Err(RedDBError::Query(
-                "CREATE USER requires Admin role".to_string(),
-            ));
-        }
+        let (_, grole) = current_auth_identity()
+            .ok_or_else(|| RedDBError::query("CREATE USER requires an authenticated principal"))?;
+        crate::bail_if!(
+            grole != crate::auth::Role::Admin,
+            RedDBError::query("CREATE USER requires Admin role")
+        );
 
         let role = crate::auth::Role::from_str(&stmt.role)
-            .ok_or_else(|| RedDBError::Query(format!("invalid role `{}`", stmt.role)))?;
-        let actor = current_auth_principal().ok_or_else(|| {
-            RedDBError::Query("CREATE USER requires a credential principal".into())
-        })?;
+            .ok_or_else(|| crate::err!(Query, "invalid role `{}`", stmt.role))?;
+        let actor = current_auth_principal()
+            .ok_or_else(|| RedDBError::query("CREATE USER requires a credential principal"))?;
         let target = crate::auth::UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
         auth_store
             .authorize_account_change(&actor, grole, AccountChange::Create(role), &target)
-            .map_err(|message| {
-                RedDBError::Query(format!("CREATE USER denied by IAM policy: {message}"))
-            })?;
+            .map_err(|message| crate::err!(Query, "CREATE USER denied by IAM policy: {message}"))?;
         let _answers = self.forget_answers_after();
         let user = auth_store
             .create_user_in_tenant(stmt.tenant.as_deref(), &stmt.username, &stmt.password, role)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
 
         let target = crate::auth::UserId::from_parts(user.tenant_id.as_deref(), &user.username);
         tracing::info!(
@@ -283,21 +271,18 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
 
-        let (_, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("ALTER USER requires an authenticated principal".into())
-        })?;
-        if grole != crate::auth::Role::Admin {
-            return Err(RedDBError::Query(
-                "ALTER USER requires Admin role".to_string(),
-            ));
-        }
+        let (_, grole) = current_auth_identity()
+            .ok_or_else(|| RedDBError::query("ALTER USER requires an authenticated principal"))?;
+        crate::bail_if!(
+            grole != crate::auth::Role::Admin,
+            RedDBError::query("ALTER USER requires Admin role")
+        );
 
         let target = UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
-        let actor = current_auth_principal().ok_or_else(|| {
-            RedDBError::Query("ALTER USER requires a credential principal".into())
-        })?;
+        let actor = current_auth_principal()
+            .ok_or_else(|| RedDBError::query("ALTER USER requires a credential principal"))?;
         let mut attrs = auth_store.user_attributes(&target);
         for attr in &stmt.attributes {
             let change = match attr {
@@ -320,7 +305,7 @@ impl RedDBRuntime {
             auth_store
                 .authorize_account_change(&actor, grole, change, &target)
                 .map_err(|message| {
-                    RedDBError::Query(format!("ALTER USER denied by IAM policy: {message}"))
+                    crate::err!(Query, "ALTER USER denied by IAM policy: {message}")
                 })?;
         }
 
@@ -331,16 +316,15 @@ impl RedDBRuntime {
             match a {
                 AlterUserAttribute::ValidUntil(ts) => {
                     let ms = parse_timestamp_to_ms(ts).ok_or_else(|| {
-                        RedDBError::Query(format!("invalid VALID UNTIL timestamp `{ts}`"))
+                        crate::err!(Query, "invalid VALID UNTIL timestamp `{ts}`")
                     })?;
                     attrs.valid_until = Some(ms);
                 }
                 AlterUserAttribute::ConnectionLimit(n) => {
-                    if *n < 0 {
-                        return Err(RedDBError::Query(
-                            "CONNECTION LIMIT must be non-negative".to_string(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        *n < 0,
+                        RedDBError::query("CONNECTION LIMIT must be non-negative")
+                    );
                     attrs.connection_limit = Some(*n as u32);
                 }
                 AlterUserAttribute::SetSearchPath(p) => {
@@ -365,16 +349,16 @@ impl RedDBRuntime {
         let _answers = self.forget_answers_after();
         auth_store
             .set_user_attributes(&target, attrs)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
         if let Some(en) = enable_change {
             auth_store
                 .set_user_enabled(&target, en)
-                .map_err(|e| RedDBError::Query(e.to_string()))?;
+                .map_err(RedDBError::query)?;
         }
         if let Some(new_password) = &new_password_change {
             auth_store
                 .set_password_by_admin(&target, new_password)
-                .map_err(|e| RedDBError::Query(e.to_string()))?;
+                .map_err(RedDBError::query)?;
         }
         #[cfg(not(target_family = "wasm"))]
         if (enable_change == Some(false) || new_password_change.is_some())
@@ -383,7 +367,7 @@ impl RedDBRuntime {
             if let Some(authority) = self.browser_token_authority() {
                 authority
                     .revoke_all_for(&target.username, target.tenant.as_deref())
-                    .map_err(|err| RedDBError::Query(err.to_string()))?;
+                    .map_err(RedDBError::query)?;
             }
         }
         tracing::info!(
@@ -418,23 +402,23 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
-        let mut policy = Policy::from_json_str(json)
-            .map_err(|e| RedDBError::Query(format!("policy parse: {e}")))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
+        let mut policy =
+            Policy::from_json_str(json).map_err(|e| crate::err!(Query, "policy parse: {e}"))?;
         if policy.id != id {
             policy.id = id.to_string();
         }
         let pid = policy.id.clone();
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(&pid)
-                .is_some_and(|existing| existing.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "cannot overwrite a policy owned by another tenant or the platform".into(),
-                ));
-            }
+            crate::bail_if!(
+                auth_store
+                    .get_policy(&pid)
+                    .is_some_and(|existing| existing.tenant.as_ref() != Some(tenant)),
+                RedDBError::query(
+                    "cannot overwrite a policy owned by another tenant or the platform"
+                )
+            );
             policy.tenant = Some(tenant.clone());
         }
         let (actor_name, actor_role) = current_auth_identity()
@@ -454,7 +438,7 @@ impl RedDBRuntime {
         };
         auth_store
             .put_policy_with_control_events(policy, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
 
         let principal = actor_name;
         tracing::info!(
@@ -489,17 +473,15 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(id)
-                .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "cannot drop a policy owned by another tenant or the platform".into(),
-                ));
-            }
+            crate::bail_if!(
+                auth_store
+                    .get_policy(id)
+                    .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant)),
+                RedDBError::query("cannot drop a policy owned by another tenant or the platform")
+            );
         }
         let (actor_name, actor_role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
@@ -518,7 +500,7 @@ impl RedDBRuntime {
         };
         auth_store
             .delete_policy_with_control_events(id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
 
         let principal = actor_name;
         tracing::info!(
@@ -558,7 +540,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let p = match principal {
             PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
                 u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -568,22 +550,22 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         if let (Some(actor_tenant), PrincipalRef::User(user)) = (&tenant, &p) {
-            if user.tenant.as_ref() != Some(actor_tenant) {
-                return Err(RedDBError::Query(
+            crate::bail_if!(
+                user.tenant.as_ref() != Some(actor_tenant),
+                RedDBError::query(
                     "tenant policy administrators cannot attach or detach policies across tenants"
-                        .into(),
-                ));
-            }
+                )
+            );
         }
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(policy_id)
-                .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "tenant administrators can attach or detach only tenant-owned policies".into(),
-                ));
-            }
+            crate::bail_if!(
+                auth_store
+                    .get_policy(policy_id)
+                    .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant)),
+                RedDBError::query(
+                    "tenant administrators can attach or detach only tenant-owned policies"
+                )
+            );
         }
         let pretty_target = principal_label(principal);
         let (actor_name, actor_role) = current_auth_identity()
@@ -603,7 +585,7 @@ impl RedDBRuntime {
         };
         auth_store
             .attach_policy_with_control_events(p, policy_id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
 
         let principal_str = actor_name;
         tracing::info!(
@@ -644,7 +626,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let p = match principal {
             PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
                 u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -654,22 +636,22 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         if let (Some(actor_tenant), PrincipalRef::User(user)) = (&tenant, &p) {
-            if user.tenant.as_ref() != Some(actor_tenant) {
-                return Err(RedDBError::Query(
+            crate::bail_if!(
+                user.tenant.as_ref() != Some(actor_tenant),
+                RedDBError::query(
                     "tenant policy administrators cannot attach or detach policies across tenants"
-                        .into(),
-                ));
-            }
+                )
+            );
         }
         if let Some(tenant) = &tenant {
-            if auth_store
-                .get_policy(policy_id)
-                .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant))
-            {
-                return Err(RedDBError::Query(
-                    "tenant administrators can attach or detach only tenant-owned policies".into(),
-                ));
-            }
+            crate::bail_if!(
+                auth_store
+                    .get_policy(policy_id)
+                    .is_some_and(|policy| policy.tenant.as_ref() != Some(tenant)),
+                RedDBError::query(
+                    "tenant administrators can attach or detach only tenant-owned policies"
+                )
+            );
         }
         let pretty_target = principal_label(principal);
         let (actor_name, actor_role) = current_auth_identity()
@@ -689,7 +671,7 @@ impl RedDBRuntime {
         };
         auth_store
             .detach_policy_with_control_events(p, policy_id, &control)
-            .map_err(|e| RedDBError::Query(e.to_string()))?;
+            .map_err(RedDBError::query)?;
 
         let principal_str = actor_name;
         tracing::info!(
@@ -731,7 +713,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
 
         let pols: Arc<[Arc<crate::auth::policies::Policy>]> = match filter {
             None => auth_store.list_policies().into(),
@@ -781,17 +763,13 @@ impl RedDBRuntime {
         }
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "show_policies",
-            engine: "iam-policies",
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "show_policies",
+            "iam-policies",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn execute_show_effective_permissions(
@@ -810,7 +788,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,
@@ -853,17 +831,13 @@ impl RedDBRuntime {
         }
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "show_effective_permissions",
-            engine: "iam-policies",
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "show_effective_permissions",
+            "iam-policies",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn execute_lint_policy(
@@ -884,10 +858,10 @@ impl RedDBRuntime {
                     .auth_store
                     .read()
                     .clone()
-                    .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+                    .ok_or_else(|| RedDBError::query("auth store not configured"))?;
                 let policy = auth_store
                     .get_policy(id)
-                    .ok_or_else(|| RedDBError::Query(format!("policy `{id}` not found")))?;
+                    .ok_or_else(|| crate::err!(Query, "policy `{id}` not found"))?;
                 policy.to_json_string()
             }
         };
@@ -945,17 +919,13 @@ impl RedDBRuntime {
             COLUMNS.iter().map(|c| c.to_string()).collect(),
         );
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "lint_policy",
-            engine: "iam-policies",
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "lint_policy",
+            "iam-policies",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn execute_migrate_policy_mode(
@@ -973,22 +943,19 @@ impl RedDBRuntime {
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
         let parsed = PolicyEnforcementMode::parse(target).ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "MIGRATE POLICY MODE: invalid target `{target}` (expected `policy_only`)"
-            ))
+            )
         })?;
-        if parsed != PolicyEnforcementMode::PolicyOnly {
-            return Err(RedDBError::Query(format!(
-                "MIGRATE POLICY MODE: target `{target}` is not supported — only `policy_only` may be migrated to via this command"
-            )));
-        }
+        crate::bail_if!(parsed != PolicyEnforcementMode::PolicyOnly, Query, "MIGRATE POLICY MODE: target `{target}` is not supported — only `policy_only` may be migrated to via this command");
 
         let auth_store = self
             .inner
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let resources: Vec<ResourceRef> = snapshot
             .collections
@@ -1047,16 +1014,14 @@ impl RedDBRuntime {
             } else {
                 String::new()
             };
-            return Err(RedDBError::Query(format!(
-                "MIGRATE POLICY MODE refused: {n} principal/action/resource pair(s) would lose access under `policy_only`. Run `MIGRATE POLICY MODE TO '{target}' DRY RUN` to inspect. Sample: {summary}{more}",
-                n = deltas.len(),
-            )));
+            crate::bail!(Query, "MIGRATE POLICY MODE refused: {n} principal/action/resource pair(s) would lose access under `policy_only`. Run `MIGRATE POLICY MODE TO '{target}' DRY RUN` to inspect. Sample: {summary}{more}",
+                n = deltas.len(),);
         }
         if !dry_run {
             let _answers = self.forget_answers_after();
             auth_store
                 .try_set_enforcement_mode(parsed)
-                .map_err(|error| RedDBError::Query(error.to_string()))?;
+                .map_err(RedDBError::query)?;
         }
 
         const COLUMNS: [&str; 5] = [
@@ -1091,17 +1056,13 @@ impl RedDBRuntime {
             COLUMNS.iter().map(|c| c.to_string()).collect(),
         );
         result.records = records;
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "migrate_policy_mode",
-            engine: "iam-policies",
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "migrate_policy_mode",
+            "iam-policies",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 
     pub(crate) fn execute_simulate_policy(
@@ -1123,7 +1084,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+            .ok_or_else(|| RedDBError::query("auth store not configured"))?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,
@@ -1173,17 +1134,13 @@ impl RedDBRuntime {
         );
         let mut result = crate::storage::query::unified::UnifiedResult::empty();
         result.records = vec![rec];
-        Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "simulate_policy",
-            engine: "iam-policies",
+        Ok(RuntimeQueryResult::select(
+            query.to_string(),
+            reddb_rql::modes::QueryMode::Sql,
+            "simulate_policy",
+            "iam-policies",
             result,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        })
+        ))
     }
 }
 
@@ -1267,7 +1224,7 @@ mod b178_tests {
     }
 
     fn setup(boss_policy: &str) -> (RedDBRuntime, Arc<AuthStore>) {
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE b178_own (id INTEGER)",
             "INSERT INTO b178_own (id) VALUES (1)",
@@ -1376,7 +1333,7 @@ mod b178_tests {
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("")
         };
 
-        let rt = RedDBRuntime::in_memory().expect("");
+        let rt = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE b393_people (id INTEGER, email TEXT MASKED WITH EMAIL)",
             "INSERT INTO b393_people (id, email) VALUES (1, 'one@example.com')",

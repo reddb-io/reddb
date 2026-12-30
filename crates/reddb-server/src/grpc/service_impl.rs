@@ -4604,7 +4604,7 @@ mod tests {
             (Some("127.0.0.1:4000"), false, true),
             (Some("[::1]:4000"), false, true),
         ] {
-            let runtime = RedDBRuntime::in_memory().expect("");
+            let runtime = RedDBRuntime::mem();
             let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
                 enabled: true,
                 require_auth: true,
@@ -5407,7 +5407,7 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_admin_cannot_create_platform_user() {
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -5459,7 +5459,7 @@ mod tests {
                 .expect("");
         }
         GrpcRuntime {
-            runtime: RedDBRuntime::in_memory().expect(""),
+            runtime: RedDBRuntime::mem(),
             auth_store,
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
@@ -5875,7 +5875,7 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE pay (n INT, email TEXT)",
             "INSERT INTO pay (n, email) VALUES (1, 'a@example.com')",
@@ -6111,7 +6111,7 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         for statement in [
             "CREATE GRAPH b163_g",
             "INSERT INTO b163_g NODE (label, node_type) VALUES ('b163_label', 'person')",
@@ -6200,7 +6200,7 @@ mod tests {
     #[tokio::test]
     async fn create_kv_stores_the_same_values_as_http() {
         use reddb_types::Value;
-        let runtime = RedDBRuntime::in_memory().expect("");
+        let runtime = RedDBRuntime::mem();
         let http = crate::server::RedDBServer::new(runtime.clone());
         let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let create = |payload: String| {

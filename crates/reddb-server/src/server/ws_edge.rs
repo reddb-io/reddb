@@ -162,9 +162,8 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let mut reader = WsFrameReader::new();
-    let preamble = match reader.read_exact_bytes(&mut socket, 2).await {
-        Some(bytes) => bytes,
-        None => return close_ws(socket).await,
+    let Some(preamble) = reader.read_exact_bytes(&mut socket, 2).await else {
+        return close_ws(socket).await;
     };
     if preamble[0] != REDWIRE_MAGIC {
         return close_ws(socket).await;
@@ -177,42 +176,37 @@ where
     if backend.write_all(&[REDWIRE_MAGIC, minor]).await.is_err() {
         return close_ws(socket).await;
     }
-    let our_hello = match build_client_hello_frame(
+    let Ok(our_hello) = build_client_hello_frame(
         ui_hello.correlation_id,
         ["bearer", "anonymous"],
         0,
         Some("red-ui-bridge"),
-    ) {
-        Ok(frame) => frame,
-        Err(_) => return close_ws(socket).await,
+    ) else {
+        return close_ws(socket).await;
     };
     if write_frame_async(&mut backend, &our_hello).await.is_err() {
         return close_ws(socket).await;
     }
-    let ack = match read_frame_async(&mut backend).await {
-        Ok(frame) => frame,
-        Err(_) => return close_ws(socket).await,
+    let Ok(ack) = read_frame_async(&mut backend).await else {
+        return close_ws(socket).await;
     };
     if send_frame(&mut socket, &ack).await.is_err() {
         return;
     }
-    let ui_auth = match reader.read_frame(&mut socket).await {
-        Some(frame) => frame,
-        None => return close_ws(socket).await,
+    let Some(ui_auth) = reader.read_frame(&mut socket).await else {
+        return close_ws(socket).await;
     };
-    let bearer = match build_auth_response_frame(
+    let Ok(bearer) = build_auth_response_frame(
         ui_auth.correlation_id,
         build_auth_response_bearer_payload(token),
-    ) {
-        Ok(frame) => frame,
-        Err(_) => return close_ws(socket).await,
+    ) else {
+        return close_ws(socket).await;
     };
     if write_frame_async(&mut backend, &bearer).await.is_err() {
         return close_ws(socket).await;
     }
-    let auth_reply = match read_frame_async(&mut backend).await {
-        Ok(frame) => frame,
-        Err(_) => return close_ws(socket).await,
+    let Ok(auth_reply) = read_frame_async(&mut backend).await else {
+        return close_ws(socket).await;
     };
     if send_frame(&mut socket, &auth_reply).await.is_err() {
         return;

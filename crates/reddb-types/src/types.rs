@@ -1450,15 +1450,11 @@ pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
     let mut offset = 0;
 
     loop {
-        if offset >= data.len() {
-            return Err(ValueError::TruncatedData);
-        }
+        crate::bail_if!(offset >= data.len(), ValueError::TruncatedData);
         let byte = data[offset];
         offset += 1;
 
-        if shift >= 64 {
-            return Err(ValueError::VarintOverflow);
-        }
+        crate::bail_if!(shift >= 64, ValueError::VarintOverflow);
 
         result |= ((byte & 0x7F) as u64) << shift;
         shift += 7;
@@ -1540,9 +1536,7 @@ impl Row {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<(Self, usize), ValueError> {
-        if data.is_empty() {
-            return Err(ValueError::EmptyData);
-        }
+        crate::bail_if!(data.is_empty(), ValueError::EmptyData);
 
         let (column_count, mut offset) = read_varint(data)?;
         let mut values = Vec::with_capacity(column_count as usize);

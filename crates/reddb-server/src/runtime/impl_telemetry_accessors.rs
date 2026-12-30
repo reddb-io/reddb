@@ -83,7 +83,7 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .ensure_pager_writeback_available()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.check_room_on_disk(kind)?;
         self.validated_request_commit_policy(None).map(|_| ())
     }
@@ -231,9 +231,7 @@ impl RedDBRuntime {
     pub fn check_batch_size(&self, requested: usize) -> RedDBResult<()> {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
-            return Err(RedDBError::QuotaExceeded(format!(
-                "payload:max_batch_size:{requested}:{max}"
-            )));
+            crate::bail!(QuotaExceeded, "payload:max_batch_size:{requested}:{max}");
         }
         Ok(())
     }
@@ -250,11 +248,11 @@ impl RedDBRuntime {
             return Ok(());
         };
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if current > limit {
-            return Err(RedDBError::QuotaExceeded(format!(
-                "storage:max_db_size_bytes:{current}:{limit}"
-            )));
-        }
+        crate::bail_if!(
+            current > limit,
+            QuotaExceeded,
+            "storage:max_db_size_bytes:{current}:{limit}"
+        );
         Ok(())
     }
 
