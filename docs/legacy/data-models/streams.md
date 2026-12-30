@@ -5,211 +5,181 @@ between them is intentional — collapsing them into one overloaded
 abstraction would force users to opt out of behavior they didn't
 ask for. See
 [ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
+and
+[ADR 0090](../../../.red/adr/0090-durable-streams-architecture.md)
 for the architectural rationale.
 
 | Primitive                  | Replay | ACK / DLQ | Consumer offsets | Per-message state              | Typical use                                  |
 | -------------------------- | :----: | :-------: | :--------------: | ------------------------------ | -------------------------------------------- |
 | **Queue**                  |   N    |     Y     |        N         | Pending delivery, ACK, retries | Work distribution, durable jobs              |
-| **Durable stream**         |   Y    |     N     |        Y         | Append-only log + offsets      | Event sourcing, audit logs, future CDC       |
+| **Durable stream**         |   Y    |     N     |        Y         | Partitioned append-only log    | Event sourcing, continuous pipelines, CDC    |
 | **Ephemeral notification** |   N    |     N     |        N         | None — fire and forget         | Live UI hints, "deployed", "config reloaded" |
 
-This page covers both:
+Durable streams unify RedDB's `CollectionModel::Stream` (ADR 0087) with a
+WAL-persisted, replicated, multi-partition log engine (ADR 0090 / issue #2344):
 
-1. **The Layer 1 `Stream` core collection model (ADR 0087)** — durable, replicated, append-only time-ordered log collections created via SQL (`CREATE COLLECTION <name> KIND stream`) and surfaced in `red.collections` (`model = 'stream'`, `profile = 'standard'`, `traits` includes `append_only` and optional `retention`).
-2. **The in-process `StreamRegistry` offset primitive** (PRD #718 / issue #721) — explicit monotonic offset windows and per-consumer saved offsets.
+- **Partitioned monotonic offsets** (`1..N` per partition) that survive restarts and
+  are never renumbered by retention or log compaction.
+- **Kafka `read_committed` visibility-order guarantee (LSO fence)**: concurrent
+  writers and explicit `BEGIN ... COMMIT` / `ROLLBACK` transactions can never
+  expose offset `N+1` while offset `N` is still uncommitted.
+- **Universal typed payloads**: stream vectors (`VECTOR(...)`), raw binary blobs
+  (`X'...'` / `BLOB('...')` / RedWire binary frames), structured SQL table rows
+  (`INSERT INTO <stream>`), JSON objects, strings, or primitives.
+- **Continuous consumer groups**: cooperative partition leasing across multiple
+  consumers, durable monotonic offset commits, `AUTO_COMMIT`, `SEEK` replay
+  (`EARLIEST`, `LATEST`, `OFFSET`, `TIMESTAMP`), live `WAIT` tailing, and
+  RedWire credit-based push-prefetch streaming (`StreamSubscribe`).
+- **Retention, compaction, idempotency, and atomic CDC**: `RETENTION`, `MAX_EVENTS`,
+  `MAX_BYTES`, `CLEANUP COMPACT` / `COMPACT_DELETE`, producer `DEDUP`, and
+  `WITH EVENTS ... TARGET STREAM <name>`.
 
-## Stream Collection Model (`CREATE COLLECTION ... KIND stream`)
-
-Under ADR 0087, `Stream` is one of RedDB's 8 core collection models (`CollectionModel::Stream`). Creating a stream collection automatically enables `append_only` (rejecting `UPDATE`/`DELETE`) and automatic timestamps (`timestamps_enabled = true`):
+## Creating and Configuring Streams
 
 ```sql
--- Create a durable append-only stream collection
-CREATE COLLECTION order_events KIND stream;
+-- Dedicated DDL (partitions default to 1, max 1024; monotonically growable via ALTER STREAM)
+CREATE STREAM order_events
+    PARTITIONS 4
+    RETENTION 7 d
+    MAX_EVENTS 1000000
+    MAX_BYTES 512 MB
+    CLEANUP COMPACT_DELETE
+    DEDUP_WINDOW 5 m
+    DESCRIPTION 'Canonical order lifecycle stream';
 
--- Attach ordered retention (swept strictly on Range Owners in cluster mode)
-ALTER COLLECTION order_events SET RETENTION 7 d;
+-- Polymorphic ADR 0087 syntax creates the exact same CollectionModel::Stream contract
+CREATE COLLECTION app_events KIND stream;
 
--- Append events via ordinary SQL INSERT. With a retention period, always set created_at:
--- without it, the row is stored but doesn't appear in SELECT.
-INSERT INTO order_events (created_at, order_id, status) VALUES (NOW(), 'ord-42', 'placed');
-INSERT INTO order_events (created_at, order_id, status) VALUES (NOW(), 'ord-42', 'paid');
+-- Scale partitions up or update policies online (partition shrinking is rejected)
+ALTER STREAM order_events SET PARTITIONS 8 RETENTION 14 d;
+ALTER STREAM order_events UNSET MAX_EVENTS;
 
--- Read in order
-SELECT rid, created_at, order_id, status
-FROM order_events
-ORDER BY rid ASC;
-
--- Inspect in the catalog (model = 'stream', profile = 'standard', traits = ['append_only', 'retention'])
-SELECT name, model, profile, traits
-FROM red.collections
-WHERE model = 'stream';
+SHOW STREAMS;
+TRUNCATE STREAM order_events;
+DROP STREAM IF EXISTS order_events;
 ```
 
-Stream collections participate in WAL durability, RF=3 cluster replication, `DROP COLLECTION` / `TRUNCATE COLLECTION`, and Tier B SQL approximate analytics (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `HLL_STATE`, `TDIGEST_STATE`).
+Streams are unconditionally `append_only`: `UPDATE`, `DELETE`, and
+`ALTER TABLE ... SET APPEND_ONLY = false` are rejected.
 
-## In-Process Offset Registry Contract (`StreamRegistry`)
+## Appending Any Payload Type
 
-A durable stream is an append-only event log. The engine assigns a
-monotonic `offset: u64` to each appended event and never reuses or
-rewrites those offsets — even retention pruning only advances the
-head, leaving surviving events at their original positions.
-Consumers read by supplying an offset window and save their own
-progress separately. The engine never tracks per-message delivery
-state, never times out a delivery, never requires ACK or NACK, and
-never moves a message to a dead-letter queue. If your use case
-needs any of that, you want a queue, not a stream.
+```sql
+-- JSON / text with key-hashed partition routing, headers, and idempotent DEDUP
+STREAM APPEND order_events
+    KEY 'ord-42'
+    HEADERS '{"trace":"t1"}'
+    DEDUP 'req-42'
+    '{"status":"placed","total":99.5}';
 
-### Event shape
+-- Atomic multi-entry batch (one WAL commit)
+STREAM APPEND BATCH order_events (
+    KEY 'ord-42' '{"status":"paid"}',
+    PARTITION 2 '{"status":"shipped"}'
+);
 
-```rust
-pub struct StreamEvent {
-    pub scope: StreamScope,
-    pub stream: String,
-    pub key: Option<String>,   // optional stream-identity / row-key
-    pub payload: String,       // opaque UTF-8 (typically JSON)
-    pub offset: u64,           // engine-assigned, monotonic
-    pub appended_at_ms: u128,
-}
+-- Vector stream (e.g. live embedding pipeline)
+CREATE STREAM emb_stream PARTITIONS 4;
+STREAM APPEND emb_stream KEY 'doc-1' VECTOR(0.1, 0.25, -0.5);
+
+-- Raw binary / blob stream (e.g. media chunks, telemetry frames)
+CREATE STREAM bin_stream;
+STREAM APPEND bin_stream X'DEADBEEF';
+STREAM APPEND bin_stream BLOB('01020304');
+
+-- Structured table-row stream via ordinary SQL INSERT (also allocates offsets & wakes live readers)
+INSERT INTO order_events (key, order_id, total) VALUES ('ord-43', 43, 120.0);
+SELECT offset, partition, key, payload FROM order_events ORDER BY offset ASC;
 ```
 
-`key` is opaque to the engine in this slice. It exists so that a
-future materialized-CDC slice can populate streams from a table's
-mutation tail with `key = primary key` and `payload = row JSON`
-without changing the public event type.
+## Reading, Live Tailing, Consumer Groups, and Replay
 
-### Append
+```sql
+-- Direct offset / timestamp range reads (pure read — never consumes or deletes)
+STREAM READ order_events PARTITION 0 FROM 1 LIMIT 100 MAX_BYTES 1 MB;
+STREAM READ order_events FROM TIMESTAMP 1700000000000 LIMIT 50;
 
-```rust
-let offset = registry.append(
-    StreamScope::Tenant("acme".into()),
-    "orders",
-    Some("order:42".into()),
-    r#"{"status":"placed"}"#,
-    now_ms,
-)?;
-// offset == 1 for the first append, 2 for the next, ...
+-- Consumer groups with cooperative partition assignment and live WAIT tailing
+STREAM GROUP CREATE order_events billing FROM EARLIEST;
+STREAM READ order_events GROUP billing CONSUMER worker_1 LIMIT 100 WAIT 5 s;
+STREAM READ order_events GROUP billing CONSUMER worker_2 LIMIT 100 WAIT 5 s;
+
+-- Monotonic durable commit (stale retries never rewind; SAVE OFFSET alias supported)
+STREAM COMMIT OFFSET order_events GROUP billing PARTITION 0 OFFSET 42;
+STREAM GET OFFSET order_events GROUP billing;
+
+-- Instant replay / skip via SEEK
+STREAM SEEK order_events GROUP billing TO EARLIEST;
+STREAM SEEK order_events GROUP billing PARTITION 0 TO OFFSET 10;
+STREAM SEEK order_events GROUP billing TO TIMESTAMP 1700000000000;
+STREAM GROUP DROP order_events billing;
 ```
 
-### Read
+## Retention, Compaction, and Manual Trimming
 
-`read_since(scope, name, from, limit)` returns up to `limit` events
-with `offset >= from`. Pure read — does not consume, lease, advance
-the consumer's saved offset, or leave pending delivery state
-behind. Re-reading the same window returns the same events.
-
-```rust
-let events = registry.read_since(&scope, "orders", saved + 1, 100)?;
+```sql
+STREAM TRIM order_events PARTITION 0 MIN_OFFSET 1000;
+STREAM TRIM order_events MAX_EVENTS 50000;
+STREAM TRIM order_events MAX_BYTES 128 MB;
+STREAM TRIM order_events COMPACT;
+STREAM LEN order_events;
 ```
 
-If `from` is below the current head (because retention has pruned
-older events), the returned slice simply starts at the head with
-no error. Operators detect lag by comparing `get_offset(consumer)`
-against the descriptor's `head_offset`.
+Retention and compaction never renumber surviving offsets. If retention advances
+past a slow consumer group's `committed_offset`, the next read begins at the
+new `head_offset` and `red.stream_groups.expired_gap` /
+`reddb_stream_consumer_expired_gap` immediately reports the exact number of
+skipped events.
 
-### Per-consumer offsets
+## Transactional Materialized CDC (`WITH EVENTS ... TARGET STREAM`)
 
-```rust
-registry.save_offset(&scope, "orders", "billing-svc", last_processed)?;
-let resume_from = registry.get_offset(&scope, "orders", "billing-svc")? + 1;
+Mirror any table's `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `DROP` events
+atomically into a durable stream inside the same transaction:
+
+```sql
+CREATE TABLE orders (id INT PRIMARY KEY, status TEXT)
+    WITH EVENTS (INSERT, UPDATE, DELETE) TARGET STREAM orders_cdc;
+
+-- Commit exposes both the row and the CDC stream record; rollback aborts both.
+BEGIN;
+INSERT INTO orders (id, status) VALUES (1, 'placed');
+COMMIT;
+
+STREAM READ orders_cdc FROM 1 LIMIT 10;
 ```
 
-`save_offset` is **monotonic**: a smaller or equal offset is
-dropped silently and the previously-saved value is returned. This
-makes the operation safe to retry on duplicate or stale "I'm done
-with offset N" notifications — a consumer can never rewind past
-events it already finished. `get_offset` returns `0` for consumers
-that have never saved (offset `0` is the reserved "no progress
-yet" sentinel since the first real event is at offset `1`).
+## Introspection and Prometheus Metrics
 
-### Discovery
+Three virtual tables under the `red` schema expose live stream metadata and lag:
 
-```rust
-registry.create_stream(scope, "orders", StreamRetention::default())?;
-let listed: Vec<StreamDescriptor> = registry.list_streams(&scope);
-let one: Option<StreamDescriptor> = registry.describe(&scope, "orders");
-```
+- `red.streams` — stream config (`partitions`, `cleanup_policy`, `max_events`, `max_bytes`, `retention_ms`, `dedup_window_ms`) and aggregate `event_count` / `bytes_estimated`.
+- `red.stream_partitions` — per-partition `head_offset`, `tail_offset`, `last_stable_offset`, `event_count`, `bytes_estimated`, and timestamp bounds.
+- `red.stream_groups` — per-`(stream, group_name, partition)` `committed_offset`, `last_stable_offset`, `lag`, `expired_gap`, and active `owner_consumer`.
 
-`StreamDescriptor` carries the stream's name, retention contract,
-`head_offset`, `tail_offset`, and `event_count`. While `CollectionModel::Stream`
-(`CREATE COLLECTION <name> KIND stream`) is live in SQL and `red.collections`,
-the dedicated offset-oriented SQL verbs (`CREATE STREAM`, `STREAM APPEND`,
-`STREAM READ FROM`) and `red.streams` view on top of `StreamRegistry` are
-tracked as a follow-up slice.
+Prometheus `/metrics` exports `reddb_stream_appends_total`,
+`reddb_stream_append_bytes_total`, `reddb_stream_reads_total`,
+`reddb_stream_dedup_hits_total`, `reddb_stream_retention_trimmed_total`,
+`reddb_stream_compacted_total`, `reddb_stream_wait_active`,
+`reddb_stream_consumer_lag`, and `reddb_stream_consumer_expired_gap`.
 
-## Retention contract (first cut)
+## RedWire Express Binary Streaming
 
-Each stream carries a `StreamRetention { max_events, max_age_ms }`
-declaration. Both fields are independently optional; the default
-is an unbounded log.
+For Kafka-class throughput and zero-polling continuous delivery, RedWire
+advertises `FEATURE_DURABLE_STREAM` (`0x0000_0040`) with five parser-bypass
+binary opcodes (`0x37..=0x3B`):
 
-- `max_events: Option<usize>` — drop the oldest events so the log
-  never exceeds N entries.
-- `max_age_ms: Option<u64>` — drop events older than
-  `now - max_age_ms`.
+- `StreamAppend` (`0x37`) — binary single/batch append carrying native `Null`,
+  `Text`, `Bytes` (raw binary), `Json`, `Vector` (`f32`), `Integer`, `Float`,
+  and `Bool` payloads.
+- `StreamFetch` (`0x38`) — binary range fetch with optional `WAIT` and `AUTO_COMMIT`.
+- `StreamCommitOffset` (`0x39`) — binary monotonic commit with optional credit refill.
+- `StreamSubscribe` (`0x3A`) / `StreamEventPush` (`0x3B`) — persistent
+  credit-paced (or firehose) server-push subscription over a multiplexed
+  `stream_id`, cancelled cleanly via `StreamCancel`.
 
-Caps compose by AND (the stricter one wins). Retention runs at
-append time, after the new event is inserted, so the just-appended
-event is always retained even when it pushes the head past the cap.
-The pass never rewrites the offset of surviving events — offsets
-remain sparse once the head moves forward.
+## Transport Availability
 
-Consumer offsets are **not** reset by retention. A consumer whose
-saved offset has fallen below the current head will simply skip
-the truncated prefix on the next `read_since` call; the engine
-does not raise an error for "consumer lagged past retention".
-Operators who care about that condition should monitor
-`descriptor.head_offset - get_offset(consumer)` themselves.
-
-## Authorization model
-
-Mirrors the [notification primitive](notifications.md): the
-registry does not consult policies directly — it asks the calling
-transport "does this principal hold the cross-tenant capability?"
-and trusts the answer. Transports evaluate the policy gate before
-calling `*_authorized` entry points.
-
-Two actions are added to the action catalog:
-
-- `stream` — append, read, and offset-save on streams in the
-  principal's own tenant. Required for every stream operation.
-- `stream:cross-tenant` — additionally required when the target
-  scope differs from the principal's tenant (including the
-  platform-global namespace).
-
-Operators who want to forbid cross-tenant stream access can rely
-on the default: without an explicit allow, the registry returns
-`StreamError::CrossTenantDenied`.
-
-## Future materialized CDC
-
-Materialized change-data-capture — populating a stream from a
-table's mutation tail with one event per row change — is
-intentionally future work. The current event shape (`scope`,
-`stream`, `key`, `payload`, `offset`, `appended_at_ms`) is the
-standard CDC log shape, so a later slice can light it up without
-changing the public type. The `WITH EVENTS … TARGET STREAM <name>`
-DDL form, the on-startup catch-up scan, and the
-exactly-once-per-table-mutation guarantee are all deferred.
-
-## Transport availability
-
-- **Stream collection model (`CREATE COLLECTION <name> KIND stream`, `INSERT`, `SELECT`, `ALTER COLLECTION ... SET RETENTION`, `DROP/TRUNCATE COLLECTION`)** is available over all SQL-capable transports (HTTP, RedWire, gRPC, Postgres-wire) and appears in `red.collections` (`model = 'stream'`).
-- **Explicit offset-oriented stream commands (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`)** over `StreamRegistry` remain deferred to a later slice of PRD #718 — the in-process registry contract is stable so transports can wire on top without changing the public event type. See [Event Workflow](event-workflow.md#transport-availability) for the cross-primitive matrix.
-
-Streams remain distinct from queues on the wire as well as in semantics: a
-queue read produces pending delivery state, while a stream read advances or
-records an offset. A future transport binding will preserve that boundary
-rather than overload queue commands.
-
-## What this primitive is NOT
-
-- **Not a queue** — no per-message delivery state, no ACK/NACK,
-  no DLQ, no timeout-driven redelivery. Use a queue if any of
-  that matters.
-- **Not an ephemeral notification** — streams are durable and
-  replayable; the consumer's offset is the contract for "where I
-  am". Offline-replay use cases that *don't* need durability
-  should use [ephemeral notifications](notifications.md) instead.
-- **Not a cross-process bus** — this slice is in-process. A
-  follow-up slice under the same PRD wires the log to disk-backed
-  storage; the public contract above does not change.
+All durable stream DDL and `STREAM *` SQL commands are live across HTTP,
+RedWire, gRPC, and Postgres-wire. Express binary `StreamAppend`, `StreamFetch`,
+`StreamCommitOffset`, and push-prefetch `StreamSubscribe` are live over RedWire.
+See [Event Workflow](event-workflow.md#transport-availability) for the full matrix.

@@ -1471,6 +1471,113 @@ impl RedDBServer {
             }
         }
 
+        // Durable streams telemetry & per-consumer-group lag (ADR 0090 / issue #2344).
+        {
+            let stream_stats = self.runtime.stream_coordinator().telemetry.snapshot();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_appends_total Total durable stream records appended."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_appends_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_appends_total {}",
+                stream_stats.appends_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_append_bytes_total Total estimated bytes appended to durable streams."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_append_bytes_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_append_bytes_total {}",
+                stream_stats.append_bytes_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_reads_total Total durable stream records delivered to readers."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_reads_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_reads_total {}",
+                stream_stats.reads_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_dedup_hits_total Producer idempotency dedup hits on durable streams."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_dedup_hits_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_dedup_hits_total {}",
+                stream_stats.dedup_hits_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_retention_trimmed_total Records trimmed from durable streams by retention."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_retention_trimmed_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_retention_trimmed_total {}",
+                stream_stats.retention_trimmed_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_compacted_total Superseded keyed records removed by stream compaction."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_compacted_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_stream_compacted_total {}",
+                stream_stats.compacted_total
+            );
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_wait_active Currently parked STREAM READ ... WAIT readers."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_wait_active gauge");
+            let _ = writeln!(
+                body,
+                "reddb_stream_wait_active {}",
+                stream_stats.wait_active
+            );
+
+            let lag_rows = self.runtime.stream_group_lag_snapshot(None);
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_consumer_lag Unread events (last_stable_offset - committed_offset) per stream, group, and partition."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_consumer_lag gauge");
+            for row in &lag_rows {
+                let _ = writeln!(
+                    body,
+                    "reddb_stream_consumer_lag{{stream=\"{}\",group=\"{}\",partition=\"{}\"}} {}",
+                    sanitize_label(&row.stream),
+                    sanitize_label(&row.group),
+                    row.partition,
+                    row.lag
+                );
+            }
+            let _ = writeln!(
+                body,
+                "# HELP reddb_stream_consumer_expired_gap Retained head events skipped past a consumer group's committed offset."
+            );
+            let _ = writeln!(body, "# TYPE reddb_stream_consumer_expired_gap gauge");
+            for row in &lag_rows {
+                let _ = writeln!(
+                    body,
+                    "reddb_stream_consumer_expired_gap{{stream=\"{}\",group=\"{}\",partition=\"{}\"}} {}",
+                    sanitize_label(&row.stream),
+                    sanitize_label(&row.group),
+                    row.partition,
+                    row.expired_gap
+                );
+            }
+        }
+
         // Concurrent claim counters — issue #1457. Labels are bounded to
         // collection + model; no predicate values, ids, or query text enter
         // metric cardinality.

@@ -10,7 +10,7 @@
 //! with [`RuntimeProfile::Witness`] and mount ONLY `RedDbSupervisorServer` —
 //! never booting [`RedDBRuntime`], a pager, or a `.rdb` database file.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -136,6 +136,10 @@ pub struct SupervisorConfig {
     pub shared_secret: Option<String>,
     /// Operating mode (`PrimaryReplica` vs `ShardedCluster`).
     pub mode: SupervisorMode,
+    /// Optional cluster identifier persisted into durable witness identity records.
+    pub cluster_id: Option<String>,
+    /// Optional failure-domain labels persisted into durable witness identity records.
+    pub failure_domains: BTreeMap<String, String>,
 }
 
 impl SupervisorConfig {
@@ -164,6 +168,8 @@ impl SupervisorConfig {
             self_fence_on_quorum_loss: true,
             shared_secret: None,
             mode: SupervisorMode::PrimaryReplica,
+            cluster_id: None,
+            failure_domains: BTreeMap::new(),
         }
     }
 
@@ -214,11 +220,22 @@ impl SupervisorConfig {
                 cfg.shared_secret = Some(trimmed.to_string());
             }
         }
+        if let Ok(cluster_id) = std::env::var("REDDB_CLUSTER_ID") {
+            let trimmed = cluster_id.trim();
+            if !trimmed.is_empty() {
+                cfg.cluster_id = Some(trimmed.to_string());
+            }
+        }
         Ok(Some(cfg))
     }
 
     pub fn with_shared_secret(mut self, secret: impl Into<String>) -> Self {
         self.shared_secret = Some(secret.into());
+        self
+    }
+
+    pub fn with_cluster_id(mut self, cluster_id: impl Into<String>) -> Self {
+        self.cluster_id = Some(cluster_id.into());
         self
     }
 
@@ -768,6 +785,41 @@ impl SupervisorNode {
         };
         let identity = NodeIdentity::from_certificate_subject(&subject)
             .map_err(|err| format!("invalid witness identity `{subject}`: {err}"))?;
+
+        if let Ok(entries) = std::fs::read_dir(state_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("rdb") {
+                    return Err(format!(
+                        "refusing to boot witness on data directory {}: found data file {}",
+                        state_dir.display(),
+                        path.display()
+                    ));
+                }
+            }
+        }
+        let cluster_id = config
+            .cluster_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .unwrap_or("reddb-cluster");
+        let digest = blake3::hash(config.node_id.as_bytes());
+        let raw_tag = u16::from_be_bytes([digest.as_bytes()[0], digest.as_bytes()[1]]);
+        let witness_tag = if raw_tag == 0 { 1 } else { raw_tag };
+        let witness_record = reddb_file::ClusterNodeIdentityRecord::new(
+            cluster_id,
+            &config.node_id,
+            witness_tag,
+            reddb_file::ClusterMemberKind::Witness,
+            config.failure_domains.clone(),
+        );
+        reddb_file::bind_or_verify_cluster_identity(state_dir, &witness_record).map_err(|err| {
+            format!(
+                "witness cluster identity binding failed at {}: {err}",
+                state_dir.display()
+            )
+        })?;
 
         let last_vote_path = reddb_file::witness_last_vote_path(state_dir);
         let term_path = reddb_file::witness_term_path(state_dir);

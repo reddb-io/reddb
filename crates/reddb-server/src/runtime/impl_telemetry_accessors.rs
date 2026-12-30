@@ -417,6 +417,7 @@ impl RedDBRuntime {
         // budget (or the process exit) while the flush below runs. New waits
         // opened after this point are refused as cancelled too.
         self.inner.queue_wait_registry.cancel_all();
+        self.inner.stream_coordinator.wait_registry.cancel_all();
 
         // Periodic maintenance can checkpoint too. Drain it before the final
         // flush so no worker can append a fresh ownership epoch after this

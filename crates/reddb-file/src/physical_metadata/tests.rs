@@ -297,6 +297,7 @@ fn physical_subscription_descriptor_round_trips() {
         name: "audit".to_string(),
         source: "events".to_string(),
         target_queue: "audit_queue".to_string(),
+        target_kind: None,
         ops_filter: vec!["insert".to_string(), "delete".to_string()],
         where_filter: Some("tenant_id = current_tenant()".to_string()),
         redact_fields: vec!["secret".to_string()],
@@ -421,6 +422,7 @@ fn physical_collection_contract_round_trips() {
             name: "audit".to_string(),
             source: "orders".to_string(),
             target_queue: "audit_queue".to_string(),
+            target_kind: None,
             ops_filter: vec!["insert".to_string()],
             where_filter: None,
             redact_fields: Vec::new(),
@@ -444,6 +446,7 @@ fn physical_collection_contract_round_trips() {
             order_by_key: Some("id".to_string()),
         }),
         ai_policy: None,
+        stream_config: None,
     };
 
     let json = encode_physical_collection_contract_json(&contract).unwrap();
@@ -520,6 +523,7 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
                 model: "gpt-4o".to_string(),
             }),
         }),
+        stream_config: None,
     };
 
     let json = encode_physical_collection_contract_json(&contract).expect("encode ai policy");

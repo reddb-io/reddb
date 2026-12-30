@@ -178,6 +178,9 @@ pub use column_block::{
     COLUMN_BLOCK_DIR_ENTRY_LEN, COLUMN_BLOCK_FOOTER_LEN, COLUMN_BLOCK_HEADER_LEN,
 };
 pub use control_store::{
+    bind_or_verify_cluster_identity, cluster_identity_path, load_cluster_identity,
+    persist_cluster_identity, ClusterIdentityBindError, ClusterIdentityMismatch,
+    ClusterIdentityValidationError, ClusterMemberKind, ClusterNodeIdentityRecord,
     DurableControlPlaneEntry, DurableControlPlaneKind, DurableControlPlaneLogState,
     DurableLastVote, FileControlPlaneLog, FileLastVoteStore, FileTermStore, FileWatermarkStore,
     CONTROL_PLANE_LOG_TEMP_EXTENSION, DEFAULT_FILE_TERM, LAST_VOTE_TEMP_EXTENSION,
@@ -384,10 +387,10 @@ pub use physical_metadata::{
     PhysicalDeclaredColumnContract, PhysicalGraphContract, PhysicalGraphEdgeContract,
     PhysicalGraphProjection, PhysicalGraphPropertyContract, PhysicalGraphVertexContract,
     PhysicalMetadataDocumentEnvelope, PhysicalPageLocation, PhysicalSchemaManifest,
-    PhysicalSchemaOptions, PhysicalSqlTypeName, PhysicalSubscriptionDescriptor,
-    PhysicalTreeDefinition, PhysicalTypeModifier, SnapshotDescriptor, SuperblockHeader,
-    DEFAULT_PHYSICAL_FORMAT_VERSION, DEFAULT_SUPERBLOCK_COPIES, PHYSICAL_METADATA_PROTOCOL_VERSION,
-    PHYSICAL_SYSTEM_COLLECTION,
+    PhysicalSchemaOptions, PhysicalSqlTypeName, PhysicalStreamConfig,
+    PhysicalSubscriptionDescriptor, PhysicalTreeDefinition, PhysicalTypeModifier,
+    SnapshotDescriptor, SuperblockHeader, DEFAULT_PHYSICAL_FORMAT_VERSION,
+    DEFAULT_SUPERBLOCK_COPIES, PHYSICAL_METADATA_PROTOCOL_VERSION, PHYSICAL_SYSTEM_COLLECTION,
 };
 pub use physical_metadata_policy::{
     fold_dwb_into_wal_enabled, meta_json_sidecar_enabled, seqn_journal_enabled,

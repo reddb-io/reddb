@@ -720,6 +720,13 @@ impl RedDBRuntime {
         if super::execution_context::VisitorInsert::active() {
             return Err(TableLockReason::Other);
         }
+        if self
+            .db()
+            .collection_contract_arc(&query.table)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Stream)
+        {
+            return Err(TableLockReason::Other);
+        }
         let plan = self.bound_row_insert_plan(query)?;
         // The order of these checks is the order of the errors below.
         if let Err(error) = crate::runtime::collection_contract::CollectionContractGate::check(
@@ -1660,6 +1667,12 @@ impl RedDBRuntime {
                         contract.enforce_row_uniqueness(&row.fields, None)?;
                     }
                 }
+                let (stream_autocommit_guards, stream_row_coords) =
+                    if declared_model == Some(crate::catalog::CollectionModel::Stream) {
+                        self.prepare_stream_sql_insert_rows(&query.table, &mut rows)?
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 let returning = select_returning.as_deref().or(query.returning.as_deref());
                 let batch = CreateRowsBatchInput {
                     collection: query.table.clone(),
@@ -1673,6 +1686,7 @@ impl RedDBRuntime {
                 let capture_ids = false;
                 let needs_outputs =
                     returning.is_some() || query.auto_embed.is_some() || capture_ids;
+                let mut stream_inserted_ids: Vec<EntityId> = Vec::new();
                 let outputs = if select_conflict.is_some()
                     || query
                         .on_conflict
@@ -1686,6 +1700,11 @@ impl RedDBRuntime {
                     let out = self.create_rows_batch(batch)?;
                     inserted_count += out.len() as u64;
                     Some(out)
+                } else if declared_model == Some(crate::catalog::CollectionModel::Stream) {
+                    let ids = self.create_rows_batch_ids(batch)?;
+                    inserted_count += ids.len() as u64;
+                    stream_inserted_ids = ids;
+                    None
                 } else if !chain_mode
                     && !signed_mode
                     && query.on_conflict.is_none()
@@ -1705,6 +1724,25 @@ impl RedDBRuntime {
                     inserted_count += self.create_rows_batch_count(batch)? as u64;
                     None
                 };
+                if !stream_row_coords.is_empty() {
+                    if stream_inserted_ids.is_empty() {
+                        if let Some(ref out) = outputs {
+                            stream_inserted_ids = out.iter().map(|o| o.id).collect();
+                        }
+                    }
+                    self.register_stream_sql_insert_ids(
+                        &query.table,
+                        &stream_row_coords,
+                        &stream_inserted_ids,
+                    );
+                }
+                if !stream_autocommit_guards.is_empty() {
+                    self.commit_stream_sql_insert_guards(
+                        &query.table,
+                        stream_autocommit_guards,
+                        inserted_count,
+                    );
+                }
                 #[cfg(not(target_family = "wasm"))]
                 if capture_ids {
                     if let Some(outputs) = &outputs {

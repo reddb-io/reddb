@@ -177,9 +177,18 @@ pub struct CollectionContract {
     /// the provider capability matrix (#1269) at DDL execution time.
     pub graph_contract: Option<super::GraphContract>,
     pub ai_policy: Option<crate::catalog::AiPolicy>,
+    /// Durable stream configuration (ADR 0090). `None` for non-stream
+    /// collections and legacy stream contracts (which resolve to
+    /// `StreamConfig::default()`).
+    pub stream_config: Option<crate::catalog::StreamConfig>,
 }
 
 impl CollectionContract {
+    /// Effective durable stream config for a stream collection, falling back to
+    /// defaults on legacy contracts written before ADR 0090.
+    pub fn effective_stream_config(&self) -> crate::catalog::StreamConfig {
+        self.stream_config.clone().unwrap_or_default()
+    }
     /// Model-scoped profile name under ADR 0087 (`standard`, `ledger`, `config`,
     /// `vault`, `tree`, `metrics`).
     pub fn profile_name(&self) -> &'static str {
@@ -223,8 +232,23 @@ impl CollectionContract {
         if self.analytical_storage.is_some() {
             traits.push("hypertable");
         }
-        if self.retention_duration_ms.is_some() || self.metrics_raw_retention_ms.is_some() {
+        if self.retention_duration_ms.is_some()
+            || self.metrics_raw_retention_ms.is_some()
+            || self
+                .stream_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.max_events.is_some() || cfg.max_bytes.is_some())
+        {
             traits.push("retention");
+        }
+        if self.stream_config.as_ref().is_some_and(|cfg| {
+            matches!(
+                cfg.cleanup_policy,
+                crate::catalog::StreamCleanupPolicy::Compact
+                    | crate::catalog::StreamCleanupPolicy::CompactDelete
+            )
+        }) {
+            traits.push("compaction");
         }
         if self.default_ttl_ms.is_some() {
             traits.push("ttl");

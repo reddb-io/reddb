@@ -139,6 +139,10 @@ pub(crate) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) 
             }
             QueryExpr::QueueCommand(QueueCommand::Push { .. } | QueueCommand::PushBatch { .. })
                 if effect == FunctionEffect::Write => {}
+            QueryExpr::StreamCommand(
+                reddb_rql::ast::StreamCommand::Append { .. }
+                | reddb_rql::ast::StreamCommand::AppendBatch { .. },
+            ) if effect == FunctionEffect::Write => {}
             QueryExpr::KvCommand(KvCommand::Put { .. } | KvCommand::Delete { .. }) if effect == FunctionEffect::Write => {}
             _ => return Err(error("statement is outside the declared effect; only bounded data operations are supported")),
         }

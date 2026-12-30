@@ -26,8 +26,9 @@ pub use reddb_engine::catalog::{
 // existing call-sites.
 pub use reddb_types::catalog::{
     AiPolicy, AnalyticsOutput, AnalyticsViewDescriptor, CollectionModel, EmbedPolicy, GraphProfile,
-    KvProfile, ModerateDegradedMode, ModeratePolicy, ModerateRejectAction, SubscriptionDescriptor,
-    SubscriptionOperation, TableProfile, TimeSeriesProfile, VectorIndexStrategy, VisionPolicy,
+    KvProfile, ModerateDegradedMode, ModeratePolicy, ModerateRejectAction, StreamCleanupPolicy,
+    StreamConfig, SubscriptionDescriptor, SubscriptionOperation, SubscriptionTargetKind,
+    TableProfile, TimeSeriesProfile, VectorIndexStrategy, VisionPolicy,
 };
 
 #[derive(Debug, Clone)]
@@ -92,6 +93,8 @@ pub struct CollectionDescriptor {
     /// persisted `CollectionContract` so introspection survives restarts
     /// (issue #1271).
     pub ai_policy: Option<AiPolicy>,
+    /// Durable stream configuration (ADR 0090). `None` for non-stream collections.
+    pub stream_config: Option<StreamConfig>,
     pub resources_in_sync: bool,
     pub attention_required: bool,
     pub attention_score: usize,
@@ -599,6 +602,7 @@ fn snapshot_store_observations<E>(
                 .map(|contract| contract.analytics_config.clone())
                 .unwrap_or_default(),
             ai_policy: contract.and_then(|contract| contract.ai_policy.clone()),
+            stream_config: contract.and_then(|contract| contract.stream_config.clone()),
             resources_in_sync,
             attention_required,
             attention_score,

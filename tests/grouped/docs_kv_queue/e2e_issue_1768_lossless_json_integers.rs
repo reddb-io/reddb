@@ -145,6 +145,12 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         ),
         vec!["same"],
     );
+    assert!(select_texts(
+        &rt,
+        "SELECT name FROM issue1782_rows WHERE n = 10.5",
+        "name",
+    )
+    .is_empty());
     assert_eq!(
         select_texts(
             &rt,
@@ -197,6 +203,8 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
 
     for sql in [
         "SELECT name FROM issue1782_rows WHERE n = 10",
+        // The INT column binds 10.0 losslessly to the integer index key.
+        "SELECT name FROM issue1782_rows WHERE n = 10.0",
         "SELECT key FROM issue1782_kv WHERE value = 10",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10",
         "SELECT name FROM issue1782_rows WHERE n BETWEEN 9 AND 11",
@@ -211,7 +219,8 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     }
 
     for sql in [
-        "SELECT name FROM issue1782_rows WHERE n = 10.0",
+        // Fractional values and untyped fields keep the cross-family fallback.
+        "SELECT name FROM issue1782_rows WHERE n = 10.5",
         "SELECT key FROM issue1782_kv WHERE value = 10.0",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10.0",
     ] {
@@ -220,6 +229,45 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
             ops.contains("table_scan") && !ops.contains("index_seek"),
             "cross-family numeric equality must retain its scan fallback for `{sql}`; ops={ops}"
         );
+    }
+}
+
+#[test]
+fn document_index_keeps_mixed_numeric_matches() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT mixed_numbers")
+        .expect("create collection");
+    rt.execute_query(
+        r#"INSERT INTO mixed_numbers DOCUMENT VALUES
+        ({"name":"integer","n":10}),
+        ({"name":"text","n":"10"}), ({"name":"other","n":11})"#,
+    )
+    .expect("insert mixed numeric representations");
+
+    let mut before = select_texts(
+        &rt,
+        "SELECT body.name AS label FROM mixed_numbers WHERE body.n = 10",
+        "label",
+    );
+    before.sort();
+    assert_eq!(before, vec!["integer", "text"]);
+    rt.execute_query("CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)")
+        .expect("index document numbers");
+    let mut names = select_texts(
+        &rt,
+        "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10",
+        "name",
+    );
+    names.sort();
+    assert_eq!(names, before);
+    for value in [Value::Integer(10), Value::text("10")] {
+        let page = rt
+            .execute_query_with_params(
+                "SELECT body.name AS name FROM mixed_numbers WHERE body.n = $1",
+                &[value],
+            )
+            .expect("parameterized comparison");
+        assert_eq!(page.result.records.len(), before.len());
     }
 }
 

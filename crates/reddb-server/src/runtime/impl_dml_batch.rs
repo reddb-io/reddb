@@ -831,6 +831,13 @@ impl RedDBRuntime {
         else {
             return Ok(false);
         };
+        // The queue commits under the publication lock. A LoggedBeforeCommit
+        // hook can run a backup, which needs that lock, so use the path that
+        // releases it before waiting for the WAL and calling the hook.
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return Ok(false);
+        }
         let store = self.db().store();
         // When `WalDurableGrouped` runs with zero timer linger (`window_ms == 0`,
         // the default NVMe/SSD auto-tuned profile), bypass the serial

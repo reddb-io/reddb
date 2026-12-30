@@ -1,5 +1,15 @@
 # @reddb-io/sdk
 
+## 1.64.0
+
+### Minor Changes
+
+- [#4408](https://github.com/reddb-io/reddb/pull/4408) [`851660a`](https://github.com/reddb-io/reddb/commit/851660ab5185e98b2e3b769ba4575f1a3dce405e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add typed time-series batch writes, tag-filtered range and latest reads, and paginated async iteration with exact nanosecond timestamps to the JavaScript SDK.
+
+### Patch Changes
+
+- [#4444](https://github.com/reddb-io/reddb/pull/4444) [`924bbdd`](https://github.com/reddb-io/reddb/commit/924bbdd83b28c52e26ac6abe25840ab06afe5877) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accelerate embedded SQLite-parity workloads: fix aliased/`rid` index-seek bypass and truthful parameterized `EXPLAIN`, add cardinality-aware multi-predicate index selection and paged hash intersection, skip Zstd decompression on narrow paged projections, add lossless covering paged B-tree scans, wire the persisted BM25 inverted index and `$1` parameters to `SEARCH TEXT`, add zero-JSON binary N-API `queryDirect`/`querySync`/`prepare` with concurrent reads, coalesce bulk checkpoints and advance `SERIAL` on `bulkInsert`, and optimize `WHERE rid IN (...)` + expression hash joins.
+
 ## 1.63.0
 
 ## 1.62.37

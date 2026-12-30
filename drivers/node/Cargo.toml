@@ -5,7 +5,7 @@
 
 [package]
 name = "reddb-io-node"
-version = "1.63.0"
+version = "1.64.0"
 edition = "2021"
 description = "Node addon that embeds the RedDB engine in-process (no subprocess)"
 license = "MIT"
@@ -17,9 +17,10 @@ name = "reddb_node"
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = "3"
+napi = { version = "3", features = ["napi6"] }
 napi-derive = "3"
 reddb = { package = "reddb-io", version = "1.0", path = "../.." }
+reddb-types = { package = "reddb-io-types", version = "1.0", path = "../../crates/reddb-types" }
 
 [build-dependencies]
 napi-build = "2"
@@ -30,14 +31,15 @@ napi-build = "2"
 # means an engine panic takes the host Node process down; that is deliberate
 # (data integrity over availability) and was chosen explicitly.
 #
-# Size-tuned release profile: the addon ships alongside the `red` CLI binary in
-# `@reddb-io/red-<platform>` npm packages, whose unpacked payload must stay
-# safely under 95 MiB (`B-76b`). Fat LTO across 1 CGU + `opt-level = "z"` +
-# symbol stripping dead-strips unused server/network/CLI codepaths from the
-# embedded cdylib while leaving the `red` server's `opt-level = 3` / PGO / fat
-# LTO release profile strictly untouched.
+# Balanced performance + size release profile: the addon ships alongside the
+# `red` CLI binary in `@reddb-io/red-<platform>` npm packages, whose unpacked
+# payload must stay safely under 95 MiB (`B-76b`). Switching from `opt-level = "z"`
+# (which disables inlining and LLVM vectorization across hot query/storage loops)
+# to `opt-level = 2` with fat LTO across 1 CGU + symbol stripping restores
+# inlining and loop vectorization on the embedded hot path while avoiding
+# `opt-level = 3` code-size expansion across cold transitive crates.
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 debug = false

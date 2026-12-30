@@ -1,18 +1,41 @@
 <h1>Streams</h1>
-<p data-lead>A stream records a sequence of events. Each write appends an entry, and readers can revisit the retained history without consuming it.</p>
+<p data-lead>A durable stream is a partitioned, append-only event log with monotonic offsets, independent consumer groups, replay from any offset or timestamp, live tailing, and support for any RedDB payload type — vectors, raw binary blobs, structured table rows, JSON, or text.</p>
 
-<h2 id="application-logs">Store application logs</h2>
-<p>Choose a stream collection for logs when you need to reconstruct a request across services. Record the trace ID, severity and message on each entry. If events can arrive late, keep the time they occurred separately from the time they were written.</p>
-<aside data-note="info" title="Trace a failed API request"><p>Use <code>NOW()</code> for the log timestamp. Filter by the trace ID to follow one request across services. Use <a href="{{page:collections/api-metrics}}">metrics</a> to see how often requests fail.</p></aside>
-<pre><code class="language-sql">CREATE COLLECTION app_events KIND stream;
-ALTER COLLECTION app_events SET RETENTION 7 d;
-INSERT INTO app_events (created_at, severity, trace_id, message)
-VALUES (NOW(), 'warn', 't17', 'request timed out');
-SELECT rid, created_at, message FROM app_events
-WHERE trace_id = 't17' ORDER BY rid;</code></pre>
+<h2 id="create-and-append">Create a partitioned stream and append any payload</h2>
+<p>Create a stream with <code>CREATE STREAM</code> (or <code>CREATE COLLECTION ... KIND stream</code>). Append strings, JSON objects, vectors (<code>VECTOR(...)</code>), raw binary frames (<code>X'...'</code> / <code>BLOB('...')</code>), or ordinary SQL table rows via <code>INSERT INTO</code>. When you supply a <code>KEY</code>, RedDB hashes it consistently to one partition so events for the same entity stay in strict FIFO order.</p>
+<pre><code class="language-sql">CREATE STREAM order_events PARTITIONS 4 RETENTION 7 d MAX_EVENTS 100000 CLEANUP DELETE;
 
-<h2 id="retention">Set the replay window</h2>
-<p>A stream rejects updates and deletes. Retention limits how much history is available for replay. Set <code>created_at</code> explicitly in Unix milliseconds with <code>NOW()</code> when using retention. The example keeps seven days of events. A sweep can remove older entries permanently.</p>
+STREAM APPEND order_events KEY 'ord-42' '{"status":"placed","total":99.5}';
+STREAM APPEND BATCH order_events (
+    KEY 'ord-42' '{"status":"paid"}',
+    KEY 'ord-99' DEDUP 'req-99' '{"status":"placed"}'
+);
 
-<h2 id="delivery">When to use a queue</h2>
-<p>Reading a stream leaves the record available to the next reader. If the application needs to claim work, retry failures or acknowledge delivery, choose a <a href="{{page:queues}}">queue</a>.</p>
+-- Streams also accept vectors, binary blobs, and SQL table rows:
+CREATE STREAM embeddings_stream PARTITIONS 2;
+STREAM APPEND embeddings_stream KEY 'doc-1' VECTOR(0.1, 0.25, -0.5);
+
+CREATE STREAM frame_stream;
+STREAM APPEND frame_stream X'DEADBEEF';</code></pre>
+
+<h2 id="continuous-consumers">Continuous consumer groups and live tailing</h2>
+<p>Reading a stream never deletes the record for other readers. Multiple independent consumer groups can tail the same stream like a continuous queue with cooperative partition assignment, durable monotonic offset commits, live <code>WAIT</code>, and instant <code>SEEK</code> replay.</p>
+<aside data-note="info" title="Replay vs work queue"><p>Choose a stream when multiple consumers need independent replayable progress over the same history. If you need per-message ACK/NACK, retries, and dead-letter queues, choose a <a href="{{page:queues}}">queue</a>.</p></aside>
+<pre><code class="language-sql">STREAM GROUP CREATE order_events billing FROM EARLIEST;
+
+-- Tail continuously without busy-polling (blocks until committed records arrive)
+STREAM READ order_events GROUP billing CONSUMER worker_1 LIMIT 100 WAIT 5 s;
+
+-- Persist monotonic progress (stale retries never rewind)
+STREAM COMMIT OFFSET order_events GROUP billing PARTITION 0 OFFSET 1;
+
+-- Replay from an offset, timestamp, earliest, or latest
+STREAM SEEK order_events GROUP billing TO EARLIEST;</code></pre>
+
+<h2 id="cdc-and-retention">Retention, log compaction, and transactional CDC</h2>
+<p>Streams reject updates and deletes (<code>append_only</code> is permanently enforced). Bound storage with <code>RETENTION</code>, <code>MAX_EVENTS</code>, <code>MAX_BYTES</code>, or Kafka-style key compaction (<code>CLEANUP COMPACT</code> / <code>STREAM TRIM ... COMPACT</code>). Mirror table changes atomically into a stream with <code>WITH EVENTS ... TARGET STREAM</code>.</p>
+<pre><code class="language-sql">CREATE TABLE orders (id INT PRIMARY KEY, status TEXT)
+    WITH EVENTS (INSERT, UPDATE, DELETE) TARGET STREAM orders_cdc;
+
+SELECT name, partitions, cleanup_policy, event_count FROM red.streams;
+SELECT stream, group_name, partition, committed_offset, lag, expired_gap FROM red.stream_groups;</code></pre>
